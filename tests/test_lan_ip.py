@@ -1,6 +1,8 @@
+from unittest.mock import MagicMock
+
 import pytest
 
-from bpi_vif_manager.lan_ip import validate_lan_ip
+from bpi_vif_manager.lan_ip import LanIpError, probe_login, validate_lan_ip
 
 
 def test_valid_ip_returns_stripped():
@@ -25,3 +27,71 @@ def test_same_as_current_raises():
 def test_ipv6_raises():
     with pytest.raises(ValueError):
         validate_lan_ip("fe80::1", "192.168.1.1")
+
+
+def test_probe_success_first_try():
+    client = MagicMock()
+    client.login.return_value = True
+    factory = MagicMock(return_value=client)
+    sleeps: list[float] = []
+    result = probe_login("192.168.2.1", "root", "pw", sleep=sleeps.append, client_factory=factory)
+    assert result is client
+    factory.assert_called_once_with("192.168.2.1")
+    client.login.assert_called_once_with("root", "pw")
+    assert sleeps == []
+
+
+def test_probe_retries_until_success():
+    clients = []
+    for ok in (False, False, True):
+        c = MagicMock()
+        c.login.return_value = ok
+        clients.append(c)
+    factory = MagicMock(side_effect=clients)
+    sleeps: list[float] = []
+    result = probe_login(
+        "192.168.2.1",
+        "root",
+        "pw",
+        timeout_s=10,
+        interval_s=2,
+        sleep=sleeps.append,
+        client_factory=factory,
+    )
+    assert result is clients[2]
+    assert factory.call_count == 3
+    assert sleeps == [2, 2]
+
+
+def test_timeout_raises_lan_ip_error():
+    client = MagicMock()
+    client.login.return_value = False
+    factory = MagicMock(return_value=client)
+    sleeps: list[float] = []
+    with pytest.raises(LanIpError) as exc:
+        probe_login(
+            "192.168.2.1",
+            "root",
+            "pw",
+            timeout_s=0.01,
+            interval_s=0.01,
+            sleep=sleeps.append,
+            client_factory=factory,
+        )
+    assert "192.168.2.1" in str(exc.value)
+
+
+def test_factory_exception_is_retried():
+    factory = MagicMock(side_effect=ConnectionRefusedError("refused"))
+    sleeps: list[float] = []
+    with pytest.raises(LanIpError):
+        probe_login(
+            "192.168.2.1",
+            "root",
+            "pw",
+            timeout_s=0.01,
+            interval_s=0.01,
+            sleep=sleeps.append,
+            client_factory=factory,
+        )
+    assert factory.call_count >= 1

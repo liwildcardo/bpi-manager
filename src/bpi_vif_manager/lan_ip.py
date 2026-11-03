@@ -3,6 +3,44 @@
 from __future__ import annotations
 
 import ipaddress
+import time
+from collections.abc import Callable
+
+from bpi_vif_manager.ubus_client import UbusClient
+
+
+class LanIpError(Exception):
+    """Raised when the device cannot be reached at the new address in time."""
+
+
+def probe_login(
+    host: str,
+    username: str,
+    password: str,
+    *,
+    timeout_s: float = 90.0,
+    interval_s: float = 2.0,
+    sleep: Callable[[float], None] = time.sleep,
+    client_factory: Callable[[str], UbusClient] = UbusClient,
+) -> UbusClient:
+    """Probe the device at ``host`` until a ubus login succeeds.
+
+    Retries ``client_factory`` + ``login`` every ``interval_s`` seconds until
+    ``timeout_s`` elapses, then raises LanIpError. Login cannot distinguish a
+    wrong password from a connection failure, so both retry until timeout.
+    Always attempts at least once before checking the deadline.
+    """
+    deadline = time.monotonic() + timeout_s
+    while True:
+        try:
+            client = client_factory(host)
+            if client.login(username, password):
+                return client
+        except Exception:
+            pass
+        if time.monotonic() >= deadline:
+            raise LanIpError(f"Device at {host} not reachable within {timeout_s:.0f}s")
+        sleep(interval_s)
 
 
 def validate_lan_ip(new_ip: str, current_ip: str) -> str:

@@ -7,6 +7,7 @@ from PySide6.QtWidgets import (
     QGroupBox,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QPushButton,
     QRadioButton,
     QVBoxLayout,
@@ -21,6 +22,7 @@ class SystemPanel(QWidget):
 
     refresh_requested = Signal()
     fan_mode_changed = Signal(str)  # "auto", "on", "off"
+    lan_ip_apply_requested = Signal(str)  # raw new-IP input text (validated by MainWindow)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -76,6 +78,26 @@ class SystemPanel(QWidget):
         self._fan_off.toggled.connect(lambda checked: self._emit_fan_mode("off", checked))
         layout.addWidget(self._fan_group)
 
+        # LAN network (change BPi's own LAN IP)
+        self._lan_group = QGroupBox(tr("lan_network"))
+        lan_layout = QVBoxLayout(self._lan_group)
+        self._lan_current_label = QLabel()
+        lan_layout.addWidget(self._lan_current_label)
+        lan_row = QHBoxLayout()
+        self._lan_new_label = QLabel(tr("new_lan_ip"))
+        lan_row.addWidget(self._lan_new_label)
+        self._lan_input = QLineEdit()
+        self._lan_input.setMaximumWidth(200)
+        lan_row.addWidget(self._lan_input)
+        self._lan_apply_btn = QPushButton(tr("apply"))
+        self._lan_apply_btn.clicked.connect(self._on_lan_apply)
+        lan_row.addWidget(self._lan_apply_btn)
+        lan_layout.addLayout(lan_row)
+        self._lan_warning_label = QLabel(tr("lan_ip_warning"))
+        self._lan_warning_label.setWordWrap(True)
+        lan_layout.addWidget(self._lan_warning_label)
+        layout.addWidget(self._lan_group)
+
         # Refresh button
         self._refresh_btn = QPushButton(tr("refresh"))
         self._refresh_btn.clicked.connect(self.refresh_requested)
@@ -94,6 +116,20 @@ class SystemPanel(QWidget):
         self._cpu_temp_label.setText("CPU: —")
         self._wifi2g_temp_label.setText("WiFi 2.4G: —")
         self._wifi5g_temp_label.setText("WiFi 5G: —")
+        self._lan_current_label.setText(f"{tr('current_lan_ip')} —")
+        self.set_lan_ip_enabled(False)
+
+    def _on_lan_apply(self) -> None:
+        self.lan_ip_apply_requested.emit(self._lan_input.text())
+
+    def update_lan_ip(self, ip: str) -> None:
+        """Show the current LAN IP address."""
+        self._lan_current_label.setText(f"{tr('current_lan_ip')} {ip}")
+
+    def set_lan_ip_enabled(self, enabled: bool) -> None:
+        """Enable or disable the LAN IP input and apply button (group stays visible)."""
+        self._lan_input.setEnabled(enabled)
+        self._lan_apply_btn.setEnabled(enabled)
 
     def set_fan_visible(self, visible: bool) -> None:
         """Show or hide the fan control group box."""
@@ -112,6 +148,10 @@ class SystemPanel(QWidget):
         self._fan_auto.setText(tr("fan_auto"))
         self._fan_on.setText(tr("fan_on"))
         self._fan_off.setText(tr("fan_off"))
+        self._lan_group.setTitle(tr("lan_network"))
+        self._lan_new_label.setText(tr("new_lan_ip"))
+        self._lan_apply_btn.setText(tr("apply"))
+        self._lan_warning_label.setText(tr("lan_ip_warning"))
 
     def update_board(self, board: dict) -> None:
         self._model_label.setText(f"{tr('model')}: {board.get('model', '—')}")

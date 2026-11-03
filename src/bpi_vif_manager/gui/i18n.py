@@ -206,6 +206,14 @@ _TRANSLATIONS: dict[str, dict[str, str]] = {
     "fan_on": {"en": "On", "zh": "开启"},
     "fan_off": {"en": "Off", "zh": "关闭"},
     "refresh": {"en": "Refresh", "zh": "刷新"},
+    "lan_network": {"en": "LAN Network", "zh": "LAN 网络"},
+    "current_lan_ip": {"en": "Current LAN IP:", "zh": "当前 LAN IP:"},
+    "new_lan_ip": {"en": "New LAN IP:", "zh": "新 LAN IP:"},
+    "apply": {"en": "Apply", "zh": "应用"},
+    "lan_ip_warning": {
+        "en": "Applying will drop the connection and auto-reconnect to the new address.",
+        "zh": "应用将立即断开连接，并自动重连到新地址。",
+    },
     "fan_mode_set": {"en": "Fan mode: {mode}", "zh": "风扇模式: {mode}"},
     "fan_mode_failed": {"en": "Failed to set fan mode", "zh": "设置风扇模式失败"},
     # SimulationPanel

@@ -526,9 +526,9 @@ class CaptureWorker(QThread):
 class ChangeLanIpWorker(QThread):
     """Write a new LAN IP to UCI, reload the network, reconnect at the new address."""
 
-    log = Signal(str, str)          # message, level ("INFO"/"WARN"/"ERROR")
+    log = Signal(str, str)  # message, level ("INFO"/"WARN"/"ERROR")
     success = Signal(object, list)  # WirelessManager, list[RadioInfo] (same as ConnectWorker)
-    error = Signal(str, str)        # stage: "write" | "reconnect", detail: reason
+    error = Signal(str, str)  # stage: "write" | "reconnect", detail: reason
 
     def __init__(
         self,

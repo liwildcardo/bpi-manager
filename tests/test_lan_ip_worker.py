@@ -6,9 +6,7 @@ from bpi_vif_manager.lan_ip import LanIpError
 
 
 def _make_worker(manager):
-    return ChangeLanIpWorker(
-        manager, "192.168.1.1", "root", "pw", "192.168.2.1", parent=None
-    )
+    return ChangeLanIpWorker(manager, "192.168.1.1", "root", "pw", "192.168.2.1", parent=None)
 
 
 def test_write_failure_reports_write_stage(monkeypatch):

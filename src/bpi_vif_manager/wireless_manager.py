@@ -358,6 +358,11 @@ class WirelessManager:
         except Exception:
             return False
 
+    def set_lan_ip(self, ip: str) -> None:
+        """Set the LAN interface IPv4 address (pending until network reload)."""
+        self._client.uci_set("network", "lan", {"ipaddr": ip})
+        self._client.uci_commit("network")
+
     def delete_vif(self, index: int) -> None:
         """Delete a VIF by index, removing all related UCI configs."""
         section = f"vif_{index}"

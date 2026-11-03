@@ -1,6 +1,7 @@
 import json
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from threading import Thread
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -219,3 +220,20 @@ class TestGetVifStatus:
     def test_returns_none_for_nonexistent_vif(self, manager: WirelessManager):
         status = manager.get_vif_status(99)
         assert status is None
+
+
+def test_set_lan_ip_writes_and_commits():
+    client = MagicMock()
+    wm = WirelessManager(client)
+    wm.set_lan_ip("192.168.2.1")
+    client.uci_set.assert_called_once_with("network", "lan", {"ipaddr": "192.168.2.1"})
+    client.uci_commit.assert_called_once_with("network")
+
+
+def test_set_lan_ip_propagates_error():
+    client = MagicMock()
+    client.uci_set.side_effect = RuntimeError("ubus rejected")
+    wm = WirelessManager(client)
+    with pytest.raises(RuntimeError):
+        wm.set_lan_ip("192.168.2.1")
+    client.uci_commit.assert_not_called()

@@ -6,7 +6,9 @@ from typing import TYPE_CHECKING
 
 from PySide6.QtCore import QThread, Signal
 
+from bpi_vif_manager.lan_ip import LanIpError, probe_login
 from bpi_vif_manager.models import ApInfo, RadioInfo, VifConfig, VifStatus  # noqa: F401
+from bpi_vif_manager.simulation._ssh import ssh_exec
 from bpi_vif_manager.ubus_client import UbusClient
 from bpi_vif_manager.wireless_manager import WirelessManager
 
@@ -519,3 +521,65 @@ class CaptureWorker(QThread):
         self.log.emit(f"Capture stopped: {self.iface}. {packets} packets.", "INFO")
         self.stats_update.emit(self.iface, "stopped", packets, total_bytes)
         self.completed.emit(self.iface)
+
+
+class ChangeLanIpWorker(QThread):
+    """Write a new LAN IP to UCI, reload the network, reconnect at the new address."""
+
+    log = Signal(str, str)          # message, level ("INFO"/"WARN"/"ERROR")
+    success = Signal(object, list)  # WirelessManager, list[RadioInfo] (same as ConnectWorker)
+    error = Signal(str, str)        # stage: "write" | "reconnect", detail: reason
+
+    def __init__(
+        self,
+        manager: WirelessManager,
+        host: str,
+        username: str,
+        password: str,
+        new_ip: str,
+        parent=None,
+    ):
+        super().__init__(parent)
+        self.manager = manager
+        self.host = host
+        self.username = username
+        self.password = password
+        self.new_ip = new_ip
+
+    def run(self) -> None:
+        # 1. Write UCI config (connection still alive; failures are "write" stage)
+        self.log.emit(f"Changing LAN IP to {self.new_ip} (writing UCI)...", "INFO")
+        try:
+            self.manager.set_lan_ip(self.new_ip)
+        except Exception as e:
+            self.error.emit("write", str(e))
+            return
+
+        # 2. Apply: reload the network. The connection drops mid-command, so a
+        # timeout or non-zero exit is expected, not a failure.
+        self.log.emit("Reloading network...", "INFO")
+        try:
+            ssh_exec(self.host, self.username, "/etc/init.d/network reload", timeout=20)
+        except Exception as e:
+            self.log.emit(
+                f"Network reload connection closed ({e}); proceeding to reconnect...",
+                "WARN",
+            )
+
+        # 3. Probe the new address until login succeeds (or timeout)
+        self.log.emit(f"Waiting for device at {self.new_ip}...", "INFO")
+        try:
+            client = probe_login(self.new_ip, self.username, self.password)
+        except LanIpError as e:
+            self.error.emit("reconnect", str(e))
+            return
+
+        # 4. Build manager + radios for the caller (same as ConnectWorker.success)
+        try:
+            wm = WirelessManager(client, self.username)
+            radios = wm.get_radios()
+        except Exception as e:
+            self.error.emit("reconnect", str(e))
+            return
+
+        self.success.emit(wm, radios)

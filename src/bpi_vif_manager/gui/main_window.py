@@ -26,6 +26,7 @@ from bpi_vif_manager.gui.simulation_panel import SimulationPanel
 from bpi_vif_manager.gui.system_panel import SystemPanel
 from bpi_vif_manager.gui.workers import (
     CaptureWorker,
+    ChangeLanIpWorker,
     ConnectWorker,
     CreateVifWorker,
     DeleteVifWorker,
@@ -33,6 +34,7 @@ from bpi_vif_manager.gui.workers import (
     SimulationWorker,
     StatusPollWorker,
 )
+from bpi_vif_manager.lan_ip import validate_lan_ip
 from bpi_vif_manager.models import VifConfig
 from bpi_vif_manager.simulation.config import SimulationConfig
 from bpi_vif_manager.simulation.traffic_gen import TrafficGenerator
@@ -53,6 +55,9 @@ class MainWindow(QMainWindow):
         self._vif_operation_in_progress: bool = False
         self._max_stas: int = 19  # updated on connect from iw list
         self._radios: list = []  # RadioInfo list, stored for band lookup
+        self._sim_running: bool = False
+        self._lan_ip_worker: ChangeLanIpWorker | None = None
+        self._pending_lan_ip: str = ""
 
         # Panels
         self._conn_bar = ConnectionBar()
@@ -113,6 +118,7 @@ class MainWindow(QMainWindow):
         self._client_panel.vif_delete_all_requested.connect(self._on_delete_all_vifs)
         self._system_panel.refresh_requested.connect(self._refresh_system_info)
         self._system_panel.fan_mode_changed.connect(self._on_fan_mode_changed)
+        self._system_panel.lan_ip_apply_requested.connect(self._on_apply_lan_ip)
         self._lang_selector.language_changed.connect(self._on_language_changed)
         self._sim_panel.start_requested.connect(self._on_start_simulation)
         self._sim_panel.stop_requested.connect(self._on_stop_simulation)
@@ -159,6 +165,7 @@ class MainWindow(QMainWindow):
             return
 
         self._log_panel.log(tr("sim_starting", count=len(vif_list)))
+        self._sim_running = True
         self._sim_panel.set_running(True)
 
         self._sim_worker = SimulationWorker(traffic_gen, config, vif_list, self)
@@ -196,6 +203,7 @@ class MainWindow(QMainWindow):
             self._log_panel.log(f"Report generation failed: {e}", "ERROR")
 
     def _on_simulation_completed(self) -> None:
+        self._sim_running = False
         self._sim_panel.set_running(False)
         self._log_panel.log(tr("sim_completed"))
 
@@ -263,6 +271,65 @@ class MainWindow(QMainWindow):
         if not self._capture_workers:
             self._capture_panel.set_capturing(False)
 
+    # ------------------------------------------------------------------
+    # LAN IP change
+    # ------------------------------------------------------------------
+
+    def _on_apply_lan_ip(self, new_ip: str) -> None:
+        if not self._manager:
+            return
+        if self._capture_workers or self._sim_running or self._vif_operation_in_progress:
+            self._log_panel.log(tr("lan_ip_busy"), "WARN")
+            return
+        try:
+            statuses = self._manager.get_interface_statuses()
+            current = statuses.get("lan", {}).get("ip", "")
+            validated = validate_lan_ip(new_ip, current)
+        except ValueError as e:
+            self._log_panel.log(str(e), "WARN")
+            return
+
+        self._pending_lan_ip = validated
+        self._stop_polling()
+        self._system_panel.set_lan_ip_enabled(False)
+        self._conn_bar.setEnabled(False)
+        self._lan_ip_worker = ChangeLanIpWorker(
+            self._manager,
+            self._conn_bar.get_host(),
+            self._conn_bar.get_username(),
+            self._conn_bar.get_password(),
+            validated,
+            self,
+        )
+        self._lan_ip_worker.log.connect(self._log_panel.log)
+        self._lan_ip_worker.success.connect(self._on_lan_ip_success)
+        self._lan_ip_worker.error.connect(self._on_lan_ip_error)
+        self._lan_ip_worker.start()
+
+    def _on_lan_ip_success(self, manager, radios) -> None:
+        self._lan_ip_worker = None
+        self._conn_bar.set_host(self._pending_lan_ip)
+        self._log_panel.log(tr("lan_ip_success", ip=self._pending_lan_ip))
+        self._system_panel.set_lan_ip_enabled(True)
+        # Reuse the normal connect flow: re-enables the bar, restarts polling,
+        # refreshes system info (including the new LAN IP display).
+        self._on_connected(manager, radios)
+
+    def _on_lan_ip_error(self, stage: str, detail: str) -> None:
+        self._lan_ip_worker = None
+        self._system_panel.set_lan_ip_enabled(True)
+        self._conn_bar.setEnabled(True)
+        # Per design: always return to the disconnected state; the user
+        # reconnects manually (address may have changed on a reconnect failure).
+        self._on_disconnect()
+        if stage == "write":
+            self._log_panel.log(tr("lan_ip_write_error", error=detail), "ERROR")
+        else:
+            self._log_panel.log(
+                tr("lan_ip_reconnect_error", ip=self._pending_lan_ip, error=detail),
+                "ERROR",
+            )
+
     def _on_language_changed(self, lang: str) -> None:
         """Retranslate all UI strings when language changes."""
         self._conn_bar.retranslate_ui()
@@ -319,6 +386,7 @@ class MainWindow(QMainWindow):
         self._max_stas = manager.get_max_stas()
         self._scan_panel.set_max_stas(self._max_stas)
         self._system_panel.set_fan_visible(manager.has_fan_hardware())
+        self._system_panel.set_lan_ip_enabled(True)
         self._conn_bar.setEnabled(True)
 
         # Discover residual VIFs from previous sessions
@@ -346,6 +414,7 @@ class MainWindow(QMainWindow):
         self._vif_indices.clear()
         self._scan_panel.reset_vif_index()
         self._client_panel.update_clients([])
+        self._system_panel.set_lan_ip_enabled(False)
         self._conn_bar.set_connected(False)
         self._log_panel.log(tr("disconnected_log"))
 
@@ -368,6 +437,13 @@ class MainWindow(QMainWindow):
         try:
             fan = self._manager.get_fan_status()
             self._system_panel.update_fan_status(fan)
+        except Exception:
+            pass
+        try:
+            iface_statuses = self._manager.get_interface_statuses()
+            lan_ip = iface_statuses.get("lan", {}).get("ip", "")
+            if lan_ip:
+                self._system_panel.update_lan_ip(lan_ip)
         except Exception:
             pass
 

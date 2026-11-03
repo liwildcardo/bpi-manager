@@ -214,6 +214,31 @@ _TRANSLATIONS: dict[str, dict[str, str]] = {
         "en": "Applying will drop the connection and auto-reconnect to the new address.",
         "zh": "应用将立即断开连接，并自动重连到新地址。",
     },
+    "lan_ip_busy": {
+        "en": "Stop capture, simulation, and VIF operations first.",
+        "zh": "请先停止抓包、仿真和 VIF 操作。",
+    },
+    "lan_ip_success": {
+        "en": "LAN IP changed to {ip}. Reconnected.",
+        "zh": "LAN IP 已改为 {ip}，重连成功。",
+    },
+    "lan_ip_write_error": {
+        "en": "Failed to change LAN IP: {error}",
+        "zh": "修改 LAN IP 失败: {error}",
+    },
+    "lan_ip_reconnect_error": {
+        "en": (
+            "LAN IP is now {ip}, but reconnect failed: {error}. "
+            "Make sure this PC is on the new subnet (Windows: ipconfig /renew, "
+            "or replug the cable), then enter {ip} in the connection bar and "
+            "connect manually."
+        ),
+        "zh": (
+            "LAN IP 已改为 {ip}，但重连失败: {error}。"
+            "请确认 PC 已获取新网段 IP（可执行 ipconfig /renew 或重新插拔网线），"
+            "然后在连接栏输入 {ip} 手动连接。"
+        ),
+    },
     "fan_mode_set": {"en": "Fan mode: {mode}", "zh": "风扇模式: {mode}"},
     "fan_mode_failed": {"en": "Failed to set fan mode", "zh": "设置风扇模式失败"},
     # SimulationPanel

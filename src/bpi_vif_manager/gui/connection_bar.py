@@ -93,6 +93,10 @@ class ConnectionBar(QWidget):
         """Return the current host value."""
         return self._host_input.text().strip()
 
+    def set_host(self, host: str) -> None:
+        """Update the host input value (e.g., after the BPi address changes)."""
+        self._host_input.setText(host)
+
     def get_password(self) -> str:
         """Return the current password value."""
         return self._password_input.text()

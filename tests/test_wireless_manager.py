@@ -1,0 +1,221 @@
+import json
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from threading import Thread
+
+import pytest
+
+from bpi_vif_manager.ubus_client import UbusClient
+from bpi_vif_manager.wireless_manager import WirelessManager
+
+
+class WmUbusHandler(BaseHTTPRequestHandler):
+    """Fake ubus with UCI/iwinfo/rc support (ubus HTTP API format)."""
+
+    received_calls: list[tuple[str, dict]] = []  # (obj.method, params)
+
+    def do_POST(self):
+        length = int(self.headers["Content-Length"])
+        body = json.loads(self.rfile.read(length))
+        method = body.get("method", "")
+        params = body.get("params", [])
+        req_id = body["id"]
+
+        if method != "call" or len(params) < 3:
+            self._ok(req_id, {})
+            return
+
+        obj = params[1]
+        obj_method = params[2]
+        obj_params = params[3] if len(params) > 3 else {}
+        full_method = f"{obj}.{obj_method}"
+        WmUbusHandler.received_calls.append((full_method, obj_params))
+
+        if obj == "session" and obj_method == "login":
+            self._ok(req_id, {"ubus_rpc_session": "tok_1"})
+
+        elif obj == "uci" and obj_method == "get":
+            cfg = obj_params.get("config", "")
+            section = obj_params.get("section", "")
+            if cfg == "wireless" and not section:
+                self._ok(
+                    req_id,
+                    {
+                        "values": {
+                            "radio0": {
+                                ".name": "radio0",
+                                ".type": "wifi-device",
+                                "type": "mac80211",
+                                "path": "platform/soc/18000000.wifi",
+                                "band": "2g",
+                                "channel": "1",
+                                "htmode": "HE20",
+                                "country": "CN",
+                            },
+                            "default_radio0": {
+                                ".name": "default_radio0",
+                                ".type": "wifi-iface",
+                                "device": "radio0",
+                                "mode": "ap",
+                                "ssid": "ImmortalWrt",
+                            },
+                            "radio1": {
+                                ".name": "radio1",
+                                ".type": "wifi-device",
+                                "type": "mac80211",
+                                "path": "platform/soc/18000000.wifi+1",
+                                "band": "5g",
+                                "channel": "36",
+                                "htmode": "HE80",
+                                "country": "CN",
+                            },
+                            "default_radio1": {
+                                ".name": "default_radio1",
+                                ".type": "wifi-iface",
+                                "device": "radio1",
+                                "mode": "ap",
+                                "ssid": "ImmortalWrt",
+                            },
+                            "vif_0": {
+                                ".name": "vif_0",
+                                ".type": "wifi-iface",
+                                "device": "radio0",
+                                "mode": "sta",
+                                "ssid": "TestSSID",
+                                "bssid": "AA:BB:CC:DD:EE:01",
+                                "macaddr": "02:AB:CD:EF:01:02",
+                                "disabled": "0",
+                            },
+                        }
+                    },
+                )
+            else:
+                self._ok(req_id, {})
+
+        elif obj == "uci" and obj_method in ("add", "set", "delete", "commit"):
+            self._ok(req_id, {})
+
+        elif obj == "iwinfo" and obj_method == "scan":
+            self._ok(
+                req_id,
+                {
+                    "results": [
+                        {
+                            "ssid": "HomeAP",
+                            "bssid": "AA:BB:CC:DD:EE:01",
+                            "channel": 1,
+                            "signal": -45,
+                            "encryption": {"enabled": True, "auth_sae": True},
+                            "frequency": 2412,
+                        },
+                        {
+                            "ssid": "OfficeAP",
+                            "bssid": "AA:BB:CC:DD:EE:02",
+                            "channel": 6,
+                            "signal": -62,
+                            "encryption": {"enabled": True, "auth_sae": True},
+                            "frequency": 2437,
+                        },
+                    ]
+                },
+            )
+
+        elif obj == "rc" and obj_method == "init":
+            self._ok(req_id, {})
+
+        else:
+            self._ok(req_id, {})
+
+    def _ok(self, req_id, data):
+        resp = json.dumps({"jsonrpc": "2.0", "id": req_id, "result": [0, data]})
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.end_headers()
+        self.wfile.write(resp.encode())
+
+    def log_message(self, format, *args):
+        pass
+
+
+@pytest.fixture
+def wm_server():
+    WmUbusHandler.received_calls.clear()
+    server = HTTPServer(("127.0.0.1", 0), WmUbusHandler)
+    port = server.server_address[1]
+    thread = Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    yield f"127.0.0.1:{port}"
+    server.shutdown()
+
+
+@pytest.fixture
+def manager(wm_server) -> WirelessManager:
+    host, port = wm_server.split(":")
+    client = UbusClient(host=host, port=int(port))
+    client.login("root", "testpass")
+    return WirelessManager(client)
+
+
+class TestGetRadios:
+    def test_returns_two_radios(self, manager: WirelessManager):
+        radios = manager.get_radios()
+        assert len(radios) == 2
+        assert radios[0].name == "radio0"
+        assert radios[0].band == "2g"
+        assert radios[0].channel == 1
+        assert radios[1].name == "radio1"
+        assert radios[1].band == "5g"
+
+
+class TestScan:
+    def test_scan_returns_ap_list(self, manager: WirelessManager):
+        aps = manager.scan("radio0")
+        assert len(aps) == 2
+        assert aps[0].ssid == "HomeAP"
+        assert aps[0].bssid == "AA:BB:CC:DD:EE:01"
+        assert aps[0].signal == -45
+
+
+class TestCreateVif:
+    def test_create_vif_commits_and_restarts(self, manager: WirelessManager):
+        from bpi_vif_manager.models import VifConfig
+
+        WmUbusHandler.received_calls.clear()
+        cfg = VifConfig(
+            index=0,
+            radio_name="radio0",
+            ssid="HomeAP",
+            bssid="AA:BB:CC:DD:EE:01",
+            encryption="sae-mixed",
+            key="password",
+            macaddr="02:AB:CD:EF:01:02",
+        )
+        manager.create_vif(cfg)
+        methods = [m for m, _ in WmUbusHandler.received_calls]
+        assert "uci.add" in methods
+        assert "uci.commit" in methods
+        assert "rc.init" in methods
+
+
+class TestDeleteVif:
+    def test_delete_vif_commits_and_restarts(self, manager: WirelessManager):
+        WmUbusHandler.received_calls.clear()
+        manager.delete_vif(0)
+        methods = [m for m, _ in WmUbusHandler.received_calls]
+        assert "uci.delete" in methods
+        assert "uci.commit" in methods
+        assert "rc.init" in methods
+
+
+class TestGetVifStatus:
+    def test_returns_vif_status_for_existing_vif(self, manager: WirelessManager):
+        status = manager.get_vif_status(0)
+        assert status is not None
+        assert status.index == 0
+        assert status.radio_name == "radio0"
+        assert status.ssid == "TestSSID"
+        assert status.bssid == "AA:BB:CC:DD:EE:01"
+        assert status.macaddr == "02:AB:CD:EF:01:02"
+
+    def test_returns_none_for_nonexistent_vif(self, manager: WirelessManager):
+        status = manager.get_vif_status(99)
+        assert status is None

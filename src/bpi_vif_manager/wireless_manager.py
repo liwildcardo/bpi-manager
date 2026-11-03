@@ -1,0 +1,457 @@
+"""VIF lifecycle management via ubus/UCI."""
+
+from __future__ import annotations
+
+import re
+
+from bpi_vif_manager.models import ApInfo, RadioInfo, VifConfig, VifStatus
+from bpi_vif_manager.simulation._ssh import ssh_exec
+from bpi_vif_manager.ubus_client import UbusClient
+
+_DEFAULT_MAX_STAS = 19
+
+
+class WirelessManager:
+    """Orchestrates VIF creation, deletion, scanning, and status queries."""
+
+    def __init__(self, client: UbusClient, username: str = "root"):
+        self._client = client
+        self._ssh_username = username
+        self._cached_max_stas: int | None = None
+
+    def _get_wireless_config(self) -> dict:
+        """Get full wireless UCI config."""
+        result = self._client.uci_get("wireless")
+        return result.get("values", {}) if isinstance(result, dict) else {}
+
+    def get_radios(self) -> list[RadioInfo]:
+        """Query radio configuration from UCI wireless config."""
+        config = self._get_wireless_config()
+        radios: list[RadioInfo] = []
+        for key in sorted(config.keys()):
+            entry = config[key]
+            if entry.get(".type") != "wifi-device":
+                continue
+            radios.append(
+                RadioInfo(
+                    name=entry.get(".name", key),
+                    band=entry.get("band", "unknown"),
+                    channel=int(entry.get("channel", 0)),
+                    htmode=entry.get("htmode", ""),
+                    device_path=entry.get("path", ""),
+                )
+            )
+        return radios
+
+    def _get_phy_name(self, radio_name: str) -> str:
+        """Resolve radio config name to phy name.
+
+        radio0 → phy0, radio1 → phy1 (standard OpenWrt naming).
+        """
+        # Extract index from radio name (e.g. "radio0" → 0)
+        try:
+            idx = int(radio_name.replace("radio", ""))
+        except ValueError:
+            return radio_name
+        return f"phy{idx}"
+
+    def scan(self, radio_name: str) -> list[ApInfo]:
+        """Scan for APs using the specified radio. Returns list of ApInfo."""
+        phy_name = self._get_phy_name(radio_name)
+        result = self._client.call("iwinfo", "scan", {"device": phy_name})
+        aps: list[ApInfo] = []
+        if not isinstance(result, dict):
+            return aps
+
+        for entry in result.get("results", []):
+            enc = entry.get("encryption", {})
+            enc_str = self._format_encryption(enc)
+            uci_enc = self._encryption_to_uci(enc)
+            aps.append(
+                ApInfo(
+                    ssid=entry.get("ssid", ""),
+                    bssid=entry.get("bssid", ""),
+                    channel=entry.get("channel", 0),
+                    signal=entry.get("signal", 0),
+                    encryption=enc_str,
+                    frequency=entry.get("frequency", 0),
+                    uci_encryption=uci_enc,
+                )
+            )
+        return aps
+
+    def _restart_wireless(self) -> None:
+        """Restart wireless service to apply config changes."""
+        try:
+            self._client.call("rc", "init", {"name": "wireless", "action": "restart"})
+        except Exception:
+            pass
+
+    def _configure_vif(self, config: VifConfig) -> None:
+        """Add UCI configs for a single VIF (no commit/restart)."""
+        # 1. Add wifi-iface
+        self._client.uci_add(
+            "wireless",
+            "wifi-iface",
+            config.section_name,
+            {
+                "device": config.radio_name,
+                "mode": "sta",
+                "network": config.network_name,
+                "ssid": config.ssid,
+                "bssid": config.bssid,
+                "encryption": config.encryption,
+                "key": config.key,
+                "macaddr": config.macaddr,
+                "disabled": "0",
+            },
+        )
+
+        # 2. Add network interface
+        self._client.uci_add(
+            "network",
+            "interface",
+            config.network_name,
+            {"proto": "dhcp"},
+        )
+
+        # 3. Add firewall zone
+        zone_name = config.firewall_zone_name
+        self._client.uci_add(
+            "firewall",
+            "zone",
+            f"{zone_name}_cfg",
+            {
+                "name": zone_name.replace("_zone", ""),
+                "network": config.network_name,
+                "input": "REJECT",
+                "output": "ACCEPT",
+                "forward": "REJECT",
+            },
+        )
+
+        # 4. Add firewall forwarding (VIF -> WAN)
+        self._client.uci_add(
+            "firewall",
+            "forwarding",
+            f"{zone_name}_fwd",
+            {"src": zone_name.replace("_zone", ""), "dest": "wan"},
+        )
+
+    def create_vif(self, config: VifConfig) -> None:
+        """Create a single VIF: configure + commit + restart."""
+        self._configure_vif(config)
+        self._client.uci_commit("wireless")
+        self._client.uci_commit("network")
+        self._client.uci_commit("firewall")
+        self._restart_wireless()
+
+    def create_vifs(self, configs: list[VifConfig]) -> None:
+        """Create multiple VIFs: configure all, then commit + restart once."""
+        for cfg in configs:
+            self._configure_vif(cfg)
+        self._client.uci_commit("wireless")
+        self._client.uci_commit("network")
+        self._client.uci_commit("firewall")
+        self._restart_wireless()
+
+    def cleanup_all_vifs(self) -> None:
+        """Remove all VIF configs and restart wireless. Used on exit."""
+        config = self._get_wireless_config()
+        for key, entry in config.items():
+            if entry.get(".type") != "wifi-iface":
+                continue
+            if not entry.get(".name", "").startswith("vif_"):
+                continue
+            section = entry[".name"]
+            index_str = section.replace("vif_", "")
+            network = f"vif{index_str}_net"
+            zone_cfg = f"vif{index_str}_zone_cfg"
+            zone_fwd = f"vif{index_str}_zone_fwd"
+            for cfg_name, sec in [
+                ("firewall", zone_fwd),
+                ("firewall", zone_cfg),
+                ("network", network),
+                ("wireless", section),
+            ]:
+                try:
+                    self._client.uci_delete(cfg_name, sec)
+                except Exception:
+                    pass
+        try:
+            self._client.uci_commit("wireless")
+            self._client.uci_commit("network")
+            self._client.uci_commit("firewall")
+            self._restart_wireless()
+        except Exception:
+            pass
+
+    def discover_existing_vifs(self) -> dict[str, list[int]]:
+        """Scan UCI for residual VIF configs from previous sessions.
+
+        Returns a dict mapping radio_name -> list of VIF indices.
+        """
+        config = self._get_wireless_config()
+        result: dict[str, list[int]] = {}
+        for _key, entry in config.items():
+            if entry.get(".type") != "wifi-iface":
+                continue
+            name = entry.get(".name", "")
+            if not name.startswith("vif_"):
+                continue
+            try:
+                index = int(name.replace("vif_", ""))
+            except ValueError:
+                continue
+            device = entry.get("device", "")
+            result.setdefault(device, []).append(index)
+        return result
+
+    def get_max_stas(self) -> int:
+        """Detect max STA interfaces from ``iw list`` output.
+
+        Parses the ``#{ managed } <= N`` line.  Caches the result so
+        subsequent calls are free.  Falls back to _DEFAULT_MAX_STAS on
+        any failure.
+        """
+        if self._cached_max_stas is not None:
+            return self._cached_max_stas
+        try:
+            out = ssh_exec(self._client.host, self._ssh_username, "iw list", timeout=10).stdout
+            match = re.search(r"#\{\s*managed\s*\}\s*<=\s*(\d+)", out)
+            if match:
+                self._cached_max_stas = int(match.group(1))
+                return self._cached_max_stas
+        except Exception:
+            pass
+        self._cached_max_stas = _DEFAULT_MAX_STAS
+        return self._cached_max_stas
+
+    def max_stas_per_radio(self) -> int:
+        """Hardware limit: max STA interfaces per radio."""
+        return self.get_max_stas()
+
+    def get_system_info(self) -> dict:
+        """Get system info via ubus (CPU load, memory, uptime)."""
+        try:
+            board = self._client.call("system", "board", {})
+            info = self._client.call("system", "info", {})
+            return {"board": board, "info": info}
+        except Exception:
+            return {}
+
+    def has_fan_hardware(self) -> bool:
+        """Check whether PWM fan hardware is present.
+
+        Returns True if ``/sys/class/hwmon/hwmon1/pwm1_enable`` exists on
+        the remote host.
+        """
+        try:
+            ssh_exec(
+                self._client.host,
+                self._ssh_username,
+                "test -f /sys/class/hwmon/hwmon1/pwm1_enable",
+                timeout=10,
+            )
+            return True
+        except Exception:
+            return False
+
+    def get_temperatures(self) -> dict[str, float]:
+        """Get temperature readings via SSH (sysfs not accessible via ubus)."""
+
+        result: dict[str, float] = {}
+        try:
+            out = ssh_exec(
+                self._client.host,
+                self._ssh_username,
+                "cat /sys/class/hwmon/hwmon0/temp1_input "
+                "/sys/class/hwmon/hwmon2/temp1_input "
+                "/sys/class/hwmon/hwmon3/temp1_input 2>/dev/null",
+                timeout=10,
+            ).stdout
+            lines = out.strip().split("\n")
+            labels = ["cpu", "wifi_2g", "wifi_5g"]
+            for i, line in enumerate(lines):
+                try:
+                    result[labels[i]] = int(line.strip()) / 1000.0
+                except (ValueError, IndexError):
+                    pass
+        except Exception:
+            pass
+        return result
+
+    def set_fan_mode(self, mode: str) -> bool:
+        """Set fan mode: 'auto', 'off', or 'on' (manual max).
+
+        PWM polarity on BPi-R3 Mini is inverted:
+        pwm1=0 → full speed, pwm1=255 → stopped.
+
+        When switching to auto, reset pwm1 to 255 first so the thermal
+        governor starts from a clean state (fan off). Without this, the
+        kernel retains the previous manual pwm1 value and won't update
+        it until a temperature threshold is crossed.
+        """
+        pwm_en = "/sys/class/hwmon/hwmon1/pwm1_enable"
+        pwm_val = "/sys/class/hwmon/hwmon1/pwm1"
+        if mode == "auto":
+            # Reset pwm1 to stopped before handing control to the governor
+            cmd = f"echo 255 > {pwm_val} && echo 1 > {pwm_en}"
+        elif mode == "off":
+            # pwm1=255 = stopped (inverted polarity)
+            cmd = f"echo 2 > {pwm_en} && echo 255 > {pwm_val}"
+        elif mode == "on":
+            # pwm1=0 = full speed (inverted polarity)
+            cmd = f"echo 2 > {pwm_en} && echo 0 > {pwm_val}"
+        else:
+            return False
+        try:
+            ssh_exec(self._client.host, self._ssh_username, cmd, timeout=10)
+            return True
+        except Exception:
+            return False
+
+    def get_fan_status(self) -> dict:
+        """Get fan PWM status via SSH."""
+        try:
+            out = ssh_exec(
+                self._client.host,
+                self._ssh_username,
+                "cat /sys/class/hwmon/hwmon1/pwm1_enable /sys/class/hwmon/hwmon1/pwm1 2>/dev/null",
+                timeout=10,
+            ).stdout
+            lines = out.strip().split("\n")
+            enable = int(lines[0].strip()) if len(lines) > 0 else 1
+            pwm = int(lines[1].strip()) if len(lines) > 1 else 0
+            return {"enable": enable, "pwm": pwm}
+        except Exception:
+            return {"enable": 1, "pwm": 0}
+
+    def get_interface_statuses(self) -> dict[str, dict]:
+        """Get network interface statuses via network.interface.dump.
+
+        Returns dict mapping interface name -> {up: bool, ip: str}.
+        """
+        try:
+            result = self._client.call("network.interface", "dump", {})
+        except Exception:
+            return {}
+        ifaces = result.get("interface", []) if isinstance(result, dict) else []
+        out: dict[str, dict] = {}
+        for iface in ifaces:
+            name = iface.get("interface", "")
+            up = iface.get("up", False)
+            addrs = iface.get("ipv4-address", [])
+            ip = addrs[0].get("address", "") if addrs else ""
+            out[name] = {"up": up, "ip": ip}
+        return out
+
+    def get_vif_network_name(self, index: int) -> str:
+        """Get the UCI network interface name for a VIF."""
+        return f"vif{index}_net"
+
+    def renew_dhcp(self, network_name: str) -> bool:
+        """Trigger DHCP renew for a network interface."""
+        try:
+            self._client.call("network.interface", "renew", {"interface": network_name})
+            return True
+        except Exception:
+            return False
+
+    def delete_vif(self, index: int) -> None:
+        """Delete a VIF by index, removing all related UCI configs."""
+        section = f"vif_{index}"
+        network = f"vif{index}_net"
+        zone_cfg = f"vif{index}_zone_cfg"
+        zone_fwd = f"vif{index}_zone_fwd"
+
+        # Delete in reverse order of creation
+        for config_name, section_name in [
+            ("firewall", zone_fwd),
+            ("firewall", zone_cfg),
+            ("network", network),
+            ("wireless", section),
+        ]:
+            try:
+                self._client.uci_delete(config_name, section_name)
+            except Exception:
+                pass  # Section may not exist
+
+        self._client.uci_commit("wireless")
+        self._client.uci_commit("network")
+        self._client.uci_commit("firewall")
+        self._restart_wireless()
+
+    def get_vif_status(self, index: int) -> VifStatus | None:
+        """Get VIF config status from UCI (no live runtime status)."""
+        section = f"vif_{index}"
+        config = self._get_wireless_config()
+
+        for key, entry in config.items():
+            if entry.get(".type") != "wifi-iface":
+                continue
+            if entry.get(".name") == section:
+                device = entry.get("device", "")
+                return VifStatus(
+                    index=index,
+                    radio_name=device,
+                    ssid=entry.get("ssid", ""),
+                    bssid=entry.get("bssid", ""),
+                    ip_address="",  # not available via UCI
+                    state="configured" if entry.get("disabled", "0") == "0" else "disabled",
+                    macaddr=entry.get("macaddr", ""),
+                )
+        return None
+
+    @staticmethod
+    def _format_encryption(enc: dict) -> str:
+        """Convert iwinfo encryption dict to a human-readable label."""
+        if not enc.get("enabled", False):
+            return "open"
+        wpa_versions = enc.get("wpa", [])
+        auth = enc.get("authentication", [])
+        if enc.get("wep"):
+            return "WEP"
+        if not wpa_versions:
+            return "WPA"
+        has_sae = "sae" in auth
+        has_psk = "psk" in auth
+        versions = set(wpa_versions)
+        if has_sae and 3 in versions:
+            if has_psk:
+                return "WPA2/WPA3-SAE"
+            return "WPA3-SAE"
+        if has_psk:
+            if versions == {2}:
+                return "WPA2-PSK"
+            if 1 in versions and 2 in versions:
+                return "WPA/WPA2-PSK"
+            if 1 in versions:
+                return "WPA-PSK"
+        return "WPA"
+
+    @staticmethod
+    def _encryption_to_uci(enc: dict) -> str:
+        """Convert iwinfo encryption dict to OpenWrt UCI encryption value."""
+        if not enc.get("enabled", False):
+            return "none"
+        if enc.get("wep"):
+            return "wep"
+        wpa_versions = set(enc.get("wpa", []))
+        auth = set(enc.get("authentication", []))
+        if not wpa_versions:
+            return "none"
+        has_sae = "sae" in auth
+        has_psk = "psk" in auth
+        if has_sae:
+            if has_psk:
+                return "sae-mixed"
+            return "sae"
+        if has_psk:
+            if wpa_versions == {2}:
+                return "psk2"
+            if wpa_versions == {1, 2}:
+                return "psk-mixed"
+            if wpa_versions == {1}:
+                return "psk"
+        return "psk2"

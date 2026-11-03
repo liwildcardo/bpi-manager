@@ -46,7 +46,10 @@ def test_ssh_timeout_still_reconnects(monkeypatch):
     worker.error.connect(lambda stage, detail: errors.append(stage))
     worker.run()
     assert manager.set_lan_ip.call_args.args == ("192.168.2.1",)
-    probe.assert_called_once_with("192.168.2.1", "root", "pw")
+    probe.assert_called_once()
+    args, kwargs = probe.call_args
+    assert args == ("192.168.2.1", "root", "pw")
+    assert callable(kwargs.get("should_abort"))
     assert len(successes) == 1 and errors == []
 
 
@@ -67,3 +70,37 @@ def test_reconnect_failure_reports_reconnect_stage(monkeypatch):
     worker.run()
     assert errors == ["reconnect"]
     assert successes == []
+
+
+def test_cancelled_worker_is_noop():
+    manager = MagicMock()
+    worker = _make_worker(manager)
+    worker.cancel()
+    worker.run()
+    manager.set_lan_ip.assert_not_called()
+
+
+def test_probe_receives_abort_check(monkeypatch):
+    manager = MagicMock()
+    worker = _make_worker(manager)
+    monkeypatch.setattr(
+        "bpi_vif_manager.gui.workers.ssh_exec",
+        MagicMock(return_value=None),
+    )
+    seen: dict = {}
+
+    def fake_probe(host, username, password, **kwargs):
+        seen.update(kwargs)
+        return MagicMock()
+
+    monkeypatch.setattr("bpi_vif_manager.gui.workers.probe_login", fake_probe)
+    monkeypatch.setattr(
+        "bpi_vif_manager.wireless_manager.WirelessManager.get_radios",
+        lambda self: [],
+    )
+    successes = []
+    worker.success.connect(lambda *_: successes.append(True))
+    worker.run()
+    assert "should_abort" in seen
+    assert callable(seen["should_abort"]) and seen["should_abort"]() is False
+    assert len(successes) == 1

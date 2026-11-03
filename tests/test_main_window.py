@@ -44,3 +44,19 @@ def test_apply_rejects_invalid_ip(qapp):
     w._on_apply_lan_ip("not-an-ip")
     assert w._lan_ip_worker is None
     w._manager.set_lan_ip.assert_not_called()
+
+
+def test_close_cancels_lan_ip_worker_and_skips_cleanup(qapp, monkeypatch):
+    w = _window_with_manager(qapp)
+    worker = MagicMock()
+    w._lan_ip_worker = worker
+    w._vif_indices = {"radio0": [0]}
+    cleanup_cls = MagicMock()
+    monkeypatch.setattr("bpi_vif_manager.gui.main_window._CleanupWorker", cleanup_cls)
+    monkeypatch.setattr("bpi_vif_manager.gui.main_window.QEventLoop", MagicMock())
+    event = MagicMock()
+    w.closeEvent(event)
+    worker.cancel.assert_called_once()
+    worker.wait.assert_called_once()
+    cleanup_cls.assert_not_called()
+    event.accept.assert_called_once()

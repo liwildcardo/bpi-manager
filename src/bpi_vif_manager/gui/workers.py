@@ -545,8 +545,15 @@ class ChangeLanIpWorker(QThread):
         self.username = username
         self.password = password
         self.new_ip = new_ip
+        self._cancelled = False
+
+    def cancel(self) -> None:
+        """Ask the worker to stop at the next opportunity (probe loop)."""
+        self._cancelled = True
 
     def run(self) -> None:
+        if self._cancelled:
+            return
         # 1. Write UCI config (connection still alive; failures are "write" stage)
         self.log.emit(f"Changing LAN IP to {self.new_ip} (writing UCI)...", "INFO")
         try:
@@ -569,8 +576,15 @@ class ChangeLanIpWorker(QThread):
         # 3. Probe the new address until login succeeds (or timeout)
         self.log.emit(f"Waiting for device at {self.new_ip}...", "INFO")
         try:
-            client = probe_login(self.new_ip, self.username, self.password)
+            client = probe_login(
+                self.new_ip,
+                self.username,
+                self.password,
+                should_abort=lambda: self._cancelled,
+            )
         except LanIpError as e:
+            if self._cancelled:
+                return
             self.error.emit("reconnect", str(e))
             return
 

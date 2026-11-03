@@ -104,3 +104,17 @@ def test_factory_exception_is_retried():
             client_factory=factory,
         )
     assert factory.call_count >= 1
+
+
+def test_probe_aborts_when_flag_set():
+    factory = MagicMock()
+    with pytest.raises(LanIpError):
+        probe_login(
+            "192.168.2.1",
+            "root",
+            "pw",
+            sleep=lambda s: None,
+            client_factory=factory,
+            should_abort=lambda: True,
+        )
+    factory.assert_not_called()

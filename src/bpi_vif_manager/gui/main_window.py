@@ -353,19 +353,28 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event) -> None:  # noqa: N802
         """Clean up all VIFs on BPi before closing."""
+        # A LAN IP change may be in flight: cancel it first (the probe loop
+        # aborts within one attempt) and skip exit cleanup when the address it
+        # is changing to makes the old manager unreachable.
+        lan_change_in_flight = self._lan_ip_worker is not None
+        if lan_change_in_flight:
+            self._lan_ip_worker.cancel()
+            self._lan_ip_worker.wait(10000)
         self._stop_polling()
         if hasattr(self, "_sim_worker") and self._sim_worker:
             self._sim_worker.cancel()
         for worker in self._capture_workers.values():
             worker.cancel()
         self._capture_workers.clear()
-        if self._manager and self._vif_indices:
+        if self._manager and self._vif_indices and not lan_change_in_flight:
             self._log_panel.log(tr("cleanup_vifs"))
             loop = QEventLoop()
             worker = _CleanupWorker(self._manager, self)
             worker.finished.connect(loop.quit)
             worker.start()
             loop.exec()
+        elif self._manager and self._vif_indices:
+            self._log_panel.log(tr("cleanup_skipped_lan_change"), "WARN")
         event.accept()
 
     def _on_connect(self, host: str, username: str, password: str) -> None:

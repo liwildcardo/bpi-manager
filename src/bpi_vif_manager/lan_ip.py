@@ -22,16 +22,21 @@ def probe_login(
     interval_s: float = 2.0,
     sleep: Callable[[float], None] = time.sleep,
     client_factory: Callable[[str], UbusClient] = UbusClient,
+    should_abort: Callable[[], bool] | None = None,
 ) -> UbusClient:
     """Probe the device at ``host`` until a ubus login succeeds.
 
     Retries ``client_factory`` + ``login`` every ``interval_s`` seconds until
     ``timeout_s`` elapses, then raises LanIpError. Login cannot distinguish a
     wrong password from a connection failure, so both retry until timeout.
-    Always attempts at least once before checking the deadline.
+    Always attempts at least once before checking the deadline. When
+    ``should_abort`` returns True, raises LanIpError immediately (checked
+    before every attempt, so cancellation latency is bounded by one attempt).
     """
     deadline = time.monotonic() + timeout_s
     while True:
+        if should_abort is not None and should_abort():
+            raise LanIpError(f"Probing {host} aborted")
         try:
             client = client_factory(host)
             if client.login(username, password):
@@ -57,13 +62,7 @@ def validate_lan_ip(new_ip: str, current_ip: str) -> str:
         ip = ipaddress.IPv4Address(value)
     except ipaddress.AddressValueError as e:
         raise ValueError(f"Invalid IPv4 address: {value}") from e
-    if (
-        ip.is_unspecified
-        or ip.is_loopback
-        or ip.is_multicast
-        or ip.is_link_local
-        or ip.is_reserved
-    ):
+    if ip.is_unspecified or ip.is_loopback or ip.is_multicast or ip.is_link_local or ip.is_reserved:
         raise ValueError(f"Address is not usable as a LAN IP: {value}")
     if value == current_ip.strip():
         raise ValueError(f"New address is the same as the current one: {value}")

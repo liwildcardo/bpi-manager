@@ -157,6 +157,13 @@ _TRANSLATIONS: dict[str, dict[str, str]] = {
         "en": "All VIFs deleted.",
         "zh": "所有 VIF 已删除。",
     },
+    "cleanup_skipped_lan_change": {
+        "en": (
+            "Skipping VIF cleanup: a LAN IP change is in progress. "
+            "Residual VIFs will be discovered on next connect."
+        ),
+        "zh": "跳过 VIF 清理：LAN IP 修改进行中。残留 VIF 将在下次连接时自动发现。",
+    },
     "scan_unavailable": {"en": "Scan Unavailable", "zh": "扫描不可用"},
     "scan_blocked_max_vifs": {
         "en": "VIF count reached hardware limit ({max}). Scan unavailable. Delete some VIFs first.",

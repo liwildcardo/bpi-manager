@@ -29,6 +29,15 @@ def test_ipv6_raises():
         validate_lan_ip("fe80::1", "192.168.1.1")
 
 
+@pytest.mark.parametrize(
+    "bad",
+    ["0.0.0.0", "127.0.0.1", "224.0.0.1", "255.255.255.255", "169.254.1.1", "240.0.0.1"],
+)
+def test_unusable_address_classes_raise(bad):
+    with pytest.raises(ValueError):
+        validate_lan_ip(bad, "192.168.1.1")
+
+
 def test_probe_success_first_try():
     client = MagicMock()
     client.login.return_value = True

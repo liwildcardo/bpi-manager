@@ -57,6 +57,14 @@ def validate_lan_ip(new_ip: str, current_ip: str) -> str:
         ip = ipaddress.IPv4Address(value)
     except ipaddress.AddressValueError as e:
         raise ValueError(f"Invalid IPv4 address: {value}") from e
+    if (
+        ip.is_unspecified
+        or ip.is_loopback
+        or ip.is_multicast
+        or ip.is_link_local
+        or ip.is_reserved
+    ):
+        raise ValueError(f"Address is not usable as a LAN IP: {value}")
     if value == current_ip.strip():
         raise ValueError(f"New address is the same as the current one: {value}")
     return str(ip)

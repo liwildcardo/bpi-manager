@@ -132,6 +132,8 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------
 
     def _on_start_simulation(self, config: SimulationConfig) -> None:
+        if self._lan_ip_change_in_progress():
+            return
         if not self._manager:
             return
         vif_list: list[dict] = []
@@ -212,6 +214,8 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------
 
     def _on_start_capture(self, config: dict) -> None:
+        if self._lan_ip_change_in_progress():
+            return
         if self._capture_workers:
             self._log_panel.log("Capture already in progress.", "WARN")
             return
@@ -347,6 +351,17 @@ class MainWindow(QMainWindow):
         """Flat list of all VIF indices across all radios."""
         return [idx for indices in self._vif_indices.values() for idx in indices]
 
+    def _lan_ip_change_in_progress(self) -> bool:
+        """True (logging a busy warning) while a LAN IP change is running.
+
+        Device operations against the old, soon-to-be-unreachable manager are
+        refused for the whole change window.
+        """
+        if self._lan_ip_worker:
+            self._log_panel.log(tr("lan_ip_busy"), "WARN")
+            return True
+        return False
+
     def _vif_count_for_radio(self, radio_name: str) -> int:
         """Count VIFs on a specific radio."""
         return len(self._vif_indices.get(radio_name, []))
@@ -466,6 +481,8 @@ class MainWindow(QMainWindow):
             self._log_panel.log(tr("fan_mode_failed"), "ERROR")
 
     def _on_scan(self, radio_name: str) -> None:
+        if self._lan_ip_change_in_progress():
+            return
         if not self._manager:
             return
         if self._vif_count_for_radio(radio_name) >= self._max_stas:
@@ -501,6 +518,8 @@ class MainWindow(QMainWindow):
         key: str,
         count: int = 1,
     ) -> None:
+        if self._lan_ip_change_in_progress():
+            return
         if not self._manager:
             return
         if self._vif_operation_in_progress:
@@ -565,6 +584,8 @@ class MainWindow(QMainWindow):
         self._restart_polling()
 
     def _on_delete_all_vifs(self) -> None:
+        if self._lan_ip_change_in_progress():
+            return
         if not self._manager or not self._all_vif_indices():
             return
         if self._vif_operation_in_progress:
@@ -587,6 +608,8 @@ class MainWindow(QMainWindow):
         self._restart_polling()
 
     def _on_delete_vif(self, index: int) -> None:
+        if self._lan_ip_change_in_progress():
+            return
         if not self._manager:
             return
         if self._vif_operation_in_progress:

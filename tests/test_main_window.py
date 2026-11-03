@@ -60,3 +60,41 @@ def test_close_cancels_lan_ip_worker_and_skips_cleanup(qapp, monkeypatch):
     worker.wait.assert_called_once()
     cleanup_cls.assert_not_called()
     event.accept.assert_called_once()
+
+
+def test_device_ops_blocked_during_lan_change(qapp, monkeypatch):
+    from bpi_vif_manager.gui import main_window as mw
+    from bpi_vif_manager.gui.i18n import tr
+
+    # Prevent real threads/SSH if the guard is missing (RED must stay offline).
+    for name in (
+        "ScanWorker",
+        "CreateVifWorker",
+        "DeleteVifWorker",
+        "_CleanupWorker",
+        "SimulationWorker",
+        "CaptureWorker",
+        "CaptureManager",
+        "TrafficGenerator",
+        "StatusPollWorker",
+        "QEventLoop",
+    ):
+        monkeypatch.setattr(mw, name, MagicMock())
+
+    w = _window_with_manager(qapp)
+    w._lan_ip_worker = MagicMock()
+    w._vif_indices = {"radio0": [0]}
+    logs: list = []
+    w._log_panel.log = lambda msg, level="INFO": logs.append((msg, level))
+
+    w._on_scan("radio0")
+    w._on_create_vif(0, "radio0", "ssid", "bssid", "psk2", "pw")
+    w._on_delete_vif(0)
+    w._on_delete_all_vifs()
+    w._on_start_capture({"2g": True, "5g": False, "2g_channel": 36, "2g_bw": "HT20"})
+    w._on_start_simulation(MagicMock())
+
+    busy = tr("lan_ip_busy")
+    assert len(logs) == 6
+    assert all(msg == busy for msg, _ in logs)
+    assert w._capture_workers == {}

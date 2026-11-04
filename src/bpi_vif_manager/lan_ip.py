@@ -13,6 +13,38 @@ class LanIpError(Exception):
     """Raised when the device cannot be reached at the new address in time."""
 
 
+def format_lan_ipaddr(
+    new_ip: str,
+    current_ipaddr: str | list | None,
+    netmask: str | None = None,
+) -> str:
+    """Build the lan ``ipaddr`` value for ``new_ip``, preserving the prefix.
+
+    The device stores this option in CIDR form (`list ipaddr '192.168.1.1/24'`,
+    as LuCI edits it); writing a bare IP drops the prefix and netifd ends up
+    without a usable subnet. ``current_ipaddr`` may be the uci ``value`` shape:
+    a CIDR string, a legacy bare address, or a list of those. Falls back to the
+    legacy ``netmask`` option, then to /24.
+    """
+    value = ""
+    if isinstance(current_ipaddr, list):
+        value = str(current_ipaddr[0]) if current_ipaddr else ""
+    elif current_ipaddr is not None:
+        value = str(current_ipaddr)
+
+    prefix = None
+    if "/" in value:
+        suffix = value.rsplit("/", 1)[1]
+        if suffix.isdigit() and 0 <= int(suffix) <= 32:
+            prefix = suffix
+    if prefix is None and netmask:
+        try:
+            prefix = str(ipaddress.IPv4Network(f"0.0.0.0/{netmask}").prefixlen)
+        except ValueError:
+            prefix = None
+    return f"{new_ip}/{prefix or '24'}"
+
+
 def probe_login(
     host: str,
     username: str,

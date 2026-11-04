@@ -224,16 +224,28 @@ class TestGetVifStatus:
 
 def test_set_lan_ip_writes_and_commits():
     client = MagicMock()
+    client.uci_get.side_effect = [{"value": "192.168.1.1/24"}, {}]
     wm = WirelessManager(client)
-    wm.set_lan_ip("192.168.2.1")
-    client.uci_set.assert_called_once_with("network", "lan", {"ipaddr": "192.168.2.1"})
+    wm.set_lan_ip("192.168.100.1")
+    client.uci_set.assert_called_once_with("network", "lan", {"ipaddr": ["192.168.100.1/24"]})
     client.uci_commit.assert_called_once_with("network")
+
+
+def test_set_lan_ip_survives_missing_netmask():
+    from bpi_vif_manager.ubus_client import UbusError
+
+    client = MagicMock()
+    client.uci_get.side_effect = [{"value": "192.168.1.1/24"}, UbusError(4, "not found")]
+    wm = WirelessManager(client)
+    wm.set_lan_ip("192.168.100.1")
+    client.uci_set.assert_called_once_with("network", "lan", {"ipaddr": ["192.168.100.1/24"]})
 
 
 def test_set_lan_ip_propagates_error():
     client = MagicMock()
+    client.uci_get.side_effect = [{"value": "192.168.1.1/24"}, {}]
     client.uci_set.side_effect = RuntimeError("ubus rejected")
     wm = WirelessManager(client)
     with pytest.raises(RuntimeError):
-        wm.set_lan_ip("192.168.2.1")
+        wm.set_lan_ip("192.168.100.1")
     client.uci_commit.assert_not_called()

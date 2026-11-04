@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 
+from bpi_vif_manager.lan_ip import format_lan_ipaddr
 from bpi_vif_manager.models import ApInfo, RadioInfo, VifConfig, VifStatus
 from bpi_vif_manager.simulation._ssh import ssh_exec
 from bpi_vif_manager.ubus_client import UbusClient
@@ -359,9 +360,25 @@ class WirelessManager:
             return False
 
     def set_lan_ip(self, ip: str) -> None:
-        """Set the LAN interface IPv4 address (pending until network reload)."""
-        self._client.uci_set("network", "lan", {"ipaddr": ip})
+        """Set the LAN IPv4 address, preserving the current prefix (CIDR).
+
+        The lan section stores `list ipaddr '192.168.1.1/24'` (as LuCI edits
+        it); writing a bare IP drops the prefix and netifd ends up without a
+        usable subnet. Writes the value back in the same list form. Pending
+        until network reload.
+        """
+        current = self._lan_uci_value("ipaddr")
+        netmask = self._lan_uci_value("netmask")
+        value = format_lan_ipaddr(ip, current, netmask)
+        self._client.uci_set("network", "lan", {"ipaddr": [value]})
         self._client.uci_commit("network")
+
+    def _lan_uci_value(self, option: str) -> str | list | None:
+        """Read one lan option value; missing options are simply None."""
+        try:
+            return self._client.uci_get("network", "lan", option).get("value")
+        except Exception:
+            return None
 
     def delete_vif(self, index: int) -> None:
         """Delete a VIF by index, removing all related UCI configs."""

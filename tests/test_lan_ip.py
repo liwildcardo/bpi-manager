@@ -2,7 +2,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from bpi_vif_manager.lan_ip import LanIpError, probe_login, validate_lan_ip
+from bpi_vif_manager.lan_ip import LanIpError, format_lan_ipaddr, probe_login, validate_lan_ip
 
 
 def test_valid_ip_returns_stripped():
@@ -118,3 +118,25 @@ def test_probe_aborts_when_flag_set():
             should_abort=lambda: True,
         )
     factory.assert_not_called()
+
+
+def test_format_lan_ipaddr_preserves_cidr():
+    assert format_lan_ipaddr("192.168.100.1", "192.168.1.1/24") == "192.168.100.1/24"
+
+
+def test_format_lan_ipaddr_preserves_non_default_prefix():
+    assert format_lan_ipaddr("192.168.100.1", "10.0.0.1/16") == "192.168.100.1/16"
+
+
+def test_format_lan_ipaddr_accepts_list_value():
+    assert format_lan_ipaddr("192.168.100.1", ["192.168.1.1/24"]) == "192.168.100.1/24"
+
+
+def test_format_lan_ipaddr_falls_back_to_netmask_option():
+    assert format_lan_ipaddr("192.168.100.1", "192.168.1.1", "255.255.0.0") == "192.168.100.1/16"
+
+
+def test_format_lan_ipaddr_defaults_to_24():
+    assert format_lan_ipaddr("192.168.100.1", "192.168.1.1") == "192.168.100.1/24"
+    assert format_lan_ipaddr("192.168.100.1", None) == "192.168.100.1/24"
+    assert format_lan_ipaddr("192.168.100.1", "192.168.1.1/xx") == "192.168.100.1/24"

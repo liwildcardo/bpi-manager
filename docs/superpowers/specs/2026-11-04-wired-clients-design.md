@@ -85,17 +85,19 @@ config device 'eth1_<vid>'
 
 ### 5.2 WAN 口抑制（可复原）
 
-路由器不应看到 BPi 自己作为额外客户端（用户确认该杂音不可接受）。做法——创建第一个客户端时禁用 `network.wan`/`wan6`，并写入**标记节**记录"由本工具禁用、原状态为启用"：
+路由器不应看到 BPi 自己作为额外客户端（用户确认该杂音不可接受）。做法——创建第一个客户端时禁用 `network.wan`/`wan6` 中**当前启用**的接口，并写入**标记节**逐接口记录"由本工具禁用、原状态为启用"：
 
 ```
 config wcl_meta 'meta'
     option wan_disabled_by_tool '1'
+    option wan6_disabled_by_tool '1'
 ```
 
-- **只在 wan 当前为启用时**禁用并打标记；若用户本来就禁用了 wan，不碰、不记。
+- 标记为**逐接口触碰标记**：`wan_disabled_by_tool` / `wan6_disabled_by_tool` 各自**仅当**该接口原为启用、且由本工具禁用时才写入（示例中两个标记并存仅当两个接口都被本工具禁用）。
+- **逐接口判断**：只在该接口当前为启用时禁用并打对应标记；若用户本来就禁用了该接口（或该接口不存在），不碰、不记。wan 与 wan6 相互独立。
 - 禁用 = UCI 置 `disabled '1'`（字段名以实现时真机验证为准，见 §7）+ 立即 `ifdown`，保证 `network reload` 不会复活它。
 - **复原时机**：删除最后一个客户端、退出清理、或下次连接发现无残留 `wcl_*` 而标记存在（异常退出/重启后的自愈）。
-- **复原动作**：恢复 wan/wan6 启用 + 删除标记节。
+- **复原动作**：仅将标记节中**被标记**的接口（`wan_disabled_by_tool` / `wan6_disabled_by_tool`）恢复启用，用户自禁的接口保持原状；然后删除标记节。
 - 重启一致性：`wcl_*` 为持久 UCI（与无线同语义），重启后"wcl_* 在 → wan 禁用保持"，状态自洽；无残留则自愈还原。
 
 ### 5.3 状态推导
@@ -120,7 +122,7 @@ config wcl_meta 'meta'
 
 - `CreateWiredClientsWorker`（QThread）：逐个写 UCI → commit → reload → 等待 DHCP（每客户端超时 30s，同无线创建节奏）→ 逐条日志；设备端拒绝（内核/netifd 报错）如实报告该条失败。
 - `DeleteWiredClientsWorker`：删除对应 UCI 三段（zone/interface/device）+ VLAN 设备按引用计数回收 + commit + reload。
-- 退出清理：closeEvent 清理全部 wired 客户端，并按 §5.2 标记节复原 wan/wan6、删除标记（复用现有 `_CleanupWorker` 模式与"LAN 变更中跳过清理"的既有判定）。
+- 退出清理：closeEvent 清理全部 wired 客户端，并按 §5.2 标记节逐接口复原（仅恢复被标记的接口）、删除标记（复用现有 `_CleanupWorker` 模式与"LAN 变更中跳过清理"的既有判定）。
 
 ## 6. 测试
 

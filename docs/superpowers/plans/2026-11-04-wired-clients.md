@@ -14,7 +14,7 @@
 
 - **非侵入定义**（spec §2）：①不改变 BPi 系统固件；②工具下发的任何修改可复原——正常退出复原 + 异常后下次连接自愈。apk 安装为唯一例外。
 - **数量不设人为上限**（spec §7.3）：可创建数量由硬件/内核决定，与无线每 radio 19 个无关；设备端拒绝逐条报告。
-- UCI 命名（spec §5.1，逐字段）：device 节 `wclN_dev`（`name 'wclN'`、`type 'macvlan'`、`ifname 'eth1'` 或 `'eth1.<vid>'`、`mode 'private'`、`macaddr`）、interface 节 `wclN_net`（`proto 'dhcp'`、`device 'wclN'`）、firewall zone `wclN_zone`（`name 'wclN'`、`network 'wclN_net'`、`input 'REJECT'`、`output 'ACCEPT'`、`forward 'REJECT'`）、VLAN 节 `eth1_<vid>`（`name 'eth1.<vid>'`、`type '8021q'`、`ifname 'eth1'`、`vid '<vid>'`）、标记节 `wcl_meta 'meta'`（`wan_disabled_by_tool '1'`）。
+- UCI 命名（spec §5.1，逐字段）：device 节 `wclN_dev`（`name 'wclN'`、`type 'macvlan'`、`ifname 'eth1'` 或 `'eth1.<vid>'`、`mode 'private'`、`macaddr`）、interface 节 `wclN_net`（`proto 'dhcp'`、`device 'wclN'`）、firewall zone `wclN_zone`（`name 'wclN'`、`network 'wclN_net'`、`input 'REJECT'`、`output 'ACCEPT'`、`forward 'REJECT'`）、VLAN 节 `eth1_<vid>`（`name 'eth1.<vid>'`、`type '8021q'`、`ifname 'eth1'`、`vid '<vid>'`）、标记节 `wcl_meta 'meta'`（逐接口触碰标记 `wan_disabled_by_tool '1'` / `wan6_disabled_by_tool '1'`，各选项仅当该接口原为启用且被本工具禁用时写入；复原仅恢复被标记的接口并删除标记节）。
 - VLAN ID 范围 1–4094；留空 = untagged。MAC 为随机本地管理地址（`02:` 前缀 + 5 随机字节）。
 - 配置生效：`rc.init` ubus 调用 `{"name": "network", "action": "reload"}` + `{"name": "firewall", "action": "reload"}`（增量下发，lan 不受影响）。字段名与 init 动作若真机不符，以真机为准并回改 spec（spec §7.2）。
 - 状态三态（spec §5.3）：`carrier=false` → disconnect；`carrier=true` 且有 IP → online；`carrier=true` 无 IP → offline。载波源 = `network.device status {"name": "wclN"}` 的 `carrier`；IP 源 = `network.interface dump` 的 `wclN_net`。

@@ -63,7 +63,15 @@ ssh root@192.168.1.1 "sh /tmp/setup.sh"
 - 硬件限制自动检测（每个 Radio 最多 19 个 STA）
 - 一键删除所有 VIF
 
-### Tab 3: 客户端
+### Tab 3: 虚拟有线客户端
+
+- 在 WAN 口（eth1）上通过 macvlan 批量创建虚拟有线客户端，让路由器把 BPi 识别为多台独立有线终端
+- 每个客户端使用独立 MAC（随机本地管理地址）并通过独立 DHCP 获取 IP
+- 可选 VLAN ID（1–4094）：按 VLAN 打标分流，便于一根 trunk 线对接多台路由器
+- 状态表实时显示 MAC/VLAN/IP/状态（online / offline / disconnect，载波 + IP 双源判定）
+- 支持单个删除、全部删除、手动刷新与轮询间隔设置
+
+### 客户端列表（Tab 2 左侧面板）
 
 - 查看所有 VIF 的接口名称、MAC 地址、IP 地址
 - 实时状态：online（已关联+有IP）、offline（已关联+无IP）、disconnect（未关联）
@@ -96,9 +104,10 @@ ssh root@192.168.1.1 "sh /tmp/setup.sh"
 4. 选中目标 AP → 输入密码 → 设置数量 → 创建 VIF
 5. 等待 VIF 关联 + DHCP（自动，每步有日志）
 6. 切换到"客户端"标签页查看状态
-7. （可选）切换到"业务仿真"标签页配置并启动流量仿真
-8. （可选）切换到"抓包"标签页进行无线抓包
-9. 关闭 GUI 时自动清理 BPi 上所有 VIF
+7. （可选）切换到"虚拟有线客户端"标签页批量创建虚拟有线客户端
+8. （可选）切换到"业务仿真"标签页配置并启动流量仿真
+9. （可选）切换到"抓包"标签页进行无线抓包
+10. 关闭 GUI 时自动清理 BPi 上所有 VIF 和虚拟有线客户端
 ```
 
 ## VIF 创建流程
@@ -129,14 +138,16 @@ Monitor 接口自动继承 AP 信道，也可手动指定不同信道（会导�
 
 | 操作 | 是否永久 | 退出时清理 |
 |------|----------|-----------|
-| VIF 配置（UCI） | 否 | 自动清理 |
+| VIF 配置（UCI） | 否（清理前跨重启保留） | 自动清理 |
+| 虚拟有线客户端（`wcl_*` UCI） | 否（清理前跨重启保留，与 VIF 同语义） | 自动清理 |
+| WAN 抑制（`network.wan`/`wan6` 临时禁用） | 否（可复原，`wcl_meta` 标记记录被禁接口） | 自动恢复（仅恢复被本工具禁用的接口） |
 | 仿真流量进程 | 否 | 自动停止 |
 | Policy routing | 否 | 自动清理 |
 | Monitor 接口（抓包） | 否 | 自动删除 |
 | 风扇控制（sysfs） | 重启后恢复 | 未清理（重启自动恢复） |
 | 安装软件包 | — | 不安装（tcpdump 由 setup.sh 从 bundled .apk 离线预装） |
 
-**工具不会在 BPi 上安装任何软件包，不会修改系统配置。退出时自动清理所有 VIF 和抓包接口。重启 BPi 后完全恢复原状。**
+**工具不会在 BPi 上安装任何软件包。退出时自动清理所有 VIF、虚拟有线客户端和抓包接口。工具对系统网络配置的修改都是可复原的临时修改**（例如运行虚拟有线客户端期间临时禁用 `network.wan`/`wan6`，并在 `wcl_meta` 标记节记录被禁接口；删除最后一个客户端、退出清理或下次连接发现无残留时按标记自愈恢复——只恢复被本工具禁用的接口，用户手动禁用的接口保持原状）。注意：`vif_*` / `wcl_*` 与 wan 抑制标记等 UCI 配置**会在 BPi 重启后保留**（与无线 VIF 同语义），直到清理动作执行；正常关闭 GUI 即自动执行清理。
 
 ## 技术栈
 
@@ -157,6 +168,7 @@ bpi-vif-manager/
 │   ├── models.py               # 数据模型
 │   ├── ubus_client.py          # ubus JSON-RPC 客户端
 │   ├── wireless_manager.py     # VIF 生命周期管理
+│   ├── wired_manager.py        # 虚拟有线客户端 UCI 管理（wan 抑制标记复原）
 │   ├── simulation/
 │   │   ├── config.py           # 仿真配置模型
 │   │   ├── traffic_gen.py      # 流量生成（SSH）
@@ -169,6 +181,7 @@ bpi-vif-manager/
 │       ├── system_panel.py     # 系统信息面板
 │       ├── scan_panel.py       # 扫描面板
 │       ├── client_panel.py     # 客户端状态面板
+│       ├── wired_panel.py      # 虚拟有线客户端面板
 │       ├── simulation_panel.py # 仿真配置面板
 │       ├── capture_panel.py    # 抓包配置面板
 │       ├── log_panel.py        # 日志面板
@@ -178,7 +191,7 @@ bpi-vif-manager/
 │   ├── setup.sh                # BPi 首次配置脚本
 │   ├── tcpdump-mini-*.apk      # tcpdump 离线安装包（aarch64）
 │   └── libpcap1-*.apk          # libpcap 离线安装包（tcpdump 依赖）
-├── tests/                      # 测试（41 个测试用例）
+├── tests/                      # 测试用例（pytest）
 ├── pyproject.toml
 └── README.md
 ```

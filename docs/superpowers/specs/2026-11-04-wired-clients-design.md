@@ -98,7 +98,7 @@ config device 'eth1_<vid>'
 
 ### 5.4 GUI
 
-- 新面板 `gui/wired_panel.py`：创建区（数量 spinbox 1–32、VLAN ID 可选输入（1–4094）、创建按钮、全部删除）+ 客户端表（MAC / VLAN / IP / 状态 + 删除选中）+ 刷新按钮。
+- 新面板 `gui/wired_panel.py`：创建区（数量输入——**不设人为上限，可创建数量由硬件/内核实际能力决定**，逐个创建、失败逐条报告；输入框范围仅为控件技术边界，不是硬件上限的声明、与无线客户端的硬件限制无关；VLAN ID 可选输入（1–4094）、创建按钮、全部删除）+ 客户端表（MAC / VLAN / IP / 状态 + 删除选中）+ 刷新按钮。
 - 标签页插在「虚拟无线客户端」之后、「业务仿真」之前。
 - i18n 全部新键 zh/en 齐全。
 - 守卫：LAN IP 修改进行中拒绝创建/删除；无线侧操作互不阻塞（不同设备端资源）。
@@ -106,7 +106,7 @@ config device 'eth1_<vid>'
 
 ### 5.5 Worker 与生命周期
 
-- `CreateWiredClientsWorker`（QThread）：逐个写 UCI → commit → reload → 等待 DHCP（每客户端超时 30s，同无线创建节奏）→ 逐条日志。
+- `CreateWiredClientsWorker`（QThread）：逐个写 UCI → commit → reload → 等待 DHCP（每客户端超时 30s，同无线创建节奏）→ 逐条日志；设备端拒绝（内核/netifd 报错）如实报告该条失败。
 - `DeleteWiredClientsWorker`：删除对应 UCI 三段（zone/interface/device）+ VLAN 设备按引用计数回收 + commit + reload。
 - 退出清理：closeEvent 清理全部 wired 客户端（复用现有 `_CleanupWorker` 模式与"LAN 变更中跳过清理"的既有判定）；wan 本就未动，无需恢复。
 
@@ -114,7 +114,7 @@ config device 'eth1_<vid>'
 
 - `WiredManager` UCI 写入/删除序列（mock client，断言 schema 逐字段）——含 VLAN 设备复用与回收
 - 状态推导三态（mock 双源数据：`network.device` 的 carrier + `network.interface` dump 的 IP）
-- 校验：VLAN ID 1–4094、数量 1–32、非法输入拒绝
+- 校验：VLAN ID 1–4094、数量为正整数、非法输入拒绝；创建失败逐条报告的路径
 - GUI 面板信号、守卫拒绝路径
 - 真机手动：路由器 DHCP 租约列表看到 N 个客户端（不同 MAC）；VLAN 分流需交换机环境另验
 
@@ -122,4 +122,4 @@ config device 'eth1_<vid>'
 
 1. **netifd 字段验证改为只读方式**：不做设备端配置尖刺（不写试验配置）。以 OpenWrt/netifd 官方文档与源码为准核对 §5.1 字段（macvlan 的 `mode`/`macaddr`、8021q 的 `vid`）；真实验证就是**首次创建**本身——创建是新增性写入，schema 若有出入会当场报错并由清理流程回滚，不留残留。
 2. 整个实现严格遵守 §2 反目标：除新增可回收对象外，不写、不改、不重启设备任何既有配置与服务。
-3. 数量上限 32 为 UI 防呆值；内核可承受更多，不做硬限制。
+3. **数量上限不由工具规定**：可创建的虚拟有线客户端数量由硬件/内核实际能力决定（与无线侧每 radio 19 个的硬件限制无关）。创建流程逐个执行，设备端拒绝时在创建日志中如实报告该条失败并继续/停止（按失败性质）；UI 不宣称任何"最大数量"。

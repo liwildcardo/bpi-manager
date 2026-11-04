@@ -1,0 +1,152 @@
+"""Virtual wired client UCI schema management via ubus/UCI."""
+
+from __future__ import annotations
+
+import re
+
+from bpi_vif_manager.ubus_client import UbusClient
+
+_WCL_DEV_RE = re.compile(r"^wcl(\d+)_dev$")
+_VLAN_IFNAME_RE = re.compile(r"^eth1\.(\d+)$")
+
+
+class WiredManager:
+    """Manages the UCI schema of virtual wired clients (macvlan on the WAN port).
+
+    Schema per client N (spec 5.1): wcl{N}_dev + wcl{N}_net + wcl{N}_zone,
+    plus a shared 8021q device eth1_<vid> when VLAN tagging is used.
+    create/delete only stage UCI changes; apply() commits and reloads.
+    """
+
+    def __init__(self, client: UbusClient) -> None:
+        self._client = client
+        # Session bookkeeping so staged state stays consistent even before
+        # commit: indices removed and not re-created, and vids whose
+        # eth1_<vid> node we added and not removed.
+        self._deleted_indices: set[int] = set()
+        self._staged_vlan_ids: set[int] = set()
+
+    def _get_network_values(self) -> dict:
+        """Return the `values` dict of the full network UCI config."""
+        result = self._client.call("uci", "get", {"config": "network"})
+        return result.get("values", {}) if isinstance(result, dict) else {}
+
+    def _vlan_device_exists(self, vlan_id: int) -> bool:
+        """Whether the 8021q node eth1_<vid> exists, staged or on the device."""
+        if vlan_id in self._staged_vlan_ids:
+            return True
+        return f"eth1_{vlan_id}" in self._get_network_values()
+
+    def create_client(self, index: int, vlan_id: int | None, macaddr: str) -> None:
+        """Stage UCI config for one virtual wired client (no commit).
+
+        Adds wcl{N}_dev + wcl{N}_net + wcl{N}_zone. When vlan_id is set and
+        the VID has no eth1_<vid> node yet, the 8021q node is created first.
+        """
+        self._deleted_indices.discard(index)
+        if vlan_id is None:
+            ifname = "eth1"
+        else:
+            ifname = f"eth1.{vlan_id}"
+            if not self._vlan_device_exists(vlan_id):
+                self._client.uci_add(
+                    "network",
+                    "device",
+                    f"eth1_{vlan_id}",
+                    {
+                        "name": f"eth1.{vlan_id}",
+                        "type": "8021q",
+                        "ifname": "eth1",
+                        "vid": str(vlan_id),
+                    },
+                )
+                self._staged_vlan_ids.add(vlan_id)
+
+        self._client.uci_add(
+            "network",
+            "device",
+            f"wcl{index}_dev",
+            {
+                "name": f"wcl{index}",
+                "type": "macvlan",
+                "ifname": ifname,
+                "mode": "private",
+                "macaddr": macaddr,
+            },
+        )
+        self._client.uci_add(
+            "network",
+            "interface",
+            f"wcl{index}_net",
+            {"proto": "dhcp", "device": f"wcl{index}"},
+        )
+        self._client.uci_add(
+            "firewall",
+            "zone",
+            f"wcl{index}_zone",
+            {
+                "name": f"wcl{index}",
+                "network": f"wcl{index}_net",
+                "input": "REJECT",
+                "output": "ACCEPT",
+                "forward": "REJECT",
+            },
+        )
+
+    def delete_client(self, index: int) -> None:
+        """Stage removal of one virtual wired client (no commit).
+
+        Deletes the three wcl{N} sections. The shared eth1_<vid> node is
+        deleted only when no other client references that VID.
+        """
+        existing = self.discover_existing()
+        vlan_id = existing.get(index, {}).get("vlan_id")
+
+        self._client.uci_delete("network", f"wcl{index}_dev")
+        self._client.uci_delete("network", f"wcl{index}_net")
+        self._client.uci_delete("firewall", f"wcl{index}_zone")
+
+        if vlan_id is not None:
+            remaining = [
+                i
+                for i, info in existing.items()
+                if i != index and i not in self._deleted_indices and info.get("vlan_id") == vlan_id
+            ]
+            if not remaining:
+                self._client.uci_delete("network", f"eth1_{vlan_id}")
+                self._staged_vlan_ids.discard(vlan_id)
+        self._deleted_indices.add(index)
+
+    def apply(self) -> None:
+        """Commit UCI changes and reload network + firewall."""
+        self._client.uci_commit("network")
+        self._client.uci_commit("firewall")
+        self._client.call("rc", "init", {"name": "network", "action": "reload"})
+        self._client.call("rc", "init", {"name": "firewall", "action": "reload"})
+
+    def discover_existing(self) -> dict[int, dict]:
+        """Parse virtual wired clients from the UCI network config.
+
+        Returns {index: {"macaddr": str, "vlan_id": int | None}} for device
+        sections named wcl{N}_dev of type macvlan; ifname 'eth1.<vid>' maps to
+        vlan_id, anything else to None.
+        """
+        values = self._get_network_values()
+        result: dict[int, dict] = {}
+        for key, entry in values.items():
+            if not isinstance(entry, dict):
+                continue
+            name = entry.get(".name", key)
+            if not name.startswith("wcl"):
+                continue
+            if entry.get(".type") != "device" or entry.get("type") != "macvlan":
+                continue
+            match = _WCL_DEV_RE.match(name)
+            if not match:
+                continue
+            vlan_match = _VLAN_IFNAME_RE.match(entry.get("ifname", ""))
+            result[int(match.group(1))] = {
+                "macaddr": entry.get("macaddr", ""),
+                "vlan_id": int(vlan_match.group(1)) if vlan_match else None,
+            }
+        return result

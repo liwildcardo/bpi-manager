@@ -1,5 +1,7 @@
 """Data models for BPi VIF Manager."""
 
+from __future__ import annotations
+
 from dataclasses import dataclass
 
 
@@ -73,3 +75,14 @@ class VifStatus:
     @property
     def is_connected(self) -> bool:
         return self.state == "associated" and bool(self.ip_address)
+
+
+@dataclass
+class WiredClientStatus:
+    """Runtime status of a virtual wired client."""
+
+    index: int
+    macaddr: str
+    vlan_id: int | None
+    ip_address: str = ""
+    state: str = "disconnect"  # online | offline | disconnect

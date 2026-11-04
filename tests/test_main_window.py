@@ -173,3 +173,27 @@ def test_poll_interval_wiring(qapp):
     w._poll_worker = MagicMock()
     w._on_poll_interval_changed(30)
     w._poll_worker.set_interval.assert_called_once_with(30)
+
+
+def test_refresh_clients_syncs_device_state(qapp, monkeypatch):
+    from bpi_vif_manager.gui.i18n import tr
+
+    monkeypatch.setattr("bpi_vif_manager.gui.main_window.StatusPollWorker", MagicMock())
+    w = _window_with_manager(qapp)
+    w._manager.discover_existing_vifs.return_value = {"radio1": [0, 1]}
+    logs: list = []
+    w._log_panel.log = lambda msg, level="INFO": logs.append(msg)
+    w._on_refresh_clients()
+    assert w._vif_indices == {"radio1": [0, 1]}
+    assert w._scan_panel._next_vif_index == 2
+    assert logs == [tr("clients_refreshed", count=2)]
+
+
+def test_refresh_clients_clears_when_empty(qapp, monkeypatch):
+    monkeypatch.setattr("bpi_vif_manager.gui.main_window.StatusPollWorker", MagicMock())
+    w = _window_with_manager(qapp)
+    w._vif_indices = {"radio1": [0]}
+    w._manager.discover_existing_vifs.return_value = {}
+    w._on_refresh_clients()
+    assert w._vif_indices == {}
+    assert w._all_vif_indices() == []

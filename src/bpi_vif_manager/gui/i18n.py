@@ -259,6 +259,10 @@ _TRANSLATIONS: dict[str, dict[str, str]] = {
         "en": "A LAN IP change is in progress. Try again when it finishes.",
         "zh": "LAN IP 修改进行中，请稍后再试。",
     },
+    "clients_refreshed": {
+        "en": "Client list refreshed: {count} on device.",
+        "zh": "客户端列表已刷新：设备上共有 {count} 个。",
+    },
     "fan_mode_set": {"en": "Fan mode: {mode}", "zh": "风扇模式: {mode}"},
     "fan_mode_failed": {"en": "Failed to set fan mode", "zh": "设置风扇模式失败"},
     # SimulationPanel

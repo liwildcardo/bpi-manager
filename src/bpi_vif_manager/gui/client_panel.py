@@ -39,6 +39,7 @@ class ClientPanel(QWidget):
     vif_delete_requested = Signal(int)  # vif_index
     vif_delete_all_requested = Signal()
     interval_changed = Signal(int)  # status refresh interval in seconds
+    refresh_requested = Signal()  # re-discover clients from the device
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -69,6 +70,9 @@ class ClientPanel(QWidget):
         self._delete_all_btn = QPushButton(tr("delete_all"))
         self._delete_all_btn.clicked.connect(self.vif_delete_all_requested)
         btn_row.addWidget(self._delete_all_btn)
+        self._refresh_clients_btn = QPushButton(tr("refresh"))
+        self._refresh_clients_btn.clicked.connect(self.refresh_requested)
+        btn_row.addWidget(self._refresh_clients_btn)
         btn_row.addStretch()
         self._interval_label = QLabel(tr("refresh_interval"))
         btn_row.addWidget(self._interval_label)
@@ -101,6 +105,7 @@ class ClientPanel(QWidget):
         )
         self._delete_btn.setText(tr("delete_selected"))
         self._delete_all_btn.setText(tr("delete_all"))
+        self._refresh_clients_btn.setText(tr("refresh"))
         self._interval_label.setText(tr("refresh_interval"))
 
     def update_clients(self, statuses: list[VifStatus]) -> None:

@@ -125,6 +125,7 @@ class MainWindow(QMainWindow):
         self._system_panel.lan_ip_apply_requested.connect(self._on_apply_lan_ip)
         self._system_panel.install_requested.connect(self._on_install_packages)
         self._client_panel.interval_changed.connect(self._on_poll_interval_changed)
+        self._client_panel.refresh_requested.connect(self._on_refresh_clients)
         self._lang_selector.language_changed.connect(self._on_language_changed)
         self._sim_panel.start_requested.connect(self._on_start_simulation)
         self._sim_panel.stop_requested.connect(self._on_stop_simulation)
@@ -745,6 +746,27 @@ class MainWindow(QMainWindow):
         self._poll_interval_s = seconds
         if self._poll_worker:
             self._poll_worker.set_interval(seconds)
+
+    def _on_refresh_clients(self) -> None:
+        """Re-discover clients from the device and sync the list."""
+        if not self._manager:
+            return
+        if self._vif_operation_in_progress:
+            self._log_panel.log(tr("vif_op_in_progress"), "WARN")
+            return
+        if self._lan_ip_worker:
+            self._log_panel.log(tr("lan_change_busy_op"), "WARN")
+            return
+        existing = self._manager.discover_existing_vifs()
+        self._vif_indices = existing
+        if existing:
+            max_idx = max(idx for indices in existing.values() for idx in indices)
+            self._scan_panel._next_vif_index = max_idx + 1
+        else:
+            self._scan_panel.reset_vif_index()
+        self._restart_polling()
+        total = sum(len(v) for v in existing.values())
+        self._log_panel.log(tr("clients_refreshed", count=total))
 
     def _stop_polling(self) -> None:
         if self._poll_worker:

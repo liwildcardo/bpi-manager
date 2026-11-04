@@ -12,3 +12,11 @@ def test_interval_change_emits_signal(qapp):
     panel.interval_changed.connect(got.append)
     panel._interval_spin.setValue(30)
     assert got == [30]
+
+
+def test_refresh_button_emits_signal(qapp):
+    panel = ClientPanel()
+    got: list[bool] = []
+    panel.refresh_requested.connect(lambda: got.append(True))
+    panel._refresh_clients_btn.click()
+    assert got == [True]

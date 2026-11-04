@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+import shlex
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 from PySide6.QtCore import QThread, Signal
 
 from bpi_vif_manager.lan_ip import LanIpError, probe_login
 from bpi_vif_manager.models import ApInfo, RadioInfo, VifConfig, VifStatus  # noqa: F401
-from bpi_vif_manager.simulation._ssh import ssh_exec
+from bpi_vif_manager.simulation._ssh import scp_upload, ssh_exec
 from bpi_vif_manager.ubus_client import UbusClient
 from bpi_vif_manager.wireless_manager import WirelessManager
 
@@ -604,3 +606,58 @@ class ChangeLanIpWorker(QThread):
             return
 
         self.success.emit(wm, radios)
+
+
+class InstallPackagesWorker(QThread):
+    """Upload local .apk files to /tmp and install them on the BPi."""
+
+    log = Signal(str, str)  # message, level ("INFO"/"WARN"/"ERROR")
+    completed = Signal(bool)  # success
+
+    def __init__(self, host: str, username: str, apk_dir: str, parent=None):
+        super().__init__(parent)
+        self.host = host
+        self.username = username
+        self.apk_dir = apk_dir
+
+    def run(self) -> None:
+        apks = sorted(Path(self.apk_dir).glob("*.apk"))
+        if not apks:
+            self.log.emit(f"No .apk files found in {self.apk_dir}", "ERROR")
+            self.completed.emit(False)
+            return
+
+        # 1. Upload each package to /tmp
+        for apk in apks:
+            self.log.emit(f"Uploading {apk.name}...", "INFO")
+            try:
+                result = scp_upload(self.host, self.username, str(apk), f"/tmp/{apk.name}")
+            except Exception as e:
+                self.log.emit(f"Upload failed: {e}", "ERROR")
+                self.completed.emit(False)
+                return
+            if result.returncode != 0:
+                self.log.emit(f"Upload failed: {result.stderr.strip()}", "ERROR")
+                self.completed.emit(False)
+                return
+
+        # 2. Install offline from the uploaded files (same as firmware/setup.sh)
+        names = " ".join(shlex.quote(f"/tmp/{apk.name}") for apk in apks)
+        self.log.emit("Installing packages on BPi...", "INFO")
+        try:
+            result = ssh_exec(
+                self.host,
+                self.username,
+                f"apk add --no-network --allow-untrusted {names}",
+            )
+        except Exception as e:
+            self.log.emit(f"Install failed: {e}", "ERROR")
+            self.completed.emit(False)
+            return
+        if result.returncode != 0:
+            self.log.emit(f"Install failed: {result.stderr.strip()}", "ERROR")
+            self.completed.emit(False)
+            return
+
+        self.log.emit("Packages installed.", "INFO")
+        self.completed.emit(True)

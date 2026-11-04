@@ -246,6 +246,18 @@ _TRANSLATIONS: dict[str, dict[str, str]] = {
             "然后在连接栏输入 {ip} 手动连接。"
         ),
     },
+    "pkg_install": {"en": "Package Install", "zh": "软件包安装"},
+    "pkg_path": {"en": "APK folder:", "zh": "APK 目录:"},
+    "pkg_browse": {"en": "Browse...", "zh": "浏览..."},
+    "pkg_browse_title": {"en": "Select folder containing .apk files", "zh": "选择包含 .apk 的目录"},
+    "pkg_install_btn": {"en": "Install", "zh": "安装"},
+    "pkg_no_apks": {"en": "No .apk files found in {path}", "zh": "{path} 下没有 .apk 文件"},
+    "pkg_install_ok": {"en": "Packages installed.", "zh": "软件包安装完成。"},
+    "pkg_install_failed": {"en": "Package install failed.", "zh": "软件包安装失败。"},
+    "lan_change_busy_op": {
+        "en": "A LAN IP change is in progress. Try again when it finishes.",
+        "zh": "LAN IP 修改进行中，请稍后再试。",
+    },
     "fan_mode_set": {"en": "Fan mode: {mode}", "zh": "风扇模式: {mode}"},
     "fan_mode_failed": {"en": "Failed to set fan mode", "zh": "设置风扇模式失败"},
     # SimulationPanel

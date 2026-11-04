@@ -29,3 +29,29 @@ def test_apply_click_emits_raw_input(qapp):
     panel._lan_input.setText("10.0.0.1")
     panel._lan_apply_btn.click()
     assert got == ["10.0.0.1"]
+
+
+def test_pkg_group_initially_disabled(qapp):
+    panel = SystemPanel()
+    assert not panel._pkg_install_btn.isEnabled()
+    assert panel._pkg_path_input.text().endswith("firmware")
+
+
+def test_pkg_install_emits_selected_path(qapp):
+    panel = SystemPanel()
+    got: list[str] = []
+    panel.install_requested.connect(got.append)
+    panel.set_install_enabled(True)
+    panel._pkg_path_input.setText("/tmp/apks")
+    panel._pkg_install_btn.click()
+    assert got == ["/tmp/apks"]
+
+
+def test_pkg_browse_updates_path(qapp, monkeypatch):
+    monkeypatch.setattr(
+        "bpi_vif_manager.gui.system_panel.QFileDialog.getExistingDirectory",
+        lambda *a, **k: "D:/picked",
+    )
+    panel = SystemPanel()
+    panel._pkg_browse_btn.click()
+    assert panel._pkg_path_input.text() == "D:/picked"

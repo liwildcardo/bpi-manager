@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 from PySide6.QtCore import Signal
 from PySide6.QtWidgets import (
+    QFileDialog,
     QGroupBox,
     QHBoxLayout,
     QLabel,
@@ -17,12 +20,19 @@ from PySide6.QtWidgets import (
 from bpi_vif_manager.gui.i18n import tr
 
 
+def _default_apk_dir() -> str:
+    """Pre-fill the bundled firmware/ folder when run from the repo checkout."""
+    candidate = Path(__file__).resolve().parents[3] / "firmware"
+    return str(candidate) if candidate.is_dir() else ""
+
+
 class SystemPanel(QWidget):
     """Panel displaying BPi system info with fan control."""
 
     refresh_requested = Signal()
     fan_mode_changed = Signal(str)  # "auto", "on", "off"
     lan_ip_apply_requested = Signal(str)  # raw new-IP input text (validated by MainWindow)
+    install_requested = Signal(str)  # apk directory path
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -98,6 +108,24 @@ class SystemPanel(QWidget):
         lan_layout.addWidget(self._lan_warning_label)
         layout.addWidget(self._lan_group)
 
+        # Package install (offline .apk install onto the BPi)
+        self._pkg_group = QGroupBox(tr("pkg_install"))
+        pkg_layout = QVBoxLayout(self._pkg_group)
+        pkg_row = QHBoxLayout()
+        self._pkg_path_label = QLabel(tr("pkg_path"))
+        pkg_row.addWidget(self._pkg_path_label)
+        self._pkg_path_input = QLineEdit()
+        self._pkg_path_input.setText(_default_apk_dir())
+        pkg_row.addWidget(self._pkg_path_input)
+        self._pkg_browse_btn = QPushButton(tr("pkg_browse"))
+        self._pkg_browse_btn.clicked.connect(self._on_pkg_browse)
+        pkg_row.addWidget(self._pkg_browse_btn)
+        self._pkg_install_btn = QPushButton(tr("pkg_install_btn"))
+        self._pkg_install_btn.clicked.connect(self._on_pkg_install)
+        pkg_row.addWidget(self._pkg_install_btn)
+        pkg_layout.addLayout(pkg_row)
+        layout.addWidget(self._pkg_group)
+
         # Refresh button
         self._refresh_btn = QPushButton(tr("refresh"))
         self._refresh_btn.clicked.connect(self.refresh_requested)
@@ -118,9 +146,22 @@ class SystemPanel(QWidget):
         self._wifi5g_temp_label.setText("WiFi 5G: —")
         self._lan_current_label.setText(f"{tr('current_lan_ip')} —")
         self.set_lan_ip_enabled(False)
+        self.set_install_enabled(False)
 
     def _on_lan_apply(self) -> None:
         self.lan_ip_apply_requested.emit(self._lan_input.text())
+
+    def _on_pkg_browse(self) -> None:
+        path = QFileDialog.getExistingDirectory(self, tr("pkg_browse_title"))
+        if path:
+            self._pkg_path_input.setText(path)
+
+    def _on_pkg_install(self) -> None:
+        self.install_requested.emit(self._pkg_path_input.text().strip())
+
+    def set_install_enabled(self, enabled: bool) -> None:
+        """Enable or disable the package install button (browse stays usable)."""
+        self._pkg_install_btn.setEnabled(enabled)
 
     def update_lan_ip(self, ip: str) -> None:
         """Show the current LAN IP address."""
@@ -152,6 +193,10 @@ class SystemPanel(QWidget):
         self._lan_new_label.setText(tr("new_lan_ip"))
         self._lan_apply_btn.setText(tr("apply"))
         self._lan_warning_label.setText(tr("lan_ip_warning"))
+        self._pkg_group.setTitle(tr("pkg_install"))
+        self._pkg_path_label.setText(tr("pkg_path"))
+        self._pkg_browse_btn.setText(tr("pkg_browse"))
+        self._pkg_install_btn.setText(tr("pkg_install_btn"))
 
     def update_board(self, board: dict) -> None:
         self._model_label.setText(f"{tr('model')}: {board.get('model', '—')}")

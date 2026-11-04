@@ -98,3 +98,40 @@ def test_device_ops_blocked_during_lan_change(qapp, monkeypatch):
     assert len(logs) == 6
     assert all(msg == busy for msg, _ in logs)
     assert w._capture_workers == {}
+
+
+def test_install_blocked_during_lan_change(qapp, tmp_path, monkeypatch):
+    from bpi_vif_manager.gui.i18n import tr
+
+    w = _window_with_manager(qapp)
+    (tmp_path / "a.apk").write_bytes(b"apk")
+    monkeypatch.setattr("bpi_vif_manager.gui.main_window.InstallPackagesWorker", MagicMock())
+    logs: list = []
+    w._log_panel.log = lambda msg, level="INFO": logs.append((msg, level))
+    w._lan_ip_worker = MagicMock()
+    w._on_install_packages(str(tmp_path))
+    assert w._install_worker is None
+    assert logs == [(tr("lan_change_busy_op"), "WARN")]
+
+
+def test_install_rejects_dir_without_apks(qapp, tmp_path, monkeypatch):
+    from bpi_vif_manager.gui.i18n import tr
+
+    w = _window_with_manager(qapp)
+    monkeypatch.setattr("bpi_vif_manager.gui.main_window.InstallPackagesWorker", MagicMock())
+    logs: list = []
+    w._log_panel.log = lambda msg, level="INFO": logs.append((msg, level))
+    w._on_install_packages(str(tmp_path))
+    assert w._install_worker is None
+    assert logs == [(tr("pkg_no_apks", path=str(tmp_path)), "WARN")]
+
+
+def test_install_starts_worker_and_disables_button(qapp, tmp_path, monkeypatch):
+    w = _window_with_manager(qapp)
+    (tmp_path / "a.apk").write_bytes(b"apk")
+    worker_cls = MagicMock()
+    monkeypatch.setattr("bpi_vif_manager.gui.main_window.InstallPackagesWorker", worker_cls)
+    w._on_install_packages(str(tmp_path))
+    worker_cls.assert_called_once_with("192.168.1.1", "root", str(tmp_path), w)
+    worker_cls.return_value.start.assert_called_once()
+    assert not w._system_panel._pkg_install_btn.isEnabled()

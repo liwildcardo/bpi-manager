@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import random
 from datetime import datetime
+from pathlib import Path
 
 from PySide6.QtCore import QEventLoop, Qt, QThread
 from PySide6.QtWidgets import (
@@ -30,6 +31,7 @@ from bpi_vif_manager.gui.workers import (
     ConnectWorker,
     CreateVifWorker,
     DeleteVifWorker,
+    InstallPackagesWorker,
     ScanWorker,
     SimulationWorker,
     StatusPollWorker,
@@ -58,6 +60,7 @@ class MainWindow(QMainWindow):
         self._sim_running: bool = False
         self._lan_ip_worker: ChangeLanIpWorker | None = None
         self._pending_lan_ip: str = ""
+        self._install_worker: InstallPackagesWorker | None = None
 
         # Panels
         self._conn_bar = ConnectionBar()
@@ -119,6 +122,7 @@ class MainWindow(QMainWindow):
         self._system_panel.refresh_requested.connect(self._refresh_system_info)
         self._system_panel.fan_mode_changed.connect(self._on_fan_mode_changed)
         self._system_panel.lan_ip_apply_requested.connect(self._on_apply_lan_ip)
+        self._system_panel.install_requested.connect(self._on_install_packages)
         self._lang_selector.language_changed.connect(self._on_language_changed)
         self._sim_panel.start_requested.connect(self._on_start_simulation)
         self._sim_panel.stop_requested.connect(self._on_stop_simulation)
@@ -334,6 +338,40 @@ class MainWindow(QMainWindow):
                 "ERROR",
             )
 
+    # ------------------------------------------------------------------
+    # Package install
+    # ------------------------------------------------------------------
+
+    def _on_install_packages(self, dir_path: str) -> None:
+        if not self._manager:
+            return
+        if self._lan_ip_worker:
+            self._log_panel.log(tr("lan_change_busy_op"), "WARN")
+            return
+        path = Path(dir_path)
+        apks = sorted(path.glob("*.apk")) if path.is_dir() else []
+        if not apks:
+            self._log_panel.log(tr("pkg_no_apks", path=dir_path), "WARN")
+            return
+        self._system_panel.set_install_enabled(False)
+        self._install_worker = InstallPackagesWorker(
+            self._conn_bar.get_host(),
+            self._conn_bar.get_username(),
+            dir_path,
+            self,
+        )
+        self._install_worker.log.connect(self._log_panel.log)
+        self._install_worker.completed.connect(self._on_install_completed)
+        self._install_worker.start()
+
+    def _on_install_completed(self, ok: bool) -> None:
+        self._install_worker = None
+        self._system_panel.set_install_enabled(True)
+        if ok:
+            self._log_panel.log(tr("pkg_install_ok"))
+        else:
+            self._log_panel.log(tr("pkg_install_failed"), "ERROR")
+
     def _on_language_changed(self, lang: str) -> None:
         """Retranslate all UI strings when language changes."""
         self._conn_bar.retranslate_ui()
@@ -411,6 +449,7 @@ class MainWindow(QMainWindow):
         self._scan_panel.set_max_stas(self._max_stas)
         self._system_panel.set_fan_visible(manager.has_fan_hardware())
         self._system_panel.set_lan_ip_enabled(True)
+        self._system_panel.set_install_enabled(True)
         self._conn_bar.setEnabled(True)
 
         # Discover residual VIFs from previous sessions
@@ -439,6 +478,7 @@ class MainWindow(QMainWindow):
         self._scan_panel.reset_vif_index()
         self._client_panel.update_clients([])
         self._system_panel.set_lan_ip_enabled(False)
+        self._system_panel.set_install_enabled(False)
         self._conn_bar.set_connected(False)
         self._log_panel.log(tr("disconnected_log"))
 

@@ -194,7 +194,7 @@ _TRANSLATIONS: dict[str, dict[str, str]] = {
     "status_offline": {"en": "offline", "zh": "离线"},
     "status_disconnect": {"en": "disconnect", "zh": "未关联"},
     # Tabs
-    "tab_scan_create": {"en": "Scan & Create", "zh": "扫描 & 创建"},
+    "tab_scan_create": {"en": "Virtual Wireless Clients", "zh": "虚拟无线客户端"},
     "tab_clients": {"en": "Clients", "zh": "客户端"},
     # SystemPanel
     "tab_system": {"en": "System", "zh": "系统信息"},

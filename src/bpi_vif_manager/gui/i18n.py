@@ -122,7 +122,7 @@ _TRANSLATIONS: dict[str, dict[str, str]] = {
     "associate": {"en": "Associate", "zh": "关联"},
     "encryption_label": {"en": "Encryption:", "zh": "加密方式:"},
     "password_label": {"en": "Password:", "zh": "密码:"},
-    "create_vif_btn": {"en": "Create VIF", "zh": "创建 VIF"},
+    "create_vif_btn": {"en": "Create Wireless Client", "zh": "创建无线客户端"},
     "count_label": {"en": "Count:", "zh": "数量:"},
     "max_vifs_reached": {
         "en": "Cannot create {requested} VIFs: limit is {max}, already have {existing}.",

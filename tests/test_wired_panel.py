@@ -40,3 +40,16 @@ def test_wired_panel_disabled_until_connected(qapp):
     assert not panel._create_btn.isEnabled()
     panel.set_enabled(True)
     assert panel._create_btn.isEnabled()
+
+
+def test_vlan_placeholder_is_localized(qapp):
+    from bpi_vif_manager.gui import i18n
+    from bpi_vif_manager.gui.i18n import tr
+
+    panel = WiredPanel()
+    assert panel._vlan_input.placeholderText() == tr("wired_vlan_placeholder")
+    panel.retranslate_ui()
+    assert panel._vlan_input.placeholderText() == tr("wired_vlan_placeholder")
+    entry = i18n._TRANSLATIONS["wired_vlan_placeholder"]
+    assert entry["en"] == "1-4094 or leave empty"
+    assert entry["zh"] == "1-4094 或留空"

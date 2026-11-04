@@ -65,7 +65,7 @@ class WiredPanel(QWidget):
         self._vlan_label = QLabel(tr("wired_vlan"))
         create_row.addWidget(self._vlan_label)
         self._vlan_input = QLineEdit()
-        self._vlan_input.setPlaceholderText("1-4094 or leave empty")
+        self._vlan_input.setPlaceholderText(tr("wired_vlan_placeholder"))
         self._vlan_input.setMaximumWidth(200)
         create_row.addWidget(self._vlan_input)
         self._create_btn = QPushButton(tr("wired_create_btn"))
@@ -131,6 +131,7 @@ class WiredPanel(QWidget):
         self._group.setTitle(tr("wired_group"))
         self._count_label.setText(tr("wired_count"))
         self._vlan_label.setText(tr("wired_vlan"))
+        self._vlan_input.setPlaceholderText(tr("wired_vlan_placeholder"))
         self._create_btn.setText(tr("wired_create_btn"))
         self._table.setHorizontalHeaderLabels(
             [

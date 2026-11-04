@@ -199,6 +199,7 @@ _TRANSLATIONS: dict[str, dict[str, str]] = {
     "wired_count": {"en": "Count:", "zh": "数量:"},
     "wired_vlan": {"en": "VLAN ID (optional):", "zh": "VLAN ID（可选）:"},
     "wired_vlan_col": {"en": "VLAN", "zh": "VLAN"},
+    "wired_vlan_placeholder": {"en": "1-4094 or leave empty", "zh": "1-4094 或留空"},
     "wired_create_btn": {"en": "Create Wired Clients", "zh": "创建有线客户端"},
     "wired_vlan_invalid": {
         "en": "VLAN ID must be 1-4094 or empty",

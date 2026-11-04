@@ -193,6 +193,30 @@ _TRANSLATIONS: dict[str, dict[str, str]] = {
     "status_online": {"en": "online", "zh": "在线"},
     "status_offline": {"en": "offline", "zh": "离线"},
     "status_disconnect": {"en": "disconnect", "zh": "未关联"},
+    # WiredPanel
+    "tab_wired": {"en": "Virtual Wired Clients", "zh": "虚拟有线客户端"},
+    "wired_group": {"en": "Virtual Wired Clients", "zh": "虚拟有线客户端"},
+    "wired_count": {"en": "Count:", "zh": "数量:"},
+    "wired_vlan": {"en": "VLAN ID (optional):", "zh": "VLAN ID（可选）:"},
+    "wired_vlan_col": {"en": "VLAN", "zh": "VLAN"},
+    "wired_create_btn": {"en": "Create Wired Clients", "zh": "创建有线客户端"},
+    "wired_vlan_invalid": {
+        "en": "VLAN ID must be 1-4094 or empty",
+        "zh": "VLAN ID 须为 1–4094 的整数或留空",
+    },
+    "wired_no_clients": {
+        "en": "No wired clients on the device.",
+        "zh": "设备上没有虚拟有线客户端。",
+    },
+    "wired_refreshed": {
+        "en": "Wired client list refreshed: {count}.",
+        "zh": "有线客户端列表已刷新：共 {count} 个。",
+    },
+    "wired_created_done": {
+        "en": "Created {ok}/{total} wired clients.",
+        "zh": "创建完成：成功 {ok}/{total} 个。",
+    },
+    "cleanup_wired": {"en": "Cleaning up wired clients...", "zh": "正在清理虚拟有线客户端..."},
     # Tabs
     "tab_scan_create": {"en": "Virtual Wireless Clients", "zh": "虚拟无线客户端"},
     "tab_clients": {"en": "Clients", "zh": "客户端"},

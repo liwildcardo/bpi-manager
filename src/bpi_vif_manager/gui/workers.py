@@ -221,6 +221,11 @@ class StatusPollWorker(QThread):
         self.manager = manager
         self.vif_indices = vif_indices
         self._running = True
+        self.interval_s: float = 10
+
+    def set_interval(self, seconds: float) -> None:
+        """Set the polling interval; applies from the next loop iteration."""
+        self.interval_s = max(1.0, float(seconds))
 
     def run(self):
         while self._running:
@@ -233,7 +238,7 @@ class StatusPollWorker(QThread):
                 except Exception:
                     pass
             self.statuses.emit(statuses)
-            self.msleep(2000)
+            self.msleep(int(self.interval_s * 1000))
 
     def stop(self):
         self._running = False

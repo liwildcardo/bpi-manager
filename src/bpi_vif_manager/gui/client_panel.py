@@ -8,7 +8,9 @@ from PySide6.QtWidgets import (
     QGroupBox,
     QHBoxLayout,
     QHeaderView,
+    QLabel,
     QPushButton,
+    QSpinBox,
     QTableWidget,
     QTableWidgetItem,
     QVBoxLayout,
@@ -36,6 +38,7 @@ class ClientPanel(QWidget):
 
     vif_delete_requested = Signal(int)  # vif_index
     vif_delete_all_requested = Signal()
+    interval_changed = Signal(int)  # status refresh interval in seconds
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -67,6 +70,14 @@ class ClientPanel(QWidget):
         self._delete_all_btn.clicked.connect(self.vif_delete_all_requested)
         btn_row.addWidget(self._delete_all_btn)
         btn_row.addStretch()
+        self._interval_label = QLabel(tr("refresh_interval"))
+        btn_row.addWidget(self._interval_label)
+        self._interval_spin = QSpinBox()
+        self._interval_spin.setRange(2, 300)
+        self._interval_spin.setValue(10)
+        self._interval_spin.setSuffix(" s")
+        self._interval_spin.valueChanged.connect(self.interval_changed)
+        btn_row.addWidget(self._interval_spin)
         group_layout.addLayout(btn_row)
 
         layout.addWidget(self._group)
@@ -90,6 +101,7 @@ class ClientPanel(QWidget):
         )
         self._delete_btn.setText(tr("delete_selected"))
         self._delete_all_btn.setText(tr("delete_all"))
+        self._interval_label.setText(tr("refresh_interval"))
 
     def update_clients(self, statuses: list[VifStatus]) -> None:
         """Update the client table from VIF status list."""

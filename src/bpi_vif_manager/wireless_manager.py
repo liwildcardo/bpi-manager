@@ -351,6 +351,39 @@ class WirelessManager:
         """Get the UCI network interface name for a VIF."""
         return f"vif{index}_net"
 
+    def get_associated_states(self, indices: list[int]) -> dict[int, bool]:
+        """RF association truth per VIF, from iwinfo assoclist.
+
+        Unlike the network-interface state, this reflects the actual wireless
+        link: a STA kicked off the AP (deauth/interference) has an empty
+        assoclist even while its old interface/IP linger.
+        """
+        out: dict[int, bool] = {idx: False for idx in indices}
+        try:
+            status = self._client.call("network.wireless", "status", {})
+        except Exception:
+            return out
+        ifname_by_net: dict[str, str] = {}
+        if isinstance(status, dict):
+            for radio in status.values():
+                if not isinstance(radio, dict):
+                    continue
+                for iface in radio.get("interfaces", []):
+                    config = iface.get("config", {})
+                    for net in config.get("network", []):
+                        ifname_by_net[net] = iface.get("ifname", "")
+        for idx in indices:
+            ifname = ifname_by_net.get(self.get_vif_network_name(idx))
+            if not ifname:
+                continue
+            try:
+                result = self._client.call("iwinfo", "assoclist", {"device": ifname})
+            except Exception:
+                continue
+            entries = result.get("results", []) if isinstance(result, dict) else []
+            out[idx] = bool(entries)
+        return out
+
     def renew_dhcp(self, network_name: str) -> bool:
         """Trigger DHCP renew for a network interface."""
         try:

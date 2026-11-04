@@ -249,3 +249,40 @@ def test_set_lan_ip_propagates_error():
     with pytest.raises(RuntimeError):
         wm.set_lan_ip("192.168.100.1")
     client.uci_commit.assert_not_called()
+
+
+def test_get_associated_states_uses_iwinfo_assoclist():
+    client = MagicMock()
+
+    def call(obj, method, params=None):
+        if obj == "network.wireless":
+            return {
+                "radio0": {
+                    "interfaces": [
+                        {"ifname": "phy0-sta0", "config": {"network": ["vif0_net"]}},
+                        {"ifname": "phy0-sta1", "config": {"network": ["vif1_net"]}},
+                    ]
+                }
+            }
+        if obj == "iwinfo" and method == "assoclist":
+            if params["device"] == "phy0-sta0":
+                return {"results": [{"mac": "AA:BB:CC:DD:EE:FF"}]}
+            return {"results": []}
+        raise AssertionError(f"unexpected call: {obj}.{method}")
+
+    client.call.side_effect = call
+    wm = WirelessManager(client)
+    assert wm.get_associated_states([0, 1]) == {0: True, 1: False}
+
+
+def test_get_associated_states_missing_iface_is_false():
+    client = MagicMock()
+
+    def call(obj, method, params=None):
+        if obj == "network.wireless":
+            return {"radio0": {"interfaces": []}}
+        raise AssertionError(f"unexpected call: {obj}.{method}")
+
+    client.call.side_effect = call
+    wm = WirelessManager(client)
+    assert wm.get_associated_states([5]) == {5: False}

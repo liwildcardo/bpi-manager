@@ -61,6 +61,7 @@ class MainWindow(QMainWindow):
         self._lan_ip_worker: ChangeLanIpWorker | None = None
         self._pending_lan_ip: str = ""
         self._install_worker: InstallPackagesWorker | None = None
+        self._poll_interval_s: int = 10
 
         # Panels
         self._conn_bar = ConnectionBar()
@@ -123,6 +124,7 @@ class MainWindow(QMainWindow):
         self._system_panel.fan_mode_changed.connect(self._on_fan_mode_changed)
         self._system_panel.lan_ip_apply_requested.connect(self._on_apply_lan_ip)
         self._system_panel.install_requested.connect(self._on_install_packages)
+        self._client_panel.interval_changed.connect(self._on_poll_interval_changed)
         self._lang_selector.language_changed.connect(self._on_language_changed)
         self._sim_panel.start_requested.connect(self._on_start_simulation)
         self._sim_panel.stop_requested.connect(self._on_stop_simulation)
@@ -698,17 +700,27 @@ class MainWindow(QMainWindow):
         all_indices = self._all_vif_indices()
         if self._manager and all_indices:
             self._poll_worker = StatusPollWorker(self._manager, all_indices, self)
+            self._poll_worker.set_interval(self._poll_interval_s)
             self._poll_worker.statuses.connect(self._on_poll_statuses)
             self._poll_worker.start()
 
     def _on_poll_statuses(self, statuses) -> None:
-        """Enrich statuses with interface UP/IP info from network.interface.dump."""
+        """Enrich statuses with RF association truth and interface IP info.
+
+        Association comes from iwinfo assoclist (the wireless layer), not the
+        network interface: a STA kicked off the AP keeps its old iface/IP up
+        for a while, which used to show a stale "online".
+        """
         if not self._manager:
             return
         try:
             iface_statuses = self._manager.get_interface_statuses()
         except Exception:
             iface_statuses = {}
+        try:
+            associated = self._manager.get_associated_states([s.index for s in statuses])
+        except Exception:
+            associated = {}
 
         # Build radio_name -> band lookup
         band_map = {r.name: r.band for r in self._radios}
@@ -717,17 +729,22 @@ class MainWindow(QMainWindow):
             net_name = self._manager.get_vif_network_name(s.index)
             info = iface_statuses.get(net_name, {})
             ip = info.get("ip", "")
-            up = info.get("up", False)
-            if ip:
+            if not associated.get(s.index, False):
+                s.state = "disconnect"
+                s.ip_address = ""
+            elif ip:
                 s.ip_address = ip
                 s.state = "online"
-            elif up:
-                s.state = "offline"
             else:
-                s.state = "disconnect"
+                s.state = "offline"
             s.band = band_map.get(s.radio_name, "")
 
         self._client_panel.update_clients(statuses)
+
+    def _on_poll_interval_changed(self, seconds: int) -> None:
+        self._poll_interval_s = seconds
+        if self._poll_worker:
+            self._poll_worker.set_interval(seconds)
 
     def _stop_polling(self) -> None:
         if self._poll_worker:

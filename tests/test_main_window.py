@@ -135,3 +135,41 @@ def test_install_starts_worker_and_disables_button(qapp, tmp_path, monkeypatch):
     worker_cls.assert_called_once_with("192.168.1.1", "root", str(tmp_path), w)
     worker_cls.return_value.start.assert_called_once()
     assert not w._system_panel._pkg_install_btn.isEnabled()
+
+
+def test_poll_state_uses_association_truth(qapp):
+    w = _window_with_manager(qapp)
+    # Stale IP present at iface level, but RF association is gone -> disconnect
+    w._manager.get_interface_statuses.return_value = {
+        "vif0_net": {"up": True, "ip": "192.168.1.50"}
+    }
+    w._manager.get_associated_states.return_value = {0: False}
+    w._manager.get_vif_network_name.return_value = "vif0_net"
+    s = MagicMock(index=0, ip_address="", state="", band="")
+    w._on_poll_statuses([s])
+    assert s.state == "disconnect"
+    assert s.ip_address == ""
+
+
+def test_poll_state_online_and_offline(qapp):
+    w = _window_with_manager(qapp)
+    w._manager.get_vif_network_name.side_effect = lambda idx: f"vif{idx}_net"
+    w._manager.get_associated_states.return_value = {0: True, 1: True}
+    w._manager.get_interface_statuses.return_value = {
+        "vif0_net": {"up": True, "ip": "192.168.1.50"},
+    }
+    online = MagicMock(index=0, ip_address="", state="", band="")
+    offline = MagicMock(index=1, ip_address="", state="", band="")
+    w._on_poll_statuses([online, offline])
+    assert online.state == "online"
+    assert online.ip_address == "192.168.1.50"
+    assert offline.state == "offline"
+
+
+def test_poll_interval_wiring(qapp):
+    w = _window_with_manager(qapp)
+    w._on_poll_interval_changed(25)
+    assert w._poll_interval_s == 25
+    w._poll_worker = MagicMock()
+    w._on_poll_interval_changed(30)
+    w._poll_worker.set_interval.assert_called_once_with(30)

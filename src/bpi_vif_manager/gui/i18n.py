@@ -213,6 +213,7 @@ _TRANSLATIONS: dict[str, dict[str, str]] = {
     "fan_on": {"en": "On", "zh": "开启"},
     "fan_off": {"en": "Off", "zh": "关闭"},
     "refresh": {"en": "Refresh", "zh": "刷新"},
+    "refresh_interval": {"en": "Refresh interval:", "zh": "刷新间隔:"},
     "lan_network": {"en": "LAN Network", "zh": "LAN 网络"},
     "current_lan_ip": {"en": "Current LAN IP:", "zh": "当前 LAN IP:"},
     "new_lan_ip": {"en": "New LAN IP:", "zh": "新 LAN IP:"},

@@ -197,3 +197,10 @@ def test_refresh_clients_clears_when_empty(qapp, monkeypatch):
     w._on_refresh_clients()
     assert w._vif_indices == {}
     assert w._all_vif_indices() == []
+
+
+def test_vif_result_wakes_poll_worker(qapp):
+    w = _window_with_manager(qapp)
+    w._poll_worker = MagicMock()
+    w._on_vif_result(0, "online", "192.168.1.50")
+    w._poll_worker.wake.assert_called_once()

@@ -620,6 +620,9 @@ class MainWindow(QMainWindow):
             self._log_panel.log(tr("vif_offline", index=index), "WARN")
         else:
             self._log_panel.log(tr("vif_disconnect", index=index), "WARN")
+        # Show the new state immediately instead of waiting for the next tick
+        if self._poll_worker:
+            self._poll_worker.wake()
 
     def _on_batch_completed(self) -> None:
         self._log_panel.log(tr("batch_completed"))

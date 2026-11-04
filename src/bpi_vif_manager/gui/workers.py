@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import shlex
+import threading
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -222,13 +223,19 @@ class StatusPollWorker(QThread):
         self.vif_indices = vif_indices
         self._running = True
         self.interval_s: float = 10
+        self._wake_event = threading.Event()
 
     def set_interval(self, seconds: float) -> None:
         """Set the polling interval; applies from the next loop iteration."""
         self.interval_s = max(1.0, float(seconds))
 
+    def wake(self) -> None:
+        """Trigger an immediate poll instead of waiting out the interval."""
+        self._wake_event.set()
+
     def run(self):
         while self._running:
+            self._wake_event.clear()
             statuses = []
             for idx in self.vif_indices:
                 try:
@@ -238,7 +245,7 @@ class StatusPollWorker(QThread):
                 except Exception:
                     pass
             self.statuses.emit(statuses)
-            self.msleep(int(self.interval_s * 1000))
+            self._wake_event.wait(self.interval_s)
 
     def stop(self):
         self._running = False

@@ -131,3 +131,57 @@ def test_apply_commits_and_reloads():
     client.uci_commit.assert_any_call("firewall")
     client.call.assert_any_call("rc", "init", {"name": "network", "action": "reload"})
     client.call.assert_any_call("rc", "init", {"name": "firewall", "action": "reload"})
+
+
+def test_suppress_disables_wan_and_marks():
+    client = MagicMock()
+    client.call.return_value = {"values": {}}
+    wm = WiredManager(client)
+    wm.ensure_wan_suppressed()
+    client.uci_set.assert_any_call("network", "wan", {"disabled": "1"})
+    client.uci_set.assert_any_call("network", "wan6", {"disabled": "1"})
+    client.uci_add.assert_any_call("network", "wcl_meta", "meta", {"wan_disabled_by_tool": "1"})
+    client.uci_commit.assert_any_call("network")
+
+
+def test_suppress_skips_user_disabled_wan():
+    client = MagicMock()
+    values = {"wan": {".type": "interface", ".name": "wan", "disabled": "1"}}
+    client.call.return_value = {"values": values}
+    wm = WiredManager(client)
+    wm.ensure_wan_suppressed()
+    client.uci_set.assert_not_called()
+    client.uci_add.assert_not_called()
+
+
+def test_suppress_is_idempotent_with_marker():
+    client = MagicMock()
+    values = {
+        "meta": {".type": "wcl_meta", ".name": "meta", "wan_disabled_by_tool": "1"},
+        "wan": {".type": "interface", ".name": "wan", "disabled": "1"},
+    }
+    client.call.return_value = {"values": values}
+    wm = WiredManager(client)
+    wm.ensure_wan_suppressed()
+    client.uci_set.assert_not_called()
+
+
+def test_restore_self_heals():
+    client = MagicMock()
+    values = {"meta": {".type": "wcl_meta", ".name": "meta", "wan_disabled_by_tool": "1"}}
+    client.call.return_value = {"values": values}
+    wm = WiredManager(client)
+    assert wm.restore_wan_if_ours() is True
+    client.uci_set.assert_any_call("network", "wan", {"disabled": "0"})
+    client.uci_set.assert_any_call("network", "wan6", {"disabled": "0"})
+    client.uci_delete.assert_any_call("network", "meta")
+    client.uci_commit.assert_any_call("network")
+
+
+def test_restore_without_marker_touches_nothing():
+    client = MagicMock()
+    client.call.return_value = {"values": {}}
+    wm = WiredManager(client)
+    assert wm.restore_wan_if_ours() is False
+    client.uci_set.assert_not_called()
+    client.uci_delete.assert_not_called()

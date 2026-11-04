@@ -37,6 +37,14 @@ class WiredManager:
             return True
         return f"eth1_{vlan_id}" in self._get_network_values()
 
+    @staticmethod
+    def _has_wan_marker(values: dict) -> bool:
+        """Whether the wcl_meta marker section (wan_disabled_by_tool) exists."""
+        return any(
+            isinstance(entry, dict) and entry.get(".type") == "wcl_meta"
+            for entry in values.values()
+        )
+
     def create_client(self, index: int, vlan_id: int | None, macaddr: str) -> None:
         """Stage UCI config for one virtual wired client (no commit).
 
@@ -150,3 +158,46 @@ class WiredManager:
                 "vlan_id": int(vlan_match.group(1)) if vlan_match else None,
             }
         return result
+
+    def ensure_wan_suppressed(self) -> None:
+        """Disable wan/wan6 and mark the change as ours (idempotent).
+
+        No-op when the wcl_meta marker already exists, or when the user has
+        disabled wan themselves (disabled == "1"): a user-disabled wan is
+        never touched and never marked. wan6 is disabled in sync, only when
+        we do the disabling.
+        """
+        values = self._get_network_values()
+        if self._has_wan_marker(values):
+            return
+        wan = values.get("wan")
+        if isinstance(wan, dict) and wan.get("disabled") == "1":
+            return
+        self._client.uci_set("network", "wan", {"disabled": "1"})
+        self._client.uci_set("network", "wan6", {"disabled": "1"})
+        self._client.uci_add("network", "wcl_meta", "meta", {"wan_disabled_by_tool": "1"})
+        self._client.uci_commit("network")
+        self._client.call("rc", "init", {"name": "network", "action": "reload"})
+
+    def restore_wan_if_ours(self) -> bool:
+        """Re-enable wan/wan6 and drop the marker if we disabled wan (self-heal).
+
+        Returns True when the marker was present and wan was restored;
+        returns False with zero writes when there is no marker.
+        """
+        values = self._get_network_values()
+        if not self._has_wan_marker(values):
+            return False
+        self._client.uci_set("network", "wan", {"disabled": "0"})
+        self._client.uci_set("network", "wan6", {"disabled": "0"})
+        self._client.uci_delete("network", "meta")
+        self._client.uci_commit("network")
+        self._client.call("rc", "init", {"name": "network", "action": "reload"})
+        return True
+
+    def cleanup_all(self) -> None:
+        """Delete every discovered client, restore wan if ours, apply."""
+        for index in sorted(self.discover_existing()):
+            self.delete_client(index)
+        self.restore_wan_if_ours()
+        self.apply()

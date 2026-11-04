@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import random
 import shlex
 import threading
+import time
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -19,6 +21,7 @@ if TYPE_CHECKING:
     from bpi_vif_manager.capture.capture_manager import CaptureManager
     from bpi_vif_manager.simulation.config import SimulationConfig
     from bpi_vif_manager.simulation.traffic_gen import TrafficGenerator
+    from bpi_vif_manager.wired_manager import WiredManager
 
 
 class ConnectWorker(QThread):
@@ -673,3 +676,132 @@ class InstallPackagesWorker(QThread):
 
         self.log.emit("Packages installed.", "INFO")
         self.completed.emit(True)
+
+
+class CreateWiredClientsWorker(QThread):
+    """Create virtual wired clients one by one, waiting for each DHCP lease."""
+
+    log = Signal(str, str)  # message, level ("INFO"/"WARN"/"ERROR")
+    completed = Signal(int, int)  # ok, total
+
+    def __init__(
+        self,
+        manager: WiredManager,
+        count: int,
+        vlan_id: int | None,
+        parent=None,
+        dhcp_timeout_s: float = 30,
+        dhcp_poll_s: float = 2,
+    ):
+        super().__init__(parent)
+        self.manager = manager
+        self.count = count
+        self.vlan_id = vlan_id
+        self.dhcp_timeout_s = dhcp_timeout_s
+        self.dhcp_poll_s = dhcp_poll_s
+
+    def run(self) -> None:
+        try:
+            self.manager.ensure_wan_suppressed()
+            existing = self.manager.discover_existing()
+        except Exception as e:
+            self.log.emit(f"Wired client setup failed: {e}", "ERROR")
+            self.completed.emit(0, self.count)
+            return
+        start = max(existing) + 1 if existing else 0
+        ok = 0
+        for i in range(self.count):
+            index = start + i
+            # Random locally-administered unicast MAC: "02:" + 5 random bytes.
+            mac = "02:" + ":".join(f"{random.randint(0, 255):02x}" for _ in range(5))
+            try:
+                self.manager.create_client(index, self.vlan_id, mac)
+                self.manager.apply()
+            except Exception as e:
+                self.log.emit(f"[{i + 1}/{self.count}] VIF-{index} creation failed: {e}", "ERROR")
+                continue
+            ip = self._wait_for_ip(index)
+            if ip:
+                self.log.emit(f"[{i + 1}/{self.count}] VIF-{index} online: {mac} -> {ip}", "INFO")
+                ok += 1
+            else:
+                self.log.emit(
+                    f"[{i + 1}/{self.count}] VIF-{index} offline: {mac} "
+                    f"(no IP after {self.dhcp_timeout_s:g}s)",
+                    "INFO",
+                )
+        self.completed.emit(ok, self.count)
+
+    def _wait_for_ip(self, index: int) -> str:
+        """Poll get_client_statuses for this client's IP; "" on timeout."""
+        elapsed = 0.0
+        while elapsed < self.dhcp_timeout_s:
+            try:
+                statuses = self.manager.get_client_statuses()
+            except Exception:
+                statuses = []  # transient read failure: no update this cycle
+            for s in statuses:
+                if s.index == index and s.ip_address:
+                    return s.ip_address
+            time.sleep(self.dhcp_poll_s)
+            elapsed += self.dhcp_poll_s
+        return ""
+
+
+class DeleteWiredClientsWorker(QThread):
+    """Delete virtual wired clients by index, then apply once."""
+
+    log = Signal(str, str)  # message, level ("INFO"/"WARN"/"ERROR")
+    completed = Signal()
+
+    def __init__(self, manager: WiredManager, indices: list[int], parent=None):
+        super().__init__(parent)
+        self.manager = manager
+        self.indices = indices
+
+    def run(self) -> None:
+        for idx in self.indices:
+            try:
+                self.manager.delete_client(idx)
+            except Exception as e:
+                self.log.emit(f"Delete wired client {idx} failed: {e}", "ERROR")
+        try:
+            self.manager.apply()
+        except Exception as e:
+            self.log.emit(f"Apply after deletes failed: {e}", "ERROR")
+        self.completed.emit()
+
+
+class WiredPollWorker(QThread):
+    """Poll virtual wired client statuses periodically."""
+
+    statuses = Signal(list)  # list[WiredClientStatus]
+
+    def __init__(self, manager: WiredManager, parent=None):
+        super().__init__(parent)
+        self.manager = manager
+        self._running = True
+        self.interval_s: float = 10
+        self._wake_event = threading.Event()
+
+    def set_interval(self, seconds: float) -> None:
+        """Set the polling interval; applies from the next loop iteration."""
+        self.interval_s = max(1.0, float(seconds))
+
+    def wake(self) -> None:
+        """Trigger an immediate poll instead of waiting out the interval."""
+        self._wake_event.set()
+
+    def run(self) -> None:
+        while self._running:
+            self._wake_event.clear()
+            try:
+                statuses = self.manager.get_client_statuses()
+            except Exception:
+                statuses = None  # transient read failure: no update this cycle
+            if statuses is not None:
+                self.statuses.emit(statuses)
+            self._wake_event.wait(self.interval_s)
+
+    def stop(self) -> None:
+        self._running = False

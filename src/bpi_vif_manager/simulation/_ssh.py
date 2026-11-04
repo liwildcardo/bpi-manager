@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import shlex
 import subprocess
 
 
@@ -38,14 +39,18 @@ def ssh_exec(
     )
 
 
-def scp_upload(
+def upload_file(
     host: str,
     username: str,
     local_path: str,
     remote_path: str,
     timeout: int = 60,
 ) -> subprocess.CompletedProcess:
-    """Upload one local file to the remote host via scp.
+    """Upload one local file to the remote host over the plain ssh channel.
+
+    Uses `ssh host "cat > remote_path"` with the file piped on stdin: the
+    device ships without sftp-server, so scp's SFTP mode cannot work there
+    while the shell channel always can.
 
     Args:
         host: Remote host IP or hostname.
@@ -55,19 +60,21 @@ def scp_upload(
         timeout: Transfer timeout in seconds.
 
     Returns:
-        CompletedProcess result from the scp subprocess.
+        CompletedProcess result from the ssh subprocess.
     """
-    return subprocess.run(
-        [
-            "scp",
-            "-o",
-            "StrictHostKeyChecking=no",
-            "-o",
-            "ConnectTimeout=5",
-            local_path,
-            f"{username}@{host}:{remote_path}",
-        ],
-        timeout=timeout,
-        capture_output=True,
-        text=True,
-    )
+    with open(local_path, "rb") as f:
+        return subprocess.run(
+            [
+                "ssh",
+                "-o",
+                "StrictHostKeyChecking=no",
+                "-o",
+                "ConnectTimeout=5",
+                f"{username}@{host}",
+                f"cat > {shlex.quote(remote_path)}",
+            ],
+            stdin=f,
+            timeout=timeout,
+            capture_output=True,
+            text=True,
+        )

@@ -23,7 +23,7 @@ def test_install_uploads_each_apk_and_installs(tmp_path, monkeypatch):
     apk_dir = _make_apks(tmp_path, "libpcap1-1.10.6-r1.apk", "tcpdump-mini-4.99.6-r1.apk")
     scp_calls, ssh_calls = [], []
     monkeypatch.setattr(
-        "bpi_vif_manager.gui.workers.scp_upload",
+        "bpi_vif_manager.gui.workers.upload_file",
         lambda *a, **k: scp_calls.append(a) or _ok(),
     )
     monkeypatch.setattr(
@@ -50,7 +50,7 @@ def test_install_uploads_each_apk_and_installs(tmp_path, monkeypatch):
 def test_upload_failure_stops_and_reports_error(tmp_path, monkeypatch):
     apk_dir = _make_apks(tmp_path, "a.apk", "b.apk")
     ssh_calls = []
-    monkeypatch.setattr("bpi_vif_manager.gui.workers.scp_upload", lambda *a, **k: _fail())
+    monkeypatch.setattr("bpi_vif_manager.gui.workers.upload_file", lambda *a, **k: _fail())
     monkeypatch.setattr(
         "bpi_vif_manager.gui.workers.ssh_exec",
         lambda *a, **k: ssh_calls.append(a) or _ok(),
@@ -68,7 +68,7 @@ def test_upload_failure_stops_and_reports_error(tmp_path, monkeypatch):
 
 def test_empty_dir_reports_error(tmp_path, monkeypatch):
     scp = MagicMock()
-    monkeypatch.setattr("bpi_vif_manager.gui.workers.scp_upload", scp)
+    monkeypatch.setattr("bpi_vif_manager.gui.workers.upload_file", scp)
     worker = InstallPackagesWorker("192.168.1.1", "root", str(tmp_path), parent=None)
     logs, results = [], []
     worker.log.connect(lambda msg, level: logs.append((msg, level)))
@@ -82,7 +82,7 @@ def test_empty_dir_reports_error(tmp_path, monkeypatch):
 
 def test_install_command_failure_reports_error(tmp_path, monkeypatch):
     apk_dir = _make_apks(tmp_path, "a.apk")
-    monkeypatch.setattr("bpi_vif_manager.gui.workers.scp_upload", lambda *a, **k: _ok())
+    monkeypatch.setattr("bpi_vif_manager.gui.workers.upload_file", lambda *a, **k: _ok())
     monkeypatch.setattr("bpi_vif_manager.gui.workers.ssh_exec", lambda *a, **k: _fail())
     worker = InstallPackagesWorker("192.168.1.1", "root", str(apk_dir), parent=None)
     logs, results = [], []

@@ -10,7 +10,7 @@ from PySide6.QtCore import QThread, Signal
 
 from bpi_vif_manager.lan_ip import LanIpError, probe_login
 from bpi_vif_manager.models import ApInfo, RadioInfo, VifConfig, VifStatus  # noqa: F401
-from bpi_vif_manager.simulation._ssh import scp_upload, ssh_exec
+from bpi_vif_manager.simulation._ssh import ssh_exec, upload_file
 from bpi_vif_manager.ubus_client import UbusClient
 from bpi_vif_manager.wireless_manager import WirelessManager
 
@@ -627,11 +627,11 @@ class InstallPackagesWorker(QThread):
             self.completed.emit(False)
             return
 
-        # 1. Upload each package to /tmp
+        # 1. Upload each package to /tmp (plain ssh channel; no sftp-server)
         for apk in apks:
             self.log.emit(f"Uploading {apk.name}...", "INFO")
             try:
-                result = scp_upload(self.host, self.username, str(apk), f"/tmp/{apk.name}")
+                result = upload_file(self.host, self.username, str(apk), f"/tmp/{apk.name}")
             except Exception as e:
                 self.log.emit(f"Upload failed: {e}", "ERROR")
                 self.completed.emit(False)

@@ -286,6 +286,32 @@ def test_close_cleanup_includes_wired(qapp, monkeypatch):
     assert cleanup.call_args.args[1] is w._wired_manager
 
 
+def test_close_cleans_wired_only_session(qapp, monkeypatch):
+    cleanup = MagicMock()
+    monkeypatch.setattr("bpi_vif_manager.gui.main_window._CleanupWorker", cleanup)
+    monkeypatch.setattr("bpi_vif_manager.gui.main_window.QEventLoop", MagicMock())
+    w = _window_with_manager(qapp)
+    w._vif_indices = {}  # no wireless VIFs
+    w._wired_manager = MagicMock()
+    w._wired_manager.discover_existing.return_value = {0: {"macaddr": "02:aa", "vlan_id": None}}
+    w.closeEvent(MagicMock())
+    cleanup.assert_called_once()
+    assert cleanup.call_args.args[0] is w._manager
+    assert cleanup.call_args.args[1] is w._wired_manager
+
+
+def test_close_skips_cleanup_when_nothing_residual(qapp, monkeypatch):
+    cleanup = MagicMock()
+    monkeypatch.setattr("bpi_vif_manager.gui.main_window._CleanupWorker", cleanup)
+    monkeypatch.setattr("bpi_vif_manager.gui.main_window.QEventLoop", MagicMock())
+    w = _window_with_manager(qapp)
+    w._vif_indices = {}
+    w._wired_manager = MagicMock()
+    w._wired_manager.discover_existing.return_value = {}
+    w.closeEvent(MagicMock())
+    cleanup.assert_not_called()
+
+
 def test_cleanup_worker_cleans_wired_when_provided(qapp):
     from bpi_vif_manager.gui.main_window import _CleanupWorker
 

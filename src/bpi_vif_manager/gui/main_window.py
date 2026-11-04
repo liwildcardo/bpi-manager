@@ -443,14 +443,19 @@ class MainWindow(QMainWindow):
         for worker in self._capture_workers.values():
             worker.cancel()
         self._capture_workers.clear()
-        if self._manager and self._vif_indices and not lan_change_in_flight:
+        # Exit cleanup covers both kinds of residuals: wireless VIFs and wired
+        # clients (same semantics: clean on normal exit). The next-connect
+        # discovery + marker self-heal stays the crash backstop only.
+        wired_residuals = bool(self._wired_manager and self._wired_manager.discover_existing())
+        needs_cleanup = bool(self._manager and self._vif_indices) or wired_residuals
+        if needs_cleanup and not lan_change_in_flight:
             self._log_panel.log(tr("cleanup_vifs"))
             loop = QEventLoop()
             worker = _CleanupWorker(self._manager, self._wired_manager, self)
             worker.finished.connect(loop.quit)
             worker.start()
             loop.exec()
-        elif self._manager and self._vif_indices:
+        elif needs_cleanup:
             self._log_panel.log(tr("cleanup_skipped_lan_change"), "WARN")
         event.accept()
 

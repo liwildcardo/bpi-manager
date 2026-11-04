@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 
+from bpi_vif_manager.models import WiredClientStatus
 from bpi_vif_manager.ubus_client import UbusClient
 
 _WCL_DEV_RE = re.compile(r"^wcl(\d+)_dev$")
@@ -158,6 +159,50 @@ class WiredManager:
                 "vlan_id": int(vlan_match.group(1)) if vlan_match else None,
             }
         return result
+
+    def get_client_statuses(self) -> list[WiredClientStatus]:
+        """Return runtime status for every discovered virtual wired client.
+
+        Dual-source tri-state (spec 5.3): carrier from `network.device
+        status`, IP from the `network.interface` dump. Mapping: carrier
+        false (incl. a failed query or missing device) -> disconnect with
+        IP cleared; carrier true with IP -> online; carrier true, no IP ->
+        offline.
+        """
+        dump = self._client.call("network.interface", "dump", {})
+        interfaces = dump.get("interface", []) if isinstance(dump, dict) else []
+        ip_by_net: dict[str, str] = {}
+        for entry in interfaces:
+            if not isinstance(entry, dict):
+                continue
+            addresses = entry.get("ipv4-address") or []
+            if addresses and isinstance(addresses[0], dict):
+                ip_by_net[entry.get("interface", "")] = addresses[0].get("address", "")
+
+        statuses: list[WiredClientStatus] = []
+        for index, info in sorted(self.discover_existing().items()):
+            try:
+                device = self._client.call("network.device", "status", {"name": f"wcl{index}"})
+                carrier = bool(device.get("carrier"))
+            except Exception:
+                carrier = False
+            ip_address = ip_by_net.get(f"wcl{index}_net", "")
+            if not carrier:
+                state, ip_address = "disconnect", ""
+            elif ip_address:
+                state = "online"
+            else:
+                state = "offline"
+            statuses.append(
+                WiredClientStatus(
+                    index=index,
+                    macaddr=info["macaddr"],
+                    vlan_id=info["vlan_id"],
+                    ip_address=ip_address,
+                    state=state,
+                )
+            )
+        return statuses
 
     def ensure_wan_suppressed(self) -> None:
         """Disable wan/wan6 and mark each change as ours (idempotent).

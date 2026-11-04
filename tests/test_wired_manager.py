@@ -224,3 +224,84 @@ def test_restore_without_marker_touches_nothing():
     assert wm.restore_wan_if_ours() is False
     client.uci_set.assert_not_called()
     client.uci_delete.assert_not_called()
+
+
+def _status_client(values, devices, dump):
+    client = MagicMock()
+
+    def call(obj, method, params=None):
+        if obj == "uci":
+            return {"values": values}
+        if obj == "network.device":
+            return devices[params["name"]]
+        if obj == "network.interface":
+            return dump
+        raise AssertionError(f"unexpected {obj}.{method}")
+
+    client.call.side_effect = call
+    return client
+
+
+_DISCOVER = {
+    "wcl0_dev": {
+        ".type": "device",
+        ".name": "wcl0_dev",
+        "name": "wcl0",
+        "type": "macvlan",
+        "ifname": "eth1",
+        "macaddr": "02:11:22:33:44:55",
+    },
+    "wcl1_dev": {
+        ".type": "device",
+        ".name": "wcl1_dev",
+        "name": "wcl1",
+        "type": "macvlan",
+        "ifname": "eth1",
+        "macaddr": "02:11:22:33:44:66",
+    },
+}
+
+
+def test_no_carrier_is_disconnect():
+    client = _status_client(
+        _DISCOVER,
+        {"wcl0": {"carrier": False}, "wcl1": {"carrier": True}},
+        {
+            "interface": [
+                {"interface": "wcl1_net", "ipv4-address": [{"address": "192.168.1.9"}]},
+            ]
+        },
+    )
+    wm = WiredManager(client)
+    states = {s.index: s for s in wm.get_client_statuses()}
+    assert states[0].state == "disconnect"
+    assert states[0].ip_address == ""
+
+
+def test_carrier_with_and_without_ip():
+    client = _status_client(
+        _DISCOVER,
+        {"wcl0": {"carrier": True}, "wcl1": {"carrier": True}},
+        {
+            "interface": [
+                {"interface": "wcl0_net", "ipv4-address": [{"address": "192.168.1.8"}]},
+                {"interface": "wcl1_net", "ipv4-address": []},
+            ]
+        },
+    )
+    wm = WiredManager(client)
+    states = {s.index: s for s in wm.get_client_statuses()}
+    assert states[0].state == "online" and states[0].ip_address == "192.168.1.8"
+    assert states[1].state == "offline" and states[1].ip_address == ""
+
+
+def test_missing_device_is_disconnect():
+    client = _status_client(
+        _DISCOVER,
+        {"wcl0": {"carrier": True}},
+        {"interface": []},
+    )
+    wm = WiredManager(client)
+    states = {s.index: s for s in wm.get_client_statuses()}
+    assert states[1].state == "disconnect"
+    assert states[0].state == "offline"  # carrier up, no ip in dump

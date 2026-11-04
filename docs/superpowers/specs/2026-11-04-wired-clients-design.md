@@ -26,11 +26,12 @@ GUI 新增标签页「虚拟有线客户端」，插在「虚拟无线客户端�
 
 **反目标**
 - 给 BPi 安装任何软件包（方案 B 的核心动机之一，工具保持"轻、不改设备"）
-- 永久性改动：`network.wan` 的停用是运行期的，清理时必须恢复
+- **修改设备既有配置或服务**——`network.wan`/`wan6`、系统服务、既有接口一律不动。工具只允许**新增且可回收**的对象（UCI 配置节、链路对象、防火墙 zone），退出清理、不留痕迹。仅有的例外：用户显式点名的修改（如 LAN IP 功能）与必要的 apk 安装。
 
 ## 3. 约束（真机实测）
 
-- WAN 口 = eth1，`network.wan`（proto dhcp）默认占用它。虚拟客户端运行期间必须停用 wan，否则路由器会多看到一个"莫名客户端"，untagged 流量也会被它抢。
+- WAN 口 = eth1，`network.wan`（proto dhcp）默认占用它。**按不干预原则保持原样**：路由器会多看到 BPi 自己这一个客户端（见 §5.2 副作用说明），虚拟客户端本身的识别不受影响。
+- 应用机制：ubus UCI 写入（新增节）+ `network reload`（netifd 增量下发，只应用新增对象，是"新增性生效"而非修改既有服务；无线 VIF 同款语义）。
 - **原厂固件 netns 不可用**：BusyBox ip 是精简版（无 `ip netns`），`unshare`/`nsenter` 均不存在（已实测）。
 - macvlan 与 8021q VLAN 子接口**原厂可直接创建**（`ip link add type macvlan/vlan` 实测成功）；udhcpc 在位。
 - 运行态对象（macvlan/VLAN 链路）重启自动消失；UCI 配置按无线 VIF 同样方式管理（退出清理）。
@@ -79,13 +80,11 @@ config device 'eth1_<vid>'
     option vid '<vid>'
 ```
 
-命名与无线侧 `vif_N` / `vifN_net` 对齐（`wcl_N` / `wclN_net`）。写入用 ubus UCI（`UbusClient.uci_set/uci_commit`），生效用现有 SSH 通道 `network reload`（沿用 LAN IP 功能验证过的 detach 组合命令模式）。
+命名与无线侧 `vif_N` / `vifN_net` 对齐（`wcl_N` / `wclN_net`）。写入用 ubus UCI（`UbusClient.uci_set/uci_commit`），生效走 `network reload`（见 §3 应用机制说明）。
 
-### 5.2 WAN 口运行期停用
+### 5.2 WAN 口不干预原则
 
-- 创建第一个客户端时：停用 `network.wan`（netifd `option auto '0'`，实现时验证该字段名），commit + reload。
-- 删除最后一个客户端 / 退出清理时：恢复 `auto '1'` 并重启 wan。
-- `wan6` 同步处理（同为 eth1）。
+`network.wan`（eth1）**保持原样不动**（不 ifdown、不改 UCI）。已知可见副作用：虚拟客户端运行期间，路由器除了看到 N 个虚拟客户端，还会看到 BPi 自己（eth1 真实 MAC）作为第 N+1 个客户端获取 DHCP 地址。这不影响虚拟客户端被正常识别。若日后确认这第 N+1 个客户端干扰测试，再单独评估运行期 ifdown 方案（属设备状态改动，需用户明示授权）。
 
 ### 5.3 状态推导
 
@@ -105,7 +104,7 @@ config device 'eth1_<vid>'
 
 - `CreateWiredClientsWorker`（QThread）：逐个写 UCI → commit → reload → 等待 DHCP（每客户端超时 30s，同无线创建节奏）→ 逐条日志。
 - `DeleteWiredClientsWorker`：删除对应 UCI 三段（zone/interface/device）+ VLAN 设备按引用计数回收 + commit + reload。
-- 退出清理：closeEvent 清理全部 wired 客户端并恢复 wan（复用现有 `_CleanupWorker` 模式与"LAN 变更中跳过清理"的既有判定）。
+- 退出清理：closeEvent 清理全部 wired 客户端（复用现有 `_CleanupWorker` 模式与"LAN 变更中跳过清理"的既有判定）；wan 本就未动，无需恢复。
 
 ## 6. 测试
 
@@ -117,7 +116,6 @@ config device 'eth1_<vid>'
 
 ## 7. 留给实现者
 
-1. **实现第一步 = 受控 schema 尖刺**：在真机一次性写入 §5.1 测试配置 → `network reload` → 验证 `wclN`/`eth1.<vid>` 链路对象生成（MAC/mode 正确）→ 立即回滚。若 netifd 字段名与文档有出入（`macaddr`/`mode`/8021q 的 `vid` 等），以真机为准修订本文档对应行。
-2. wan 停用字段验证（`auto '0'` vs `disabled '1'`），选真机有效的那个。
-3. 尖刺与 reload 必须走 detach 组合命令（LAN IP 功能教训：reload 断连会杀掉链式命令）。
-4. 数量上限 32 为 UI 防呆值；内核可承受更多，不做硬限制。
+1. **netifd 字段验证改为只读方式**：不做设备端配置尖刺（不写试验配置）。以 OpenWrt/netifd 官方文档与源码为准核对 §5.1 字段（macvlan 的 `mode`/`macaddr`、8021q 的 `vid`）；真实验证就是**首次创建**本身——创建是新增性写入，schema 若有出入会当场报错并由清理流程回滚，不留残留。
+2. 整个实现严格遵守 §2 反目标：除新增可回收对象外，不写、不改、不重启设备任何既有配置与服务。
+3. 数量上限 32 为 UI 防呆值；内核可承受更多，不做硬限制。

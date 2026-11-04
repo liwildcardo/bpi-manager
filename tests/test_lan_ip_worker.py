@@ -104,3 +104,30 @@ def test_probe_receives_abort_check(monkeypatch):
     assert "should_abort" in seen
     assert callable(seen["should_abort"]) and seen["should_abort"]() is False
     assert len(successes) == 1
+
+
+def test_apply_restarts_dhcp_detached(monkeypatch):
+    """The apply command must restart dnsmasq (stale DHCP after LAN change),
+    detached from the SSH session so it survives the connection drop."""
+    manager = MagicMock()
+    worker = _make_worker(manager)
+    ssh_calls: list = []
+    monkeypatch.setattr(
+        "bpi_vif_manager.gui.workers.ssh_exec",
+        lambda *a, **k: ssh_calls.append(a),
+    )
+    monkeypatch.setattr(
+        "bpi_vif_manager.gui.workers.probe_login",
+        MagicMock(return_value=MagicMock()),
+    )
+    monkeypatch.setattr(
+        "bpi_vif_manager.wireless_manager.WirelessManager.get_radios",
+        lambda self: [],
+    )
+    worker.run()
+    assert ssh_calls, "ssh_exec was not called"
+    cmd = ssh_calls[0][2]
+    assert "network reload" in cmd
+    assert "dnsmasq restart" in cmd
+    assert "nohup" in cmd
+    assert cmd.rstrip().endswith("&")

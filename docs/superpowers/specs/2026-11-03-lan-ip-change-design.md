@@ -54,7 +54,7 @@ BPi 出厂/刷机默认 LAN 地址为 `192.168.1.1`，与实验室其他测试�
 
 1. 停止 VIF 状态轮询（避免断连期间静默报错刷日志）。
 2. `uci set network.lan.ipaddr=<新IP>` + `uci commit network`（复用 `UbusClient.uci_set/uci_commit`）。
-3. 通过现有 SSH 通道执行 `/etc/init.d/network reload` 使配置生效；此步连接中断、命令超时或非零退出码都按"预期内"处理（netifd 重载只对变更的接口做增量下发，未变更的 VIF 接口不受影响）。
+3. 通过现有 SSH 通道执行**脱离会话的组合命令** `nohup sh -c '/etc/init.d/network reload; sleep 2; /etc/init.d/dnsmasq restart' >/dev/null 2>&1 &` 使配置生效：`network reload` 应用新地址；随后重启 dnsmasq 使其 DHCP 绑定跟随新网段（否则 PC 拿不到地址，落入 169.254 APIPA）。必须 detach：reload 会断开本 SSH 会话，链式命令会被 SIGHUP 杀死；detach 后 ssh 立即返回，探测随即开始。此步连接中断、命令超时或非零退出码都按"预期内"处理（netifd 重载只对变更的接口做增量下发，未变更的 VIF 接口不受影响）。
 4. 重连探测：每 2 秒向新地址的 80 端口发起 ubus 登录探测，最长等待 90 秒。
 5. 探测成功 → 新建 `UbusClient` 登录 → 取 radios → 发出成功信号。
 6. 超时 → 发出失败信号，错误信息包含新地址和人工补救提示（"请确认 PC 已获取新网段 IP：Windows 可执行 ipconfig /renew 或重新插拔网线后，手动将地址改为 X 重新连接"）。

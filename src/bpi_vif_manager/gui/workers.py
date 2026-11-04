@@ -562,11 +562,18 @@ class ChangeLanIpWorker(QThread):
             self.error.emit("write", str(e))
             return
 
-        # 2. Apply: reload the network. The connection drops mid-command, so a
-        # timeout or non-zero exit is expected, not a failure.
+        # 2. Apply: reload the network, then restart dnsmasq so its DHCP
+        # bindings follow the new LAN address (without this, the PC gets an
+        # APIPA address and cannot reach the device). Detached with nohup:
+        # `network reload` drops this SSH session (SIGHUP would kill a chained
+        # command), and ssh must return immediately so probing can start.
         self.log.emit("Reloading network...", "INFO")
+        apply_cmd = (
+            "nohup sh -c '/etc/init.d/network reload; sleep 2; "
+            "/etc/init.d/dnsmasq restart' >/dev/null 2>&1 &"
+        )
         try:
-            ssh_exec(self.host, self.username, "/etc/init.d/network reload", timeout=20)
+            ssh_exec(self.host, self.username, apply_cmd, timeout=20)
         except Exception as e:
             self.log.emit(
                 f"Network reload connection closed ({e}); proceeding to reconnect...",

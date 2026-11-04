@@ -445,8 +445,12 @@ class MainWindow(QMainWindow):
         self._capture_workers.clear()
         # Exit cleanup covers both kinds of residuals: wireless VIFs and wired
         # clients (same semantics: clean on normal exit). The next-connect
-        # discovery + marker self-heal stays the crash backstop only.
-        wired_residuals = bool(self._wired_manager and self._wired_manager.discover_existing())
+        # discovery + marker self-heal stays the crash backstop only. A failing
+        # wired probe must never abort closeEvent: failure counts as no residuals.
+        try:
+            wired_residuals = bool(self._wired_manager and self._wired_manager.discover_existing())
+        except Exception:
+            wired_residuals = False
         needs_cleanup = bool(self._manager and self._vif_indices) or wired_residuals
         if needs_cleanup and not lan_change_in_flight:
             self._log_panel.log(tr("cleanup_vifs"))

@@ -312,6 +312,35 @@ def test_close_skips_cleanup_when_nothing_residual(qapp, monkeypatch):
     cleanup.assert_not_called()
 
 
+def test_close_probe_failure_still_cleans_wireless(qapp, monkeypatch):
+    cleanup = MagicMock()
+    monkeypatch.setattr("bpi_vif_manager.gui.main_window._CleanupWorker", cleanup)
+    monkeypatch.setattr("bpi_vif_manager.gui.main_window.QEventLoop", MagicMock())
+    w = _window_with_manager(qapp)
+    w._vif_indices = {"radio1": [0]}
+    w._wired_manager = MagicMock()
+    w._wired_manager.discover_existing.side_effect = RuntimeError("device gone")
+    event = MagicMock()
+    w.closeEvent(event)
+    cleanup.assert_called_once()
+    event.accept.assert_called_once()
+
+
+def test_close_probe_failure_on_skip_path_still_accepts(qapp, monkeypatch):
+    cleanup = MagicMock()
+    monkeypatch.setattr("bpi_vif_manager.gui.main_window._CleanupWorker", cleanup)
+    monkeypatch.setattr("bpi_vif_manager.gui.main_window.QEventLoop", MagicMock())
+    w = _window_with_manager(qapp)
+    w._vif_indices = {"radio1": [0]}
+    w._wired_manager = MagicMock()
+    w._wired_manager.discover_existing.side_effect = RuntimeError("device gone")
+    w._lan_ip_worker = MagicMock()  # LAN change in flight
+    event = MagicMock()
+    w.closeEvent(event)
+    cleanup.assert_not_called()
+    event.accept.assert_called_once()
+
+
 def test_cleanup_worker_cleans_wired_when_provided(qapp):
     from bpi_vif_manager.gui.main_window import _CleanupWorker
 

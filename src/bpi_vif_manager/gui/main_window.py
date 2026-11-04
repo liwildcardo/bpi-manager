@@ -60,6 +60,7 @@ class MainWindow(QMainWindow):
         self._vif_indices: dict[str, list[int]] = {}  # radio_name -> [indices]
         self._poll_worker: StatusPollWorker | None = None
         self._vif_operation_in_progress: bool = False
+        self._wired_op_in_progress: bool = False
         self._max_stas: int = 19  # updated on connect from iw list
         self._radios: list = []  # RadioInfo list, stored for band lookup
         self._sim_running: bool = False
@@ -307,7 +308,12 @@ class MainWindow(QMainWindow):
     def _on_apply_lan_ip(self, new_ip: str) -> None:
         if not self._manager:
             return
-        if self._capture_workers or self._sim_running or self._vif_operation_in_progress:
+        if (
+            self._capture_workers
+            or self._sim_running
+            or self._vif_operation_in_progress
+            or self._wired_op_in_progress
+        ):
             self._log_panel.log(tr("lan_ip_busy"), "WARN")
             return
         try:
@@ -320,6 +326,10 @@ class MainWindow(QMainWindow):
 
         self._pending_lan_ip = validated
         self._stop_polling()
+        # The wired poll worker is bound to the soon-to-be-dead address too:
+        # stop it so _on_connected's _start_wired_polling can create a fresh
+        # one against the new manager instead of being skipped forever.
+        self._stop_wired_polling()
         self._system_panel.set_lan_ip_enabled(False)
         self._conn_bar.setEnabled(False)
         self._lan_ip_worker = ChangeLanIpWorker(
@@ -444,14 +454,21 @@ class MainWindow(QMainWindow):
             worker.cancel()
         self._capture_workers.clear()
         # Exit cleanup covers both kinds of residuals: wireless VIFs and wired
-        # clients (same semantics: clean on normal exit). The next-connect
-        # discovery + marker self-heal stays the crash backstop only. A failing
-        # wired probe must never abort closeEvent: failure counts as no residuals.
+        # clients (same semantics: clean on normal exit). It also fires on a
+        # bare wan-suppression marker (zero clients but wan still disabled by
+        # us), so a normal exit can never leave the BPi with wan disabled.
+        # The next-connect discovery + marker self-heal stays the crash
+        # backstop only. A failing wired probe must never abort closeEvent:
+        # failure counts as no residuals and no marker.
         try:
             wired_residuals = bool(self._wired_manager and self._wired_manager.discover_existing())
+            marker_present = bool(self._wired_manager and self._wired_manager.has_wan_marker())
         except Exception:
             wired_residuals = False
-        needs_cleanup = bool(self._manager and self._vif_indices) or wired_residuals
+            marker_present = False
+        needs_cleanup = (
+            bool(self._manager and self._vif_indices) or wired_residuals or marker_present
+        )
         if needs_cleanup and not lan_change_in_flight:
             self._log_panel.log(tr("cleanup_vifs"))
             loop = QEventLoop()
@@ -497,15 +514,24 @@ class MainWindow(QMainWindow):
         # Virtual wired clients: discover residuals and self-heal the wan
         # suppression only when no residual wcl_* clients remain (spec 5.2:
         # "无残留 wcl_* 而标记存在 → 还原"; while clients live the suppression
-        # must stay).
+        # must stay). A failing probe must not abort the connect flow: the
+        # wired panel degrades to empty/unpolled until the next refresh.
         self._wired_manager = WiredManager(manager.client)
-        existing_wired = self._wired_manager.discover_existing()
-        if not existing_wired:
-            self._wired_manager.restore_wan_if_ours()
+        existing_wired: dict = {}
+        wired_statuses: list = []
+        try:
+            existing_wired = self._wired_manager.discover_existing()
+            if not existing_wired:
+                self._wired_manager.restore_wan_if_ours()
+            else:
+                wired_statuses = self._wired_manager.get_client_statuses()
+        except Exception:
+            self._log_panel.log(tr("wired_probe_failed"), "WARN")
+            existing_wired, wired_statuses = {}, []
         self._wired_panel.set_enabled(True)
         if existing_wired:
             self._start_wired_polling()
-            self._wired_panel.update_clients(self._wired_manager.get_client_statuses())
+            self._wired_panel.update_clients(wired_statuses)
         else:
             self._wired_panel.update_clients([])
 
@@ -842,6 +868,7 @@ class MainWindow(QMainWindow):
                 return
             vlan_id = parsed
         self._wired_panel.set_enabled(False)
+        self._wired_op_in_progress = True
         self._wired_create_worker = CreateWiredClientsWorker(
             self._wired_manager, count, vlan_id, self
         )
@@ -850,8 +877,19 @@ class MainWindow(QMainWindow):
         self._wired_create_worker.start()
 
     def _on_wired_created(self, ok: int, total: int) -> None:
+        self._wired_op_in_progress = False
         self._wired_panel.set_enabled(True)
         self._log_panel.log(tr("wired_created_done", ok=ok, total=total))
+        # Spec 5.2 recovery condition, mirrored from _on_wired_deleted: when
+        # nothing became discoverable (all creates failed / reload failed),
+        # the wan suppression must not outlive the batch — restore when no
+        # residual wcl_* clients remain. Probe failure skips the check this
+        # cycle (the next-connect marker self-heal is the backstop).
+        try:
+            if self._wired_manager is not None and not self._wired_manager.discover_existing():
+                self._wired_manager.restore_wan_if_ours()
+        except Exception:
+            self._log_panel.log(tr("wired_probe_failed"), "WARN")
         self._on_refresh_wired()
         self._start_wired_polling()
 
@@ -869,7 +907,11 @@ class MainWindow(QMainWindow):
         if self._lan_ip_worker:
             self._log_panel.log(tr("lan_change_busy_op"), "WARN")
             return
-        indices = sorted(self._wired_manager.discover_existing())
+        try:
+            indices = sorted(self._wired_manager.discover_existing())
+        except Exception:
+            self._log_panel.log(tr("wired_probe_failed"), "WARN")
+            return
         if not indices:
             return
         self._delete_wired_indices(indices)
@@ -877,24 +919,37 @@ class MainWindow(QMainWindow):
     def _delete_wired_indices(self, indices: list[int]) -> None:
         """Run the delete worker for explicit indices with panel locked."""
         self._wired_panel.set_enabled(False)
+        self._wired_op_in_progress = True
         self._wired_delete_worker = DeleteWiredClientsWorker(self._wired_manager, indices, self)
         self._wired_delete_worker.log.connect(self._log_panel.log)
         self._wired_delete_worker.completed.connect(self._on_wired_deleted)
         self._wired_delete_worker.start()
 
     def _on_wired_deleted(self) -> None:
+        self._wired_op_in_progress = False
         self._wired_panel.set_enabled(True)
         # Spec 5.2 recovery condition: restore wan only when no residual
-        # wcl_* clients remain and the marker exists.
-        if self._wired_manager is not None and not self._wired_manager.discover_existing():
-            self._wired_manager.restore_wan_if_ours()
+        # wcl_* clients remain and the marker exists. Probe failure skips
+        # the restore check this cycle (next-connect self-heal is backstop).
+        try:
+            if self._wired_manager is not None and not self._wired_manager.discover_existing():
+                self._wired_manager.restore_wan_if_ours()
+        except Exception:
+            self._log_panel.log(tr("wired_probe_failed"), "WARN")
         self._on_refresh_wired()
 
     def _on_refresh_wired(self) -> None:
         if not self._wired_manager:
             return
-        existing = self._wired_manager.discover_existing()
-        self._wired_panel.update_clients(self._wired_manager.get_client_statuses())
+        # Device probes raise UbusError on transport hiccups: degrade to no
+        # update this cycle instead of letting the traceback abort the slot.
+        try:
+            existing = self._wired_manager.discover_existing()
+            statuses = self._wired_manager.get_client_statuses()
+        except Exception:
+            self._log_panel.log(tr("wired_probe_failed"), "WARN")
+            return
+        self._wired_panel.update_clients(statuses)
         self._log_panel.log(tr("wired_refreshed", count=len(existing)))
 
     def _on_wired_statuses(self, statuses: list) -> None:

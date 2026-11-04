@@ -226,6 +226,22 @@ def test_restore_without_marker_touches_nothing():
     client.uci_delete.assert_not_called()
 
 
+def test_has_wan_marker():
+    with_marker = MagicMock()
+    with_marker.call.return_value = {
+        "values": {
+            "meta": {".type": "wcl_meta", ".name": "meta", "wan_disabled_by_tool": "1"},
+            "wan": {".type": "interface", ".name": "wan", "disabled": "1"},
+        }
+    }
+    assert WiredManager(with_marker).has_wan_marker() is True
+    without_marker = MagicMock()
+    without_marker.call.return_value = {
+        "values": {"wan": {".type": "interface", ".name": "wan", "disabled": "1"}}
+    }
+    assert WiredManager(without_marker).has_wan_marker() is False
+
+
 def _status_client(values, devices, dump):
     client = MagicMock()
 

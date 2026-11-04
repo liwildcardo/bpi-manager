@@ -46,6 +46,10 @@ class WiredManager:
                 return entry
         return None
 
+    def has_wan_marker(self) -> bool:
+        """Whether the wcl_meta marker section is present in network UCI."""
+        return self._find_wan_marker(self._get_network_values()) is not None
+
     def create_client(self, index: int, vlan_id: int | None, macaddr: str) -> None:
         """Stage UCI config for one virtual wired client (no commit).
 

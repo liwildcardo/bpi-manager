@@ -308,6 +308,7 @@ def test_close_skips_cleanup_when_nothing_residual(qapp, monkeypatch):
     w._vif_indices = {}
     w._wired_manager = MagicMock()
     w._wired_manager.discover_existing.return_value = {}
+    w._wired_manager.has_wan_marker.return_value = False  # explicit: no marker
     w.closeEvent(MagicMock())
     cleanup.assert_not_called()
 
@@ -448,3 +449,151 @@ def test_disconnect_stops_wired_poll_and_disables_panel(qapp):
     poll.stop.assert_called_once()
     assert w._wired_manager is None
     assert not w._wired_panel._create_btn.isEnabled()
+
+
+# ---------------------------------------------------------------------------
+# Final fix wave: LAN-change interplay, wan rollback, probe guards
+# ---------------------------------------------------------------------------
+
+
+def test_lan_change_blocked_during_wired_op(qapp, monkeypatch):
+    from bpi_vif_manager.gui.i18n import tr
+
+    cls = MagicMock()
+    monkeypatch.setattr("bpi_vif_manager.gui.main_window.ChangeLanIpWorker", cls)
+    w = _window_with_manager(qapp)
+    w._wired_op_in_progress = True
+    logs: list = []
+    w._log_panel.log = lambda msg, level="INFO": logs.append((msg, level))
+    w._on_apply_lan_ip("192.168.2.1")
+    assert logs == [(tr("lan_ip_busy"), "WARN")]
+    assert w._lan_ip_worker is None
+    cls.assert_not_called()
+
+
+def test_lan_change_stops_wired_polling(qapp, monkeypatch):
+    cls = MagicMock()
+    monkeypatch.setattr("bpi_vif_manager.gui.main_window.ChangeLanIpWorker", cls)
+    w = _window_with_manager(qapp)
+    stopped: list = []
+    monkeypatch.setattr(w, "_stop_wired_polling", lambda: stopped.append(True))
+    w._on_apply_lan_ip("192.168.2.1")
+    assert stopped == [True]
+    assert w._lan_ip_worker is cls.return_value
+
+
+def test_wired_op_lock_set_on_create_and_cleared_on_created(qapp, monkeypatch):
+    monkeypatch.setattr("bpi_vif_manager.gui.main_window.CreateWiredClientsWorker", MagicMock())
+    monkeypatch.setattr("bpi_vif_manager.gui.main_window.WiredPollWorker", MagicMock())
+    w = _window_with_manager(qapp)
+    w._wired_op_in_progress = False
+    w._on_create_wired(2, "")
+    assert w._wired_op_in_progress is True
+    w._wired_manager = MagicMock()
+    w._on_wired_created(2, 2)
+    assert w._wired_op_in_progress is False
+
+
+def test_wired_op_lock_set_on_delete_and_cleared_on_deleted(qapp, monkeypatch):
+    monkeypatch.setattr("bpi_vif_manager.gui.main_window.DeleteWiredClientsWorker", MagicMock())
+    w = _window_with_manager(qapp)
+    w._wired_op_in_progress = False
+    w._wired_manager = MagicMock()
+    w._on_delete_wired(3)
+    assert w._wired_op_in_progress is True
+    w._on_wired_deleted()
+    assert w._wired_op_in_progress is False
+
+
+def test_create_zero_clients_restores_wan(qapp, monkeypatch):
+    monkeypatch.setattr("bpi_vif_manager.gui.main_window.WiredPollWorker", MagicMock())
+    w = _window_with_manager(qapp)
+    wired = MagicMock()
+    w._wired_manager = wired
+    wired.discover_existing.return_value = {}
+    w._on_wired_created(0, 2)
+    wired.restore_wan_if_ours.assert_called_once()
+
+
+def test_close_marker_only_triggers_cleanup(qapp, monkeypatch):
+    cleanup = MagicMock()
+    monkeypatch.setattr("bpi_vif_manager.gui.main_window._CleanupWorker", cleanup)
+    monkeypatch.setattr("bpi_vif_manager.gui.main_window.QEventLoop", MagicMock())
+    w = _window_with_manager(qapp)
+    w._vif_indices = {}  # no wireless VIFs
+    w._wired_manager = MagicMock()
+    w._wired_manager.discover_existing.return_value = {}  # no wired residuals
+    w._wired_manager.has_wan_marker.return_value = True  # marker left behind
+    w.closeEvent(MagicMock())
+    cleanup.assert_called_once()
+
+
+def test_refresh_probe_failure_logs_and_returns(qapp):
+    from bpi_vif_manager.gui.i18n import tr
+
+    w = _window_with_manager(qapp)
+    wired = MagicMock()
+    w._wired_manager = wired
+    wired.discover_existing.side_effect = RuntimeError("device gone")
+    logs: list = []
+    w._log_panel.log = lambda msg, level="INFO": logs.append((msg, level))
+    w._on_refresh_wired()  # must not raise
+    wired.get_client_statuses.assert_not_called()  # degrade: no update
+    assert w._wired_panel._table.rowCount() == 0
+    assert logs == [(tr("wired_probe_failed"), "WARN")]
+
+
+def test_connect_wired_probe_failure_degrades(qapp, monkeypatch):
+    wm_cls = MagicMock()
+    monkeypatch.setattr("bpi_vif_manager.gui.main_window.WiredManager", wm_cls)
+    monkeypatch.setattr("bpi_vif_manager.gui.main_window.WiredPollWorker", MagicMock())
+    w = _window_with_manager(qapp)
+    w._manager.discover_existing_vifs.return_value = {}
+    wm_cls.return_value.discover_existing.side_effect = RuntimeError("device gone")
+    w._on_connected(w._manager, [])  # must not raise
+    assert w._wired_panel._table.rowCount() == 0  # degrade: empty panel
+    assert w._wired_poll_worker is None  # degrade: unpolled
+
+
+def test_wired_deleted_probe_failure_skips_restore(qapp):
+    from bpi_vif_manager.gui.i18n import tr
+
+    w = _window_with_manager(qapp)
+    wired = MagicMock()
+    w._wired_manager = wired
+    wired.discover_existing.side_effect = RuntimeError("device gone")
+    logs: list = []
+    w._log_panel.log = lambda msg, level="INFO": logs.append((msg, level))
+    w._on_wired_deleted()  # must not raise
+    wired.restore_wan_if_ours.assert_not_called()  # skip check this cycle
+    assert logs[0] == (tr("wired_probe_failed"), "WARN")
+
+
+def test_wired_created_probe_failure_skips_restore(qapp, monkeypatch):
+    from bpi_vif_manager.gui.i18n import tr
+
+    monkeypatch.setattr("bpi_vif_manager.gui.main_window.WiredPollWorker", MagicMock())
+    w = _window_with_manager(qapp)
+    wired = MagicMock()
+    w._wired_manager = wired
+    wired.discover_existing.side_effect = RuntimeError("device gone")
+    logs: list = []
+    w._log_panel.log = lambda msg, level="INFO": logs.append((msg, level))
+    w._on_wired_created(0, 2)  # must not raise
+    wired.restore_wan_if_ours.assert_not_called()  # skip check this cycle
+    assert (tr("wired_probe_failed"), "WARN") in logs
+
+
+def test_delete_all_wired_probe_failure_logs_and_returns(qapp, monkeypatch):
+    from bpi_vif_manager.gui.i18n import tr
+
+    cls = MagicMock()
+    monkeypatch.setattr("bpi_vif_manager.gui.main_window.DeleteWiredClientsWorker", cls)
+    w = _window_with_manager(qapp)
+    w._wired_manager = MagicMock()
+    w._wired_manager.discover_existing.side_effect = RuntimeError("device gone")
+    logs: list = []
+    w._log_panel.log = lambda msg, level="INFO": logs.append((msg, level))
+    w._on_delete_all_wired()  # must not raise
+    cls.assert_not_called()  # degrade: log and return
+    assert logs == [(tr("wired_probe_failed"), "WARN")]

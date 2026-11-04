@@ -217,6 +217,10 @@ _TRANSLATIONS: dict[str, dict[str, str]] = {
         "en": "Created {ok}/{total} wired clients.",
         "zh": "创建完成：成功 {ok}/{total} 个。",
     },
+    "wired_probe_failed": {
+        "en": "Wired client probe failed (device unreachable); keeping current view.",
+        "zh": "有线客户端探测失败（设备不可达），保留当前视图。",
+    },
     "cleanup_wired": {"en": "Cleaning up wired clients...", "zh": "正在清理虚拟有线客户端..."},
     # Tabs
     "tab_scan_create": {"en": "Virtual Wireless Clients", "zh": "虚拟无线客户端"},

@@ -88,9 +88,13 @@ config device 'eth1_<vid>'
 
 ### 5.3 状态推导
 
-- 每客户端：`network.interface.dump` 中 `wclN_net` 的 up + IP → 三态（online / offline / disconnect）。
-- 复用现有 `WirelessManager.get_interface_statuses` 的解析模式；新增 `WiredManager.get_client_statuses() -> list[WiredClientStatus]`。
+- 三态真相来自**两个已真机验证的只读来源**：
+  - **载波**：`network.device status {"name": "wclN"}` → `carrier` 字段（ubus-rpc 可查，已实测；macvlan 载波跟随底层 eth1，拔线时全部客户端正确显示 disconnect；设备不存在也视为 disconnect）。
+  - **IP**：`network.interface.dump` 中 `wclN_net` 的 ipv4-address。
+- 映射：`carrier=false` → disconnect；`carrier=true` 且有 IP → online；`carrier=true` 无 IP → offline。
+- 注意：`network.interface.dump` 的 `up` 对 `proto dhcp` 表示"协议 up（已获租约）"，**不能单独作为三态依据**（builder check 指出的缺口，由上述双源补齐）。
 - 刷新机制复用现有模式：轮询线程 + 事件唤醒（`StatusPollWorker.wake()` 同款），间隔可设置。
+- 接口：`WiredManager.get_client_statuses() -> list[WiredClientStatus]`（含 MAC/VLAN/IP/state）。
 
 ### 5.4 GUI
 
@@ -109,7 +113,7 @@ config device 'eth1_<vid>'
 ## 6. 测试
 
 - `WiredManager` UCI 写入/删除序列（mock client，断言 schema 逐字段）——含 VLAN 设备复用与回收
-- 状态推导三态（mock dump 数据）
+- 状态推导三态（mock 双源数据：`network.device` 的 carrier + `network.interface` dump 的 IP）
 - 校验：VLAN ID 1–4094、数量 1–32、非法输入拒绝
 - GUI 面板信号、守卫拒绝路径
 - 真机手动：路由器 DHCP 租约列表看到 N 个客户端（不同 MAC）；VLAN 分流需交换机环境另验

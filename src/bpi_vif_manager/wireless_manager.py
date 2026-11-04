@@ -356,28 +356,28 @@ class WirelessManager:
 
         Unlike the network-interface state, this reflects the actual wireless
         link: a STA kicked off the AP (deauth/interference) has an empty
-        assoclist even while its old interface/IP linger.
+        assoclist even while its old interface/IP linger. The netdev name comes
+        from network.interface dump (l3_device): the network.wireless ubus
+        object is not accessible over ubus-rpc on this device.
         """
         out: dict[int, bool] = {idx: False for idx in indices}
         try:
-            status = self._client.call("network.wireless", "status", {})
+            dump = self._client.call("network.interface", "dump", {})
         except Exception:
             return out
-        ifname_by_net: dict[str, str] = {}
-        if isinstance(status, dict):
-            for radio in status.values():
-                if not isinstance(radio, dict):
-                    continue
-                for iface in radio.get("interfaces", []):
-                    config = iface.get("config", {})
-                    for net in config.get("network", []):
-                        ifname_by_net[net] = iface.get("ifname", "")
+        netdev_by_net: dict[str, str] = {}
+        if isinstance(dump, dict):
+            for iface in dump.get("interface", []):
+                name = iface.get("interface", "")
+                dev = iface.get("l3_device", "")
+                if name and dev:
+                    netdev_by_net[name] = dev
         for idx in indices:
-            ifname = ifname_by_net.get(self.get_vif_network_name(idx))
-            if not ifname:
+            netdev = netdev_by_net.get(self.get_vif_network_name(idx))
+            if not netdev:
                 continue
             try:
-                result = self._client.call("iwinfo", "assoclist", {"device": ifname})
+                result = self._client.call("iwinfo", "assoclist", {"device": netdev})
             except Exception:
                 continue
             entries = result.get("results", []) if isinstance(result, dict) else []

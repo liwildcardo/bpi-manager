@@ -255,17 +255,15 @@ def test_get_associated_states_uses_iwinfo_assoclist():
     client = MagicMock()
 
     def call(obj, method, params=None):
-        if obj == "network.wireless":
+        if obj == "network.interface" and method == "dump":
             return {
-                "radio0": {
-                    "interfaces": [
-                        {"ifname": "phy0-sta0", "config": {"network": ["vif0_net"]}},
-                        {"ifname": "phy0-sta1", "config": {"network": ["vif1_net"]}},
-                    ]
-                }
+                "interface": [
+                    {"interface": "vif0_net", "l3_device": "phy1-sta0"},
+                    {"interface": "vif1_net", "l3_device": "phy1-sta1"},
+                ]
             }
         if obj == "iwinfo" and method == "assoclist":
-            if params["device"] == "phy0-sta0":
+            if params["device"] == "phy1-sta0":
                 return {"results": [{"mac": "AA:BB:CC:DD:EE:FF"}]}
             return {"results": []}
         raise AssertionError(f"unexpected call: {obj}.{method}")
@@ -279,8 +277,8 @@ def test_get_associated_states_missing_iface_is_false():
     client = MagicMock()
 
     def call(obj, method, params=None):
-        if obj == "network.wireless":
-            return {"radio0": {"interfaces": []}}
+        if obj == "network.interface" and method == "dump":
+            return {"interface": []}
         raise AssertionError(f"unexpected call: {obj}.{method}")
 
     client.call.side_effect = call

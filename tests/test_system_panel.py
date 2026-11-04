@@ -1,3 +1,5 @@
+from PySide6.QtWidgets import QScrollArea
+
 from bpi_vif_manager.gui.system_panel import SystemPanel
 
 
@@ -55,3 +57,20 @@ def test_pkg_browse_updates_path(qapp, monkeypatch):
     panel = SystemPanel()
     panel._pkg_browse_btn.click()
     assert panel._pkg_path_input.text() == "D:/picked"
+
+
+def test_system_panel_has_scroll_area(qapp):
+    panel = SystemPanel()
+    scroll = panel.findChild(QScrollArea)
+    assert scroll is not None
+    assert scroll.widgetResizable()
+    assert scroll.widget() is not None
+
+
+def test_scroll_content_keeps_natural_height(qapp):
+    panel = SystemPanel()
+    scroll = panel.findChild(QScrollArea)
+    panel.resize(800, 150)  # squeeze the viewport
+    panel.layout().activate()
+    # Content keeps its natural (tall) size hint -> groups are not compressed
+    assert scroll.widget().sizeHint().height() > 200

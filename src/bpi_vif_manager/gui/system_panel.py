@@ -13,6 +13,7 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QPushButton,
     QRadioButton,
+    QScrollArea,
     QVBoxLayout,
     QWidget,
 )
@@ -36,7 +37,12 @@ class SystemPanel(QWidget):
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        layout = QVBoxLayout(self)
+        outer = QVBoxLayout(self)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QScrollArea.Shape.NoFrame)
+        content = QWidget()
+        layout = QVBoxLayout(content)
 
         # Board info
         self._board_group = QGroupBox(tr("board_info"))
@@ -132,6 +138,9 @@ class SystemPanel(QWidget):
         layout.addWidget(self._refresh_btn)
 
         layout.addStretch()
+
+        scroll.setWidget(content)
+        outer.addWidget(scroll)
 
         # Init with placeholder
         self._model_label.setText(f"{tr('model')}: —")

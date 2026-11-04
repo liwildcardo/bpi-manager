@@ -38,12 +38,12 @@ class WiredManager:
         return f"eth1_{vlan_id}" in self._get_network_values()
 
     @staticmethod
-    def _has_wan_marker(values: dict) -> bool:
-        """Whether the wcl_meta marker section (wan_disabled_by_tool) exists."""
-        return any(
-            isinstance(entry, dict) and entry.get(".type") == "wcl_meta"
-            for entry in values.values()
-        )
+    def _find_wan_marker(values: dict) -> dict | None:
+        """Return the wcl_meta marker section entry, or None when absent."""
+        for entry in values.values():
+            if isinstance(entry, dict) and entry.get(".type") == "wcl_meta":
+                return entry
+        return None
 
     def create_client(self, index: int, vlan_id: int | None, macaddr: str) -> None:
         """Stage UCI config for one virtual wired client (no commit).
@@ -160,36 +160,45 @@ class WiredManager:
         return result
 
     def ensure_wan_suppressed(self) -> None:
-        """Disable wan/wan6 and mark the change as ours (idempotent).
+        """Disable wan/wan6 and mark each change as ours (idempotent).
 
-        No-op when the wcl_meta marker already exists, or when the user has
-        disabled wan themselves (disabled == "1"): a user-disabled wan is
-        never touched and never marked. wan6 is disabled in sync, only when
-        we do the disabling.
+        Per-interface: each of wan/wan6 is disabled and flagged in the
+        marker only when that interface currently exists and is enabled
+        (disabled != "1"); a user-disabled or absent interface is never
+        touched and never flagged. No marker is written when nothing was
+        touched. Marker already present -> no-op.
         """
         values = self._get_network_values()
-        if self._has_wan_marker(values):
+        if self._find_wan_marker(values) is not None:
             return
-        wan = values.get("wan")
-        if isinstance(wan, dict) and wan.get("disabled") == "1":
+        flags: dict[str, str] = {}
+        for iface in ("wan", "wan6"):
+            section = values.get(iface)
+            if isinstance(section, dict) and section.get("disabled") != "1":
+                self._client.uci_set("network", iface, {"disabled": "1"})
+                flags[f"{iface}_disabled_by_tool"] = "1"
+        if not flags:
             return
-        self._client.uci_set("network", "wan", {"disabled": "1"})
-        self._client.uci_set("network", "wan6", {"disabled": "1"})
-        self._client.uci_add("network", "wcl_meta", "meta", {"wan_disabled_by_tool": "1"})
+        self._client.uci_add("network", "wcl_meta", "meta", flags)
         self._client.uci_commit("network")
         self._client.call("rc", "init", {"name": "network", "action": "reload"})
 
     def restore_wan_if_ours(self) -> bool:
-        """Re-enable wan/wan6 and drop the marker if we disabled wan (self-heal).
+        """Re-enable only the interfaces we flagged and drop the marker.
 
-        Returns True when the marker was present and wan was restored;
-        returns False with zero writes when there is no marker.
+        Reads the marker's per-interface touch flags (wan_disabled_by_tool /
+        wan6_disabled_by_tool) and sets disabled '0' only on flagged
+        interfaces, leaving user-disabled interfaces untouched. Returns True
+        when the marker was present and removed; returns False with zero
+        writes when there is no marker.
         """
         values = self._get_network_values()
-        if not self._has_wan_marker(values):
+        marker = self._find_wan_marker(values)
+        if marker is None:
             return False
-        self._client.uci_set("network", "wan", {"disabled": "0"})
-        self._client.uci_set("network", "wan6", {"disabled": "0"})
+        for iface in ("wan", "wan6"):
+            if marker.get(f"{iface}_disabled_by_tool") == "1":
+                self._client.uci_set("network", iface, {"disabled": "0"})
         self._client.uci_delete("network", "meta")
         self._client.uci_commit("network")
         self._client.call("rc", "init", {"name": "network", "action": "reload"})

@@ -135,12 +135,18 @@ def test_apply_commits_and_reloads():
 
 def test_suppress_disables_wan_and_marks():
     client = MagicMock()
-    client.call.return_value = {"values": {}}
+    values = {
+        "wan": {".type": "interface", ".name": "wan"},
+        "wan6": {".type": "interface", ".name": "wan6"},
+    }
+    client.call.return_value = {"values": values}
     wm = WiredManager(client)
     wm.ensure_wan_suppressed()
     client.uci_set.assert_any_call("network", "wan", {"disabled": "1"})
     client.uci_set.assert_any_call("network", "wan6", {"disabled": "1"})
-    client.uci_add.assert_any_call("network", "wcl_meta", "meta", {"wan_disabled_by_tool": "1"})
+    client.uci_add.assert_any_call(
+        "network", "wcl_meta", "meta", {"wan_disabled_by_tool": "1", "wan6_disabled_by_tool": "1"}
+    )
     client.uci_commit.assert_any_call("network")
 
 
@@ -152,6 +158,21 @@ def test_suppress_skips_user_disabled_wan():
     wm.ensure_wan_suppressed()
     client.uci_set.assert_not_called()
     client.uci_add.assert_not_called()
+
+
+def test_suppress_skips_user_disabled_wan6():
+    client = MagicMock()
+    values = {
+        "wan": {".type": "interface", ".name": "wan"},
+        "wan6": {".type": "interface", ".name": "wan6", "disabled": "1"},
+    }
+    client.call.return_value = {"values": values}
+    wm = WiredManager(client)
+    wm.ensure_wan_suppressed()
+    client.uci_set.assert_called_once_with("network", "wan", {"disabled": "1"})
+    client.uci_add.assert_called_once_with(
+        "network", "wcl_meta", "meta", {"wan_disabled_by_tool": "1"}
+    )
 
 
 def test_suppress_is_idempotent_with_marker():
@@ -168,12 +189,30 @@ def test_suppress_is_idempotent_with_marker():
 
 def test_restore_self_heals():
     client = MagicMock()
-    values = {"meta": {".type": "wcl_meta", ".name": "meta", "wan_disabled_by_tool": "1"}}
+    values = {
+        "meta": {
+            ".type": "wcl_meta",
+            ".name": "meta",
+            "wan_disabled_by_tool": "1",
+            "wan6_disabled_by_tool": "1",
+        }
+    }
     client.call.return_value = {"values": values}
     wm = WiredManager(client)
     assert wm.restore_wan_if_ours() is True
     client.uci_set.assert_any_call("network", "wan", {"disabled": "0"})
     client.uci_set.assert_any_call("network", "wan6", {"disabled": "0"})
+    client.uci_delete.assert_any_call("network", "meta")
+    client.uci_commit.assert_any_call("network")
+
+
+def test_restore_touches_only_flagged_interfaces():
+    client = MagicMock()
+    values = {"meta": {".type": "wcl_meta", ".name": "meta", "wan_disabled_by_tool": "1"}}
+    client.call.return_value = {"values": values}
+    wm = WiredManager(client)
+    assert wm.restore_wan_if_ours() is True
+    client.uci_set.assert_called_once_with("network", "wan", {"disabled": "0"})
     client.uci_delete.assert_any_call("network", "meta")
     client.uci_commit.assert_any_call("network")
 

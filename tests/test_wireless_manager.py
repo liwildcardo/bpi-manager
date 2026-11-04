@@ -284,3 +284,8 @@ def test_get_associated_states_missing_iface_is_false():
     client.call.side_effect = call
     wm = WirelessManager(client)
     assert wm.get_associated_states([5]) == {5: False}
+
+
+def test_client_property_exposes_ubus_client():
+    client = MagicMock()
+    assert WirelessManager(client).client is client

@@ -20,6 +20,11 @@ class WirelessManager:
         self._ssh_username = username
         self._cached_max_stas: int | None = None
 
+    @property
+    def client(self) -> UbusClient:
+        """The underlying ubus client (read-only)."""
+        return self._client
+
     def _get_wireless_config(self) -> dict:
         """Get full wireless UCI config."""
         result = self._client.uci_get("wireless")

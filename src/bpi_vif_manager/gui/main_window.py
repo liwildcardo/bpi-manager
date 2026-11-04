@@ -25,21 +25,26 @@ from bpi_vif_manager.gui.log_panel import LogPanel
 from bpi_vif_manager.gui.scan_panel import ScanPanel
 from bpi_vif_manager.gui.simulation_panel import SimulationPanel
 from bpi_vif_manager.gui.system_panel import SystemPanel
+from bpi_vif_manager.gui.wired_panel import WiredPanel
 from bpi_vif_manager.gui.workers import (
     CaptureWorker,
     ChangeLanIpWorker,
     ConnectWorker,
     CreateVifWorker,
+    CreateWiredClientsWorker,
     DeleteVifWorker,
+    DeleteWiredClientsWorker,
     InstallPackagesWorker,
     ScanWorker,
     SimulationWorker,
     StatusPollWorker,
+    WiredPollWorker,
 )
 from bpi_vif_manager.lan_ip import validate_lan_ip
 from bpi_vif_manager.models import VifConfig
 from bpi_vif_manager.simulation.config import SimulationConfig
 from bpi_vif_manager.simulation.traffic_gen import TrafficGenerator
+from bpi_vif_manager.wired_manager import WiredManager
 from bpi_vif_manager.wireless_manager import WirelessManager
 
 
@@ -62,6 +67,11 @@ class MainWindow(QMainWindow):
         self._pending_lan_ip: str = ""
         self._install_worker: InstallPackagesWorker | None = None
         self._poll_interval_s: int = 10
+        self._wired_manager: WiredManager | None = None
+        self._wired_poll_worker: WiredPollWorker | None = None
+        self._wired_interval_s: int = 10
+        self._wired_create_worker: CreateWiredClientsWorker | None = None
+        self._wired_delete_worker: DeleteWiredClientsWorker | None = None
 
         # Panels
         self._conn_bar = ConnectionBar()
@@ -69,6 +79,7 @@ class MainWindow(QMainWindow):
         self._system_panel = SystemPanel()
         self._scan_panel = ScanPanel()
         self._client_panel = ClientPanel()
+        self._wired_panel = WiredPanel()
         self._sim_panel = SimulationPanel()
         self._capture_panel = CapturePanel()
         self._log_panel = LogPanel()
@@ -98,12 +109,14 @@ class MainWindow(QMainWindow):
 
         self._tabs.addTab(self._system_panel, tr("tab_system"))
         self._tabs.addTab(tab1, tr("tab_scan_create"))
+        self._tabs.addTab(self._wired_panel, tr("tab_wired"))
         self._tabs.addTab(self._sim_panel, tr("tab_simulation"))
         self._tabs.addTab(self._capture_panel, tr("tab_capture"))
 
         # Store tab widgets for retranslation
         self._tab_system = self._system_panel
         self._tab_scan = tab1
+        self._tab_wired = self._wired_panel
         self._tab_sim = self._sim_panel
         self._tab_capture = self._capture_panel
         main_layout.addWidget(self._tabs, stretch=1)
@@ -126,6 +139,11 @@ class MainWindow(QMainWindow):
         self._system_panel.install_requested.connect(self._on_install_packages)
         self._client_panel.interval_changed.connect(self._on_poll_interval_changed)
         self._client_panel.refresh_requested.connect(self._on_refresh_clients)
+        self._wired_panel.create_requested.connect(self._on_create_wired)
+        self._wired_panel.delete_requested.connect(self._on_delete_wired)
+        self._wired_panel.delete_all_requested.connect(self._on_delete_all_wired)
+        self._wired_panel.refresh_requested.connect(self._on_refresh_wired)
+        self._wired_panel.interval_changed.connect(self._on_wired_interval_changed)
         self._lang_selector.language_changed.connect(self._on_language_changed)
         self._sim_panel.start_requested.connect(self._on_start_simulation)
         self._sim_panel.stop_requested.connect(self._on_stop_simulation)
@@ -381,10 +399,12 @@ class MainWindow(QMainWindow):
         self._system_panel.retranslate_ui()
         self._scan_panel.retranslate_ui()
         self._client_panel.retranslate_ui()
+        self._wired_panel.retranslate_ui()
         self._sim_panel.retranslate_ui()
         self._capture_panel.retranslate_ui()
         self._tabs.setTabText(self._tabs.indexOf(self._tab_system), tr("tab_system"))
         self._tabs.setTabText(self._tabs.indexOf(self._tab_scan), tr("tab_scan_create"))
+        self._tabs.setTabText(self._tabs.indexOf(self._tab_wired), tr("tab_wired"))
         self._tabs.setTabText(self._tabs.indexOf(self._tab_sim), tr("tab_simulation"))
         self._tabs.setTabText(self._tabs.indexOf(self._tab_capture), tr("tab_capture"))
 
@@ -417,6 +437,7 @@ class MainWindow(QMainWindow):
             self._lan_ip_worker.cancel()
             self._lan_ip_worker.wait(10000)
         self._stop_polling()
+        self._stop_wired_polling()
         if hasattr(self, "_sim_worker") and self._sim_worker:
             self._sim_worker.cancel()
         for worker in self._capture_workers.values():
@@ -425,7 +446,7 @@ class MainWindow(QMainWindow):
         if self._manager and self._vif_indices and not lan_change_in_flight:
             self._log_panel.log(tr("cleanup_vifs"))
             loop = QEventLoop()
-            worker = _CleanupWorker(self._manager, self)
+            worker = _CleanupWorker(self._manager, self._wired_manager, self)
             worker.finished.connect(loop.quit)
             worker.start()
             loop.exec()
@@ -464,6 +485,21 @@ class MainWindow(QMainWindow):
             max_idx = max(idx for indices in existing.values() for idx in indices)
             self._scan_panel._next_vif_index = max_idx + 1
 
+        # Virtual wired clients: discover residuals and self-heal the wan
+        # suppression only when no residual wcl_* clients remain (spec 5.2:
+        # "无残留 wcl_* 而标记存在 → 还原"; while clients live the suppression
+        # must stay).
+        self._wired_manager = WiredManager(manager.client)
+        existing_wired = self._wired_manager.discover_existing()
+        if not existing_wired:
+            self._wired_manager.restore_wan_if_ours()
+        self._wired_panel.set_enabled(True)
+        if existing_wired:
+            self._start_wired_polling()
+            self._wired_panel.update_clients(self._wired_manager.get_client_statuses())
+        else:
+            self._wired_panel.update_clients([])
+
         self._start_polling()
         self._refresh_system_info()
 
@@ -475,11 +511,15 @@ class MainWindow(QMainWindow):
 
     def _on_disconnect(self) -> None:
         self._stop_polling()
+        self._stop_wired_polling()
         self._manager = None
+        self._wired_manager = None
         self._radios = []
         self._vif_indices.clear()
         self._scan_panel.reset_vif_index()
         self._client_panel.update_clients([])
+        self._wired_panel.update_clients([])
+        self._wired_panel.set_enabled(False)
         self._system_panel.set_lan_ip_enabled(False)
         self._system_panel.set_install_enabled(False)
         self._conn_bar.set_connected(False)
@@ -641,7 +681,7 @@ class MainWindow(QMainWindow):
         self._scan_panel.set_scan_enabled(False)
         self._client_panel.set_delete_enabled(False)
         self._log_panel.log(tr("deleting_all_vifs"))
-        self._cleanup_worker = _CleanupWorker(self._manager, self)
+        self._cleanup_worker = _CleanupWorker(self._manager, None, self)
         self._cleanup_worker.finished.connect(self._on_all_deleted)
         self._cleanup_worker.start()
 
@@ -771,11 +811,110 @@ class MainWindow(QMainWindow):
         total = sum(len(v) for v in existing.values())
         self._log_panel.log(tr("clients_refreshed", count=total))
 
+    # ------------------------------------------------------------------
+    # Virtual wired clients
+    # ------------------------------------------------------------------
+
+    def _on_create_wired(self, count: int, vlan_text: str) -> None:
+        if not self._manager:
+            return
+        if self._lan_ip_worker:
+            self._log_panel.log(tr("lan_change_busy_op"), "WARN")
+            return
+        vlan_id: int | None = None
+        text = vlan_text.strip()
+        if text:
+            try:
+                parsed = int(text)
+            except ValueError:
+                parsed = -1
+            if not 1 <= parsed <= 4094:
+                self._log_panel.log(tr("wired_vlan_invalid"), "WARN")
+                return
+            vlan_id = parsed
+        self._wired_panel.set_enabled(False)
+        self._wired_create_worker = CreateWiredClientsWorker(
+            self._wired_manager, count, vlan_id, self
+        )
+        self._wired_create_worker.log.connect(self._log_panel.log)
+        self._wired_create_worker.completed.connect(self._on_wired_created)
+        self._wired_create_worker.start()
+
+    def _on_wired_created(self, ok: int, total: int) -> None:
+        self._wired_panel.set_enabled(True)
+        self._log_panel.log(tr("wired_created_done", ok=ok, total=total))
+        self._on_refresh_wired()
+        self._start_wired_polling()
+
+    def _on_delete_wired(self, index: int) -> None:
+        if not self._manager or not self._wired_manager:
+            return
+        if self._lan_ip_worker:
+            self._log_panel.log(tr("lan_change_busy_op"), "WARN")
+            return
+        self._delete_wired_indices([index])
+
+    def _on_delete_all_wired(self) -> None:
+        if not self._manager or not self._wired_manager:
+            return
+        if self._lan_ip_worker:
+            self._log_panel.log(tr("lan_change_busy_op"), "WARN")
+            return
+        indices = sorted(self._wired_manager.discover_existing())
+        if not indices:
+            return
+        self._delete_wired_indices(indices)
+
+    def _delete_wired_indices(self, indices: list[int]) -> None:
+        """Run the delete worker for explicit indices with panel locked."""
+        self._wired_panel.set_enabled(False)
+        self._wired_delete_worker = DeleteWiredClientsWorker(self._wired_manager, indices, self)
+        self._wired_delete_worker.log.connect(self._log_panel.log)
+        self._wired_delete_worker.completed.connect(self._on_wired_deleted)
+        self._wired_delete_worker.start()
+
+    def _on_wired_deleted(self) -> None:
+        self._wired_panel.set_enabled(True)
+        # Spec 5.2 recovery condition: restore wan only when no residual
+        # wcl_* clients remain and the marker exists.
+        if self._wired_manager is not None and not self._wired_manager.discover_existing():
+            self._wired_manager.restore_wan_if_ours()
+        self._on_refresh_wired()
+
+    def _on_refresh_wired(self) -> None:
+        if not self._wired_manager:
+            return
+        existing = self._wired_manager.discover_existing()
+        self._wired_panel.update_clients(self._wired_manager.get_client_statuses())
+        self._log_panel.log(tr("wired_refreshed", count=len(existing)))
+
+    def _on_wired_statuses(self, statuses: list) -> None:
+        self._wired_panel.update_clients(statuses)
+
+    def _on_wired_interval_changed(self, seconds: int) -> None:
+        self._wired_interval_s = seconds
+        if self._wired_poll_worker:
+            self._wired_poll_worker.set_interval(seconds)
+
     def _stop_polling(self) -> None:
         if self._poll_worker:
             self._poll_worker.stop()
             self._poll_worker.wait(2000)
             self._poll_worker = None
+
+    def _start_wired_polling(self) -> None:
+        if self._wired_manager and not self._wired_poll_worker:
+            self._wired_poll_worker = WiredPollWorker(self._wired_manager, self)
+            self._wired_poll_worker.set_interval(self._wired_interval_s)
+            self._wired_poll_worker.statuses.connect(self._on_wired_statuses)
+            self._wired_poll_worker.start()
+
+    def _stop_wired_polling(self) -> None:
+        if self._wired_poll_worker:
+            self._wired_poll_worker.stop()
+            self._wired_poll_worker.wake()  # unblock the interval wait so the thread exits
+            self._wired_poll_worker.wait(2000)
+            self._wired_poll_worker = None
 
     def _restart_polling(self) -> None:
         self._stop_polling()
@@ -785,12 +924,23 @@ class MainWindow(QMainWindow):
 class _CleanupWorker(QThread):
     """Cleanup all VIFs on BPi during application exit."""
 
-    def __init__(self, manager: WirelessManager, parent=None):
+    def __init__(
+        self,
+        manager: WirelessManager,
+        wired_manager: WiredManager | None = None,
+        parent=None,
+    ):
         super().__init__(parent)
         self.manager = manager
+        self.wired_manager = wired_manager
 
     def run(self) -> None:
         try:
             self.manager.cleanup_all_vifs()
         except Exception:
             pass
+        if self.wired_manager is not None:
+            try:
+                self.wired_manager.cleanup_all()
+            except Exception:
+                pass

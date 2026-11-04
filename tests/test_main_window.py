@@ -204,3 +204,192 @@ def test_vif_result_wakes_poll_worker(qapp):
     w._poll_worker = MagicMock()
     w._on_vif_result(0, "online", "192.168.1.50")
     w._poll_worker.wake.assert_called_once()
+
+
+# ---------------------------------------------------------------------------
+# Virtual wired clients (Task 6)
+# ---------------------------------------------------------------------------
+
+
+def test_create_wired_rejects_invalid_vlan(qapp, monkeypatch):
+    from bpi_vif_manager.gui.i18n import tr
+
+    monkeypatch.setattr("bpi_vif_manager.gui.main_window.CreateWiredClientsWorker", MagicMock())
+    w = _window_with_manager(qapp)
+    logs = []
+    w._log_panel.log = lambda m, level="INFO": logs.append((m, level))
+    w._on_create_wired(3, "70000")
+    assert logs == [(tr("wired_vlan_invalid"), "WARN")]
+    w._on_create_wired(3, "abc")
+    assert logs[-1] == (tr("wired_vlan_invalid"), "WARN")
+
+
+def test_create_wired_blocked_during_lan_change(qapp, monkeypatch):
+    from bpi_vif_manager.gui.i18n import tr
+
+    cls = MagicMock()
+    monkeypatch.setattr("bpi_vif_manager.gui.main_window.CreateWiredClientsWorker", cls)
+    w = _window_with_manager(qapp)
+    logs = []
+    w._log_panel.log = lambda m, level="INFO": logs.append((m, level))
+    w._lan_ip_worker = MagicMock()
+    w._on_create_wired(3, "")
+    assert logs == [(tr("lan_change_busy_op"), "WARN")]
+    cls.assert_not_called()
+
+
+def test_create_wired_starts_worker_with_vlan(qapp, monkeypatch):
+    cls = MagicMock()
+    monkeypatch.setattr("bpi_vif_manager.gui.main_window.CreateWiredClientsWorker", cls)
+    w = _window_with_manager(qapp)
+    w._on_create_wired(4, " 100 ")
+    cls.assert_called_once()
+    assert cls.call_args.args[1] == 4
+    assert cls.call_args.args[2] == 100
+    assert not w._wired_panel._create_btn.isEnabled()
+
+
+def test_connect_discovers_and_self_heals_wired(qapp, monkeypatch):
+    wm_cls = MagicMock()
+    monkeypatch.setattr("bpi_vif_manager.gui.main_window.WiredManager", wm_cls)
+    monkeypatch.setattr("bpi_vif_manager.gui.main_window.WiredPollWorker", MagicMock())
+    w = _window_with_manager(qapp)
+    w._manager.discover_existing_vifs.return_value = {}  # 无线侧无残留，聚焦有线发现
+    # 修订（控制器决定）：自愈仅在无残留 wcl_* 时执行 → 残留集合为空
+    wm_cls.return_value.discover_existing.return_value = {}
+    w._on_connected(w._manager, [])
+    wm_cls.return_value.restore_wan_if_ours.assert_called_once()
+    wm_cls.return_value.discover_existing.assert_called_once()
+
+
+def test_connect_keeps_wan_suppressed_with_residual_wired(qapp, monkeypatch):
+    wm_cls = MagicMock()
+    poll_cls = MagicMock()
+    monkeypatch.setattr("bpi_vif_manager.gui.main_window.WiredManager", wm_cls)
+    monkeypatch.setattr("bpi_vif_manager.gui.main_window.WiredPollWorker", poll_cls)
+    w = _window_with_manager(qapp)
+    w._manager.discover_existing_vifs.return_value = {}
+    wm_cls.return_value.discover_existing.return_value = {0: {"macaddr": "02:aa", "vlan_id": None}}
+    w._on_connected(w._manager, [])
+    wm_cls.return_value.restore_wan_if_ours.assert_not_called()
+    poll_cls.assert_called_once()
+    assert w._wired_poll_worker is poll_cls.return_value
+
+
+def test_close_cleanup_includes_wired(qapp, monkeypatch):
+    cleanup = MagicMock()
+    monkeypatch.setattr("bpi_vif_manager.gui.main_window._CleanupWorker", cleanup)
+    monkeypatch.setattr("bpi_vif_manager.gui.main_window.QEventLoop", MagicMock())
+    w = _window_with_manager(qapp)
+    w._vif_indices = {"radio1": [0]}
+    w.closeEvent(MagicMock())
+    assert cleanup.call_args.args[1] is w._wired_manager
+
+
+def test_cleanup_worker_cleans_wired_when_provided(qapp):
+    from bpi_vif_manager.gui.main_window import _CleanupWorker
+
+    manager = MagicMock()
+    wired = MagicMock()
+    _CleanupWorker(manager, wired).run()
+    manager.cleanup_all_vifs.assert_called_once()
+    wired.cleanup_all.assert_called_once()
+
+
+def test_delete_wired_starts_worker_with_index(qapp, monkeypatch):
+    cls = MagicMock()
+    monkeypatch.setattr("bpi_vif_manager.gui.main_window.DeleteWiredClientsWorker", cls)
+    w = _window_with_manager(qapp)
+    w._wired_manager = MagicMock()
+    w._on_delete_wired(5)
+    cls.assert_called_once()
+    assert cls.call_args.args[1] == [5]
+
+
+def test_delete_all_wired_uses_discovered_indices(qapp, monkeypatch):
+    cls = MagicMock()
+    monkeypatch.setattr("bpi_vif_manager.gui.main_window.DeleteWiredClientsWorker", cls)
+    w = _window_with_manager(qapp)
+    w._wired_manager = MagicMock()
+    w._wired_manager.discover_existing.return_value = {2: {}, 0: {}, 1: {}}
+    w._on_delete_all_wired()
+    cls.assert_called_once()
+    assert cls.call_args.args[1] == [0, 1, 2]
+
+
+def test_wired_created_reenables_and_reports(qapp, monkeypatch):
+    from bpi_vif_manager.gui.i18n import tr
+
+    monkeypatch.setattr("bpi_vif_manager.gui.main_window.WiredPollWorker", MagicMock())
+    w = _window_with_manager(qapp)
+    w._wired_manager = MagicMock()
+    logs = []
+    w._log_panel.log = lambda m, level="INFO": logs.append(m)
+    w._wired_panel.set_enabled(False)
+    w._on_wired_created(2, 3)
+    assert logs[0] == tr("wired_created_done", ok=2, total=3)
+    assert w._wired_panel._create_btn.isEnabled()
+
+
+def test_wired_deleted_restores_wan_when_last(qapp):
+    w = _window_with_manager(qapp)
+    wired = MagicMock()
+    w._wired_manager = wired
+    wired.discover_existing.return_value = {}
+    w._on_wired_deleted()
+    wired.restore_wan_if_ours.assert_called_once()
+
+
+def test_wired_deleted_keeps_wan_suppressed_with_residuals(qapp):
+    w = _window_with_manager(qapp)
+    wired = MagicMock()
+    w._wired_manager = wired
+    wired.discover_existing.return_value = {0: {"macaddr": "02:aa", "vlan_id": None}}
+    w._on_wired_deleted()
+    wired.restore_wan_if_ours.assert_not_called()
+
+
+def test_refresh_wired_updates_table_and_logs(qapp):
+    from bpi_vif_manager.gui.i18n import tr
+    from bpi_vif_manager.models import WiredClientStatus
+
+    w = _window_with_manager(qapp)
+    wired = MagicMock()
+    w._wired_manager = wired
+    wired.discover_existing.return_value = {0: {}, 1: {}}
+    wired.get_client_statuses.return_value = [
+        WiredClientStatus(0, "02:aa", None, "192.168.1.8", "online"),
+        WiredClientStatus(1, "02:bb", 100, "", "disconnect"),
+    ]
+    logs = []
+    w._log_panel.log = lambda m, level="INFO": logs.append(m)
+    w._on_refresh_wired()
+    wired.discover_existing.assert_called_once()
+    assert w._wired_panel._table.rowCount() == 2
+    assert logs == [tr("wired_refreshed", count=2)]
+
+
+def test_refresh_wired_silent_without_manager(qapp):
+    w = _window_with_manager(qapp)
+    w._wired_manager = None
+    w._on_refresh_wired()
+
+
+def test_wired_interval_change_updates_live_worker(qapp):
+    w = _window_with_manager(qapp)
+    w._on_wired_interval_changed(25)
+    assert w._wired_interval_s == 25
+    w._wired_poll_worker = MagicMock()
+    w._on_wired_interval_changed(30)
+    w._wired_poll_worker.set_interval.assert_called_once_with(30)
+
+
+def test_disconnect_stops_wired_poll_and_disables_panel(qapp):
+    w = _window_with_manager(qapp)
+    w._wired_manager = MagicMock()
+    poll = MagicMock()
+    w._wired_poll_worker = poll
+    w._on_disconnect()
+    poll.stop.assert_called_once()
+    assert w._wired_manager is None
+    assert not w._wired_panel._create_btn.isEnabled()

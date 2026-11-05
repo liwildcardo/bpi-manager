@@ -23,7 +23,6 @@ from bpi_vif_manager.gui.connection_bar import ConnectionBar
 from bpi_vif_manager.gui.i18n import LanguageSelector, tr
 from bpi_vif_manager.gui.log_panel import LogPanel
 from bpi_vif_manager.gui.scan_panel import ScanPanel
-from bpi_vif_manager.gui.simulation_panel import SimulationPanel
 from bpi_vif_manager.gui.system_panel import SystemPanel
 from bpi_vif_manager.gui.wired_panel import WiredPanel
 from bpi_vif_manager.gui.workers import (
@@ -36,14 +35,11 @@ from bpi_vif_manager.gui.workers import (
     DeleteWiredClientsWorker,
     InstallPackagesWorker,
     ScanWorker,
-    SimulationWorker,
     StatusPollWorker,
     WiredPollWorker,
 )
 from bpi_vif_manager.lan_ip import validate_lan_ip
 from bpi_vif_manager.models import VifConfig
-from bpi_vif_manager.simulation.config import SimulationConfig
-from bpi_vif_manager.simulation.traffic_gen import TrafficGenerator
 from bpi_vif_manager.wired_manager import WiredManager
 from bpi_vif_manager.wireless_manager import WirelessManager
 
@@ -63,7 +59,6 @@ class MainWindow(QMainWindow):
         self._wired_op_in_progress: bool = False
         self._max_stas: int = 19  # updated on connect from iw list
         self._radios: list = []  # RadioInfo list, stored for band lookup
-        self._sim_running: bool = False
         self._lan_ip_worker: ChangeLanIpWorker | None = None
         self._pending_lan_ip: str = ""
         self._install_worker: InstallPackagesWorker | None = None
@@ -81,7 +76,6 @@ class MainWindow(QMainWindow):
         self._scan_panel = ScanPanel()
         self._client_panel = ClientPanel()
         self._wired_panel = WiredPanel()
-        self._sim_panel = SimulationPanel()
         self._capture_panel = CapturePanel()
         self._log_panel = LogPanel()
         self._capture_workers: dict[str, CaptureWorker] = {}
@@ -111,14 +105,12 @@ class MainWindow(QMainWindow):
         self._tabs.addTab(self._system_panel, tr("tab_system"))
         self._tabs.addTab(tab1, tr("tab_scan_create"))
         self._tabs.addTab(self._wired_panel, tr("tab_wired"))
-        self._tabs.addTab(self._sim_panel, tr("tab_simulation"))
         self._tabs.addTab(self._capture_panel, tr("tab_capture"))
 
         # Store tab widgets for retranslation
         self._tab_system = self._system_panel
         self._tab_scan = tab1
         self._tab_wired = self._wired_panel
-        self._tab_sim = self._sim_panel
         self._tab_capture = self._capture_panel
         main_layout.addWidget(self._tabs, stretch=1)
 
@@ -146,94 +138,10 @@ class MainWindow(QMainWindow):
         self._wired_panel.refresh_requested.connect(self._on_refresh_wired)
         self._wired_panel.interval_changed.connect(self._on_wired_interval_changed)
         self._lang_selector.language_changed.connect(self._on_language_changed)
-        self._sim_panel.start_requested.connect(self._on_start_simulation)
-        self._sim_panel.stop_requested.connect(self._on_stop_simulation)
         self._capture_panel.start_capture_requested.connect(self._on_start_capture)
         self._capture_panel.stop_capture_requested.connect(self._on_stop_capture)
 
         self._log_panel.log(tr("app_started"))
-
-    # ------------------------------------------------------------------
-    # Simulation
-    # ------------------------------------------------------------------
-
-    def _on_start_simulation(self, config: SimulationConfig) -> None:
-        if self._lan_ip_change_in_progress():
-            return
-        if not self._manager:
-            return
-        vif_list: list[dict] = []
-        try:
-            iface_statuses = self._manager.get_interface_statuses()
-        except Exception:
-            iface_statuses = {}
-
-        traffic_gen = TrafficGenerator(self._conn_bar.get_host(), self._conn_bar.get_username())
-
-        for radio, indices in self._vif_indices.items():
-            for idx in indices:
-                try:
-                    phy_idx = int(radio.replace("radio", ""))
-                    iface = f"phy{phy_idx}-sta{idx}"
-                except ValueError:
-                    iface = f"sta{idx}"
-                net_name = self._manager.get_vif_network_name(idx)
-                info = iface_statuses.get(net_name, {})
-                ip = info.get("ip", "")
-                if not ip:
-                    continue
-                gateway = traffic_gen.get_gateway(iface)
-                if not gateway:
-                    parts = ip.split(".")
-                    gateway = f"{parts[0]}.{parts[1]}.{parts[2]}.1"
-                vif_list.append({"index": idx, "iface": iface, "ip": ip, "gateway": gateway})
-
-        if not vif_list:
-            self._log_panel.log(tr("sim_no_vifs"), "WARN")
-            return
-
-        self._log_panel.log(tr("sim_starting", count=len(vif_list)))
-        self._sim_running = True
-        self._sim_panel.set_running(True)
-
-        self._sim_worker = SimulationWorker(traffic_gen, config, vif_list, self)
-        self._sim_worker.log.connect(self._log_panel.log)
-        self._sim_worker.status_update.connect(self._sim_panel.update_statuses)
-        self._sim_worker.report_ready.connect(self._on_report_ready)
-        self._sim_worker.completed.connect(self._on_simulation_completed)
-        self._sim_worker.start()
-
-    def _on_stop_simulation(self) -> None:
-        if hasattr(self, "_sim_worker") and self._sim_worker:
-            self._sim_worker.cancel()
-            self._log_panel.log(tr("sim_stopping"))
-
-    def _on_report_ready(self, data: dict) -> None:
-        from bpi_vif_manager.simulation.report import generate_report
-
-        try:
-            md = generate_report(
-                config=data["config"],
-                statuses=data["statuses"],
-                wifi_before=data["wifi_before"],
-                wifi_after=data["wifi_after"],
-                survey_before=data["survey_before"],
-                survey_after=data["survey_after"],
-                started_at=data["started_at"],
-                finished_at=data["finished_at"],
-            )
-            ts = data["finished_at"].strftime("%y_%m_%d_%H_%M_%S")
-            path = f"/tmp/sim_report_{ts}.md"
-            with open(path, "w") as f:
-                f.write(md)
-            self._log_panel.log(tr("sim_report_saved", path=path))
-        except Exception as e:
-            self._log_panel.log(f"Report generation failed: {e}", "ERROR")
-
-    def _on_simulation_completed(self) -> None:
-        self._sim_running = False
-        self._sim_panel.set_running(False)
-        self._log_panel.log(tr("sim_completed"))
 
     # ------------------------------------------------------------------
     # Capture
@@ -308,12 +216,7 @@ class MainWindow(QMainWindow):
     def _on_apply_lan_ip(self, new_ip: str) -> None:
         if not self._manager:
             return
-        if (
-            self._capture_workers
-            or self._sim_running
-            or self._vif_operation_in_progress
-            or self._wired_op_in_progress
-        ):
+        if self._capture_workers or self._vif_operation_in_progress or self._wired_op_in_progress:
             self._log_panel.log(tr("lan_ip_busy"), "WARN")
             return
         try:
@@ -410,12 +313,10 @@ class MainWindow(QMainWindow):
         self._scan_panel.retranslate_ui()
         self._client_panel.retranslate_ui()
         self._wired_panel.retranslate_ui()
-        self._sim_panel.retranslate_ui()
         self._capture_panel.retranslate_ui()
         self._tabs.setTabText(self._tabs.indexOf(self._tab_system), tr("tab_system"))
         self._tabs.setTabText(self._tabs.indexOf(self._tab_scan), tr("tab_scan_create"))
         self._tabs.setTabText(self._tabs.indexOf(self._tab_wired), tr("tab_wired"))
-        self._tabs.setTabText(self._tabs.indexOf(self._tab_sim), tr("tab_simulation"))
         self._tabs.setTabText(self._tabs.indexOf(self._tab_capture), tr("tab_capture"))
 
     def _all_vif_indices(self) -> list[int]:
@@ -448,8 +349,6 @@ class MainWindow(QMainWindow):
             self._lan_ip_worker.wait(10000)
         self._stop_polling()
         self._stop_wired_polling()
-        if hasattr(self, "_sim_worker") and self._sim_worker:
-            self._sim_worker.cancel()
         for worker in self._capture_workers.values():
             worker.cancel()
         self._capture_workers.clear()

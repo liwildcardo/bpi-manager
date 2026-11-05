@@ -6,7 +6,7 @@ import re
 
 from bpi_vif_manager.lan_ip import format_lan_ipaddr
 from bpi_vif_manager.models import ApInfo, RadioInfo, VifConfig, VifStatus
-from bpi_vif_manager.simulation._ssh import ssh_exec
+from bpi_vif_manager.ssh_utils import ssh_exec
 from bpi_vif_manager.ubus_client import UbusClient
 
 _DEFAULT_MAX_STAS = 19

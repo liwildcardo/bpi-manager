@@ -1,6 +1,6 @@
 # BPi VIF Manager
 
-跨平台 GUI 工具，用于管理 Banana Pi BPI-R3 Mini 的无线虚拟客户端（VIF）。支持批量创建 VIF、关联指定 BSSID、DHCP 自动获取 IP、三层隔离、业务流量仿真和无线抓包。
+跨平台 GUI 工具，用于管理 Banana Pi BPI-R3 Mini 的无线虚拟客户端（VIF）。支持批量创建 VIF、关联指定 BSSID、DHCP 自动获取 IP、三层隔离和无线抓包。
 
 ## 硬件要求
 
@@ -76,18 +76,7 @@ ssh root@192.168.1.1 "sh /tmp/setup.sh"
 - 查看所有 VIF 的接口名称、MAC 地址、IP 地址
 - 实时状态：online（已关联+有IP）、offline（已关联+无IP）、disconnect（未关联）
 
-### Tab 4: 业务仿真
-
-- 配置仿真参数：时长、各类型间隔
-- 四种流量类型（独立启用/禁用）：
-  - **Web 浏览**: 访问真实中国网站（baidu、jd、zhihu、bilibili 等）
-  - **文件下载**: 从国内 CDN 镜像下载大文件（腾讯云、华为云、阿里云等）
-  - **DNS 查询**: 域名解析（nslookup，目标为国内域名）
-  - **Ping**: 连接保活/延迟测试（目标为国内 DNS 服务器）
-- 每次请求记录成功/失败，显示成功率（如 `12/15 (80%)`）
-- 实时流量监控（RX/TX 速率）
-
-### Tab 5: 抓包
+### Tab 4: 抓包
 
 - 支持 2.4G 和 5G 双频段同时抓包
 - 自定义信道和带宽（HT20/HT40+/80MHz/160MHz）
@@ -105,9 +94,8 @@ ssh root@192.168.1.1 "sh /tmp/setup.sh"
 5. 等待 VIF 关联 + DHCP（自动，每步有日志）
 6. 切换到"客户端"标签页查看状态
 7. （可选）切换到"虚拟有线客户端"标签页批量创建虚拟有线客户端
-8. （可选）切换到"业务仿真"标签页配置并启动流量仿真
-9. （可选）切换到"抓包"标签页进行无线抓包
-10. 关闭 GUI 时自动清理 BPi 上所有 VIF 和虚拟有线客户端
+8. （可选）切换到"抓包"标签页进行无线抓包
+9. 关闭 GUI 时自动清理 BPi 上所有 VIF 和虚拟有线客户端
 ```
 
 ## VIF 创建流程
@@ -141,8 +129,6 @@ Monitor 接口自动继承 AP 信道，也可手动指定不同信道（会导�
 | VIF 配置（UCI） | 否（清理前跨重启保留） | 自动清理 |
 | 虚拟有线客户端（`wcl_*` UCI） | 否（清理前跨重启保留，与 VIF 同语义） | 自动清理 |
 | WAN 抑制（`network.wan`/`wan6` 临时禁用） | 否（可复原，`wcl_meta` 标记记录被禁接口） | 自动恢复（仅恢复被本工具禁用的接口） |
-| 仿真流量进程 | 否 | 自动停止 |
-| Policy routing | 否 | 自动清理 |
 | Monitor 接口（抓包） | 否 | 自动删除 |
 | 风扇控制（sysfs） | 重启后恢复 | 未清理（重启自动恢复） |
 | 安装软件包 | — | 不安装（tcpdump 由 setup.sh 从 bundled .apk 离线预装） |
@@ -154,7 +140,7 @@ Monitor 接口自动继承 AP 信道，也可手动指定不同信道（会导�
 - Python 3.10+
 - PySide6 (Qt6) — 跨平台 GUI
 - ubus JSON-RPC — 与 BPi 通信（VIF 管理、系统信息）
-- SSH — 系统信息采集、流量生成、抓包流式传输
+- SSH — 系统信息采集、软件包上传安装、抓包流式传输
 - tcpdump — BPi 侧无线抓包
 - uv — Python 包管理
 - ruff / pyright — 代码质量
@@ -169,10 +155,7 @@ bpi-vif-manager/
 │   ├── ubus_client.py          # ubus JSON-RPC 客户端
 │   ├── wireless_manager.py     # VIF 生命周期管理
 │   ├── wired_manager.py        # 虚拟有线客户端 UCI 管理（wan 抑制标记复原）
-│   ├── simulation/
-│   │   ├── config.py           # 仿真配置模型
-│   │   ├── traffic_gen.py      # 流量生成（SSH）
-│   │   └── _ssh.py             # SSH 共享工具
+│   ├── ssh_utils.py            # SSH/SCP 共享工具
 │   ├── capture/
 │   │   └── capture_manager.py  # 抓包管理（monitor 接口 + tcpdump）
 │   └── gui/
@@ -182,7 +165,6 @@ bpi-vif-manager/
 │       ├── scan_panel.py       # 扫描面板
 │       ├── client_panel.py     # 客户端状态面板
 │       ├── wired_panel.py      # 虚拟有线客户端面板
-│       ├── simulation_panel.py # 仿真配置面板
 │       ├── capture_panel.py    # 抓包配置面板
 │       ├── log_panel.py        # 日志面板
 │       ├── workers.py          # QThread 工作线程

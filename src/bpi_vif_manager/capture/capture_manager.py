@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import subprocess
 
-from bpi_vif_manager.simulation._ssh import ssh_exec
+from bpi_vif_manager.ssh_utils import ssh_exec
 
 
 class CaptureManager:

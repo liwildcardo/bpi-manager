@@ -18,13 +18,6 @@ def test_apply_blocked_when_capture_running(qapp):
     w._manager.set_lan_ip.assert_not_called()
 
 
-def test_apply_blocked_when_simulation_running(qapp):
-    w = _window_with_manager(qapp)
-    w._sim_running = True
-    w._on_apply_lan_ip("192.168.2.1")
-    assert w._lan_ip_worker is None
-
-
 def test_apply_blocked_when_vif_op_in_progress(qapp):
     w = _window_with_manager(qapp)
     w._vif_operation_in_progress = True
@@ -72,10 +65,8 @@ def test_device_ops_blocked_during_lan_change(qapp, monkeypatch):
         "CreateVifWorker",
         "DeleteVifWorker",
         "_CleanupWorker",
-        "SimulationWorker",
         "CaptureWorker",
         "CaptureManager",
-        "TrafficGenerator",
         "StatusPollWorker",
         "QEventLoop",
     ):
@@ -92,10 +83,9 @@ def test_device_ops_blocked_during_lan_change(qapp, monkeypatch):
     w._on_delete_vif(0)
     w._on_delete_all_vifs()
     w._on_start_capture({"2g": True, "5g": False, "2g_channel": 36, "2g_bw": "HT20"})
-    w._on_start_simulation(MagicMock())
 
     busy = tr("lan_ip_busy")
-    assert len(logs) == 6
+    assert len(logs) == 5
     assert all(msg == busy for msg, _ in logs)
     assert w._capture_workers == {}
 

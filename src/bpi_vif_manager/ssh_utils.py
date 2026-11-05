@@ -1,4 +1,4 @@
-"""Shared SSH helper for simulation module."""
+"""Shared SSH/SCP helper (device-side command execution and file upload)."""
 
 from __future__ import annotations
 

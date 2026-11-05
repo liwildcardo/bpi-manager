@@ -22,3 +22,6 @@ build/
 # OS
 .DS_Store
 .superpowers/
+
+# Worktrees
+.worktrees/

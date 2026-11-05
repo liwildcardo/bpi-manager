@@ -510,15 +510,19 @@ class CreateWiredClientsWorker(QThread):
                 self.manager.create_client(index, self.vlan_id, mac)
                 self.manager.apply()
             except Exception as e:
-                self.log.emit(f"[{i + 1}/{self.count}] VIF-{index} creation failed: {e}", "ERROR")
+                self.log.emit(
+                    f"[{i + 1}/{self.count}] Wired client {index} creation failed: {e}", "ERROR"
+                )
                 continue
             ip = self._wait_for_ip(index)
             if ip:
-                self.log.emit(f"[{i + 1}/{self.count}] VIF-{index} online: {mac} -> {ip}", "INFO")
+                self.log.emit(
+                    f"[{i + 1}/{self.count}] Wired client {index} online: {mac} -> {ip}", "INFO"
+                )
                 ok += 1
             else:
                 self.log.emit(
-                    f"[{i + 1}/{self.count}] VIF-{index} offline: {mac} "
+                    f"[{i + 1}/{self.count}] Wired client {index} offline: {mac} "
                     f"(no IP after {self.dhcp_timeout_s:g}s)",
                     "INFO",
                 )

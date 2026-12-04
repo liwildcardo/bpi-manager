@@ -1,16 +1,21 @@
 # 卡片与背景区分 — 设计文档
 
 日期：2026-12-04
-状态：待批准
+状态：已批准（R1）；R2 面板配色修订已经用户在效果图中选定确认
+
+## 修订记录
+
+- **R2（2026-12-04）**：内容面板色 `#5EC8CE`（青绿）→ `#F0F2F5`（中性浅灰）。原因：用户首轮实机反馈"和整体不搭"——彩色面板与白色页头/日志区衔接突兀。经整页效果图对比后选定 **B 方案（纯中性灰）**。卡片样式（白底、无边框、阴影）与实现机制完全不变。
+- **R1（2026-12-04）**：初版设计，青绿面板 + 白卡，方案一（ConfigProvider 全局配置）。
 
 ## 意图与原因
 
-系统信息页（以及全站）的卡片目前是白底，内容面板也是白底，两者只靠 antd 默认的 1px 浅灰边框（`#f0f0f0`）区分，视觉上"糊在一起"。用户希望卡片颜色与背景明确拉开差距，且整个应用统一处理。
+系统信息页（以及全站）的卡片目前是白底，内容面板也是白底，两者只靠 antd 默认的 1px 浅灰边框（`#f0f0f0`）区分，视觉上"糊在一起"。用户希望卡片颜色与背景明确拉开差距，且整个应用统一处理；R2 进一步要求面板色与整体页面协调、不突兀。
 
 ## 目标
 
-- 内容面板背景改为用户指定的青绿色 `#5EC8CE`，只铺中间内容面板（页头、标签栏、日志区保持原样）。
-- 卡片保持纯白，去掉边框，加轻阴影，使白卡在青绿背景上清晰浮起。
+- 内容面板背景改为中性浅灰 `#F0F2F5`，只铺中间内容面板（页头、日志区保持白色，最外层 Layout 本就是 `#f0f2f5`，面板与之同族）。
+- 卡片保持纯白，去掉边框，加轻阴影，使白卡在浅灰背景上清晰浮起。
 - 一处改动覆盖全站 13 张 `<Card>`（系统、无线、有线、抓包页），新增卡片自动继承。
 
 ## 非目标 / 反目标
@@ -21,7 +26,7 @@
 
 ## 约束
 
-- antd `^5.22.2`，全局样式通过 `ConfigProvider` 配置（不用全局 CSS、不逐卡改 style）。
+- antd `^5.22.2`（实装 5.29.3），全局样式通过 `ConfigProvider` 配置（不用全局 CSS、不逐卡改 style）。
 - 项目 src 下没有任何全局 CSS 文件，不做 CSS 覆盖（明确排除的方案三）。
 
 ## 方案（已选定）
@@ -32,22 +37,22 @@
 | 二：逐卡加 style | 13 处重复代码，易漏 | 排除 |
 | 三：全局 CSS 覆盖 | 绕开 antd 主题体系，与项目风格不一致 | 排除 |
 
-选定理由：用户在浏览器对比效果图后确认了配色（青绿面板 + 白卡），并选择了方案一。
+选定理由：用户在浏览器对比效果图后确认了配色与方案一；R2 的面板色同样由用户在整页效果图中选定（B：`#F0F2F5`）。
 
 ## 具体改动（builder 可直接执行）
 
-1. `webui/src/App.tsx` 第 95 行：内容面板 `background: '#fff'` → `background: '#5EC8CE'`。
-2. `webui/src/App.tsx` 第 87 行：给 `ConfigProvider` 加 `card` 全局配置，一次覆盖所有卡片：
+1. `webui/src/App.tsx` 第 98 行：内容面板 `background` → `background: '#F0F2F5'`（R1 曾为 `'#5EC8CE'`，更早为 `'#fff'`）。
+2. `webui/src/App.tsx` 第 89 行：给 `ConfigProvider` 加 `card` 全局配置，一次覆盖所有卡片：
    ```tsx
    card={{ style: { border: 'none', boxShadow: '0 1px 3px rgba(0,0,0,0.14)' } }}
    ```
-   - **机制核实（antd 5.22.2 源码）**：`ConfigProvider` 把 `card` 放入 ConfigContext；`Card.js` 将 `card.style` 合并进每张卡片根元素的 inline style（`mergedStyle = {...card?.style, ...style}`），inline 优先级高于 `.ant-card-bordered` 类的 `border: 1px solid`，外边框消失；标题下的分隔线在子元素 `.ant-card-head` 上，不受影响。
+   - **机制核实（antd 实装 5.29.3 源码，两轮评审各自独立复核）**：`ConfigProvider` 把 `card` 放入 ConfigContext；`Card.js` 将 `card.style` 合并进每张卡片根元素的 inline style（`mergedStyle = {...card?.style, ...style}`），inline 优先级高于 `.ant-card-bordered` 类的 `border: 1px solid`，外边框消失；标题下的分隔线在子元素 `.ant-card-head` 上，不受影响。
    - **为何不用 `theme` token**：初版设计写的"token 去边框"不可行——卡片外边框与标题分隔线共用同一个 `colorBorderSecondary` token（设透明会连标题线一起干掉），且阴影只对 `bordered=false` 的卡片生效（`boxShadowTertiary`），antd 没有全局改 `bordered` 默认值的 token。改用 `card` 配置后两个问题同时解决，仍是一处全局改动。
-3. 检查落在青绿背景上的元素对比度，必要时微调：
+3. 检查落在浅灰背景上的元素对比度，必要时微调：
    - 标签栏（系统/无线/有线/抓包）文字与激活态
    - 右上角刷新按钮
    - 卡片外的说明文字
-4. 验证：`pnpm --dir webui build`（tsc + vite build）通过；四个页面目视确认卡片与背景区分清晰。
+4. 验证：`pnpm --dir webui build`（tsc + vite build）通过；四个页面目视确认卡片与背景区分清晰、面板与整体协调。
 
 ## 留给 builder
 

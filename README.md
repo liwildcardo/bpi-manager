@@ -14,6 +14,8 @@
 
 首次运行若 SmartScreen 弹窗，选择「仍要运行」即可。BPi 首次使用请按包内 `使用说明.txt`（或下文「BPi 首次配置」）执行一次设备端配置。
 
+> 发版全自动：推送 `v*` 标签（如 `git tag v0.2.1 && git push --tags`）后，GitHub Actions 自动构建测试并把免安装包发布到 Releases。
+
 ## 使用
 
 1. 双击 `bpi-vif-manager-web.exe`（任意普通文件夹；无需安装 Python/Node，单文件 16MB）

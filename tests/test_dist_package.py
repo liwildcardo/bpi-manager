@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+from datetime import date
 from pathlib import Path
 
 # Load by file path: a plain `import packaging.build_dist_package` would hit
@@ -56,6 +57,18 @@ def test_static_sync_check(tmp_path):
     # identical -> None
     (dist_dir / "index.html").write_text("<html>A</html>")
     assert check_static_sync(static_dir, dist_dir) is None
+
+
+def test_resolve_version_prefers_cli():
+    assert mod.resolve_version("0.2.0") == "0.2.0"
+
+
+def test_resolve_version_defaults_to_today():
+    assert mod.resolve_version(None) == date.today().isoformat()
+
+
+def test_zip_name_embeds_version():
+    assert mod.zip_name("0.2.0") == "bpi-vif-manager-v0.2.0.zip"
 
 
 def test_readme_template_sections():

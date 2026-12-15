@@ -1,0 +1,64 @@
+name: Release
+
+# Fully automatic releases: push a `v*` tag (or run manually with a version)
+# and this workflow builds the frontend, tests, packages the distribution
+# zip (exe + 使用说明 + firmware/) and publishes a GitHub Release with it.
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release version (e.g. v0.2.1); also names the tag'
+        required: true
+
+permissions:
+  contents: write
+
+env:
+  VERSION: ${{ inputs.version || github.ref_name }}
+
+jobs:
+  build-and-release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9
+
+      - name: Build frontend
+        working-directory: webui
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm build
+
+      - name: Install build and test dependencies
+        run: python -m pip install -r requirements-runtime.txt pyinstaller pytest httpx
+
+      - name: Run tests
+        run: python -m pytest tests/ -q
+
+      - name: Build distribution zip
+        shell: pwsh
+        run: |
+          $v = "$env:VERSION".TrimStart('v')
+          python packaging/build_dist_package.py --version $v
+
+      - name: Publish GitHub release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $v = "$env:VERSION"
+          $zip = "dist\bpi-vif-manager-$v.zip"
+          gh release create $v $zip --title $v --notes "免安装使用：下载 zip 解压后双击 bpi-vif-manager-web.exe（无需安装 Python/Node），浏览器自动打开 http://127.0.0.1:8765。SmartScreen 弹窗选「仍要运行」；BPi 首次配置见包内 使用说明.txt。"
+          if ($LASTEXITCODE -ne 0) {
+            gh release upload $v $zip --clobber
+          }

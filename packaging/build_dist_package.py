@@ -167,6 +167,15 @@ def make_zip(stage_root: Path, zip_path: Path) -> int:
     return count
 
 
+def resolve_version(cli_version: str | None) -> str:
+    """Version label for the zip name and 使用说明: CLI wins, else today."""
+    return cli_version if cli_version else date.today().isoformat()
+
+
+def zip_name(version: str) -> str:
+    return f"bpi-vif-manager-v{version}.zip"
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Build the distribution zip")
     parser.add_argument(
@@ -174,14 +183,19 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="output zip path (default: <project-parent>/bpi-vif-manager-v<date>.zip)",
     )
+    parser.add_argument(
+        "--version",
+        default=None,
+        help="version label for the zip name and 使用说明 (default: today's date)",
+    )
     args = parser.parse_args(argv)
 
-    version = date.today().isoformat()
+    version = resolve_version(args.version)
     # Default inside the project's dist/: python-child writes outside the
     # workspace hang under this sandbox (normal machines may point anywhere).
     # Move the finished zip out with a shell command afterwards if desired.
     zip_path = Path(args.out) if args.out else (
-        PROJECT / "dist" / f"bpi-vif-manager-v{version}.zip"
+        PROJECT / "dist" / zip_name(version)
     )
 
     # 1. frontend freshness

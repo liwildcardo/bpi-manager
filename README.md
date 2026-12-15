@@ -4,6 +4,16 @@
 
 本工具是纯 Web 应用（中英双语）：本机启动服务并自动打开浏览器，界面为连接栏 + 系统信息 / 虚拟无线客户端 / 虚拟有线客户端 / 抓包 四个标签页 + 日志面板。
 
+## 下载与安装（免安装，裸机可用）
+
+前往 [Releases](https://github.com/liwildcardo/bpi-manager/releases) 下载最新的 `bpi-vif-manager-v*.zip`：
+
+1. 下载 zip，解压到任意普通文件夹
+2. 双击 `bpi-vif-manager-web.exe`（内置全部运行时，无需安装 Python/Node）
+3. 浏览器自动打开 `http://127.0.0.1:8765`，开始使用
+
+首次运行若 SmartScreen 弹窗，选择「仍要运行」即可。BPi 首次使用请按包内 `使用说明.txt`（或下文「BPi 首次配置」）执行一次设备端配置。
+
 ## 使用
 
 1. 双击 `bpi-vif-manager-web.exe`（任意普通文件夹；无需安装 Python/Node，单文件 16MB）

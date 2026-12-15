@@ -1,0 +1,533 @@
+"""DeviceSession state-machine tests (parity semantics from main_window.py)."""
+
+from __future__ import annotations
+
+import time
+
+import pytest
+
+from bpi_vif_manager.models import ApInfo
+from bpi_vif_manager.webapp import ops
+from bpi_vif_manager.webapp import session as session_mod
+from bpi_vif_manager.webapp.events import EventBus
+from bpi_vif_manager.webapp.jobs import JobManager
+from tests.web_fakes import FakeUbusClient, FakeWiredManager, FakeWirelessManager
+
+
+def make_session(monkeypatch) -> session_mod.DeviceSession:
+    events = EventBus()
+    s = session_mod.DeviceSession(events, JobManager(events))
+    s.language = "en"
+    monkeypatch.setattr(session_mod, "WirelessManager", FakeWirelessManager)
+    monkeypatch.setattr(session_mod, "WiredManager", FakeWiredManager)
+    monkeypatch.setattr(session_mod, "UbusClient", FakeUbusClient)
+    return s
+
+
+def wait_job(job, timeout: float = 5.0):
+    deadline = time.time() + timeout
+    while job.state in ("queued", "running") and time.time() < deadline:
+        time.sleep(0.02)
+    assert job.state in ("done", "error"), f"job stuck in {job.state}"
+    return job
+
+
+def log_texts(s) -> list[str]:
+    return [e["text"] for e in s.events.history() if e.get("type") == "log"]
+
+
+@pytest.fixture()
+def no_sleep(monkeypatch):
+    monkeypatch.setattr(ops.time, "sleep", lambda _s: None)
+
+
+# ---------------------------------------------------------------------------
+# Connect / disconnect
+# ---------------------------------------------------------------------------
+
+
+def test_connect_discovers_residual_vifs(monkeypatch):
+    class ResidualManager(FakeWirelessManager):
+        def __init__(self, client=None, username: str = "root") -> None:
+            super().__init__(client, username)
+            self.residuals = {"radio0": [3, 4]}
+
+    s = make_session(monkeypatch)
+    monkeypatch.setattr(session_mod, "WirelessManager", ResidualManager)
+    s.connect("192.168.1.1", "root", "pw")
+    wait_job(_last(s))
+    assert s.state_snapshot()["connected"] is True
+    assert s.vif_indices == {"radio0": [3, 4]}
+    assert s.next_vif_index == 5
+    assert any("Discovered 2" in t for t in log_texts(s))
+
+
+def test_connect_auth_failure(monkeypatch):
+    class NoLogin(FakeUbusClient):
+        def login(self, username: str, password: str) -> bool:
+            return False
+
+    s = make_session(monkeypatch)
+    monkeypatch.setattr(session_mod, "UbusClient", NoLogin)
+    s.connect("192.168.1.1", "root", "bad")
+    job = wait_job(_last(s))
+    assert job.state == "error"
+    assert "Authentication failed" in job.error["message"]
+    assert s.state_snapshot()["connected"] is False
+
+
+def test_connect_transport_failure_is_not_auth_failure(monkeypatch):
+    """A dead link must report a connection failure, NOT 'check your password'.
+
+    Regression: UbusClient.login used to swallow every UbusError into False,
+    so an unreachable device was reported as an authentication failure
+    (reproduced live: connecting to a nonexistent host said 认证失败).
+    """
+    from bpi_vif_manager.ubus_client import UbusClient as RealUbusClient
+    from bpi_vif_manager.ubus_client import UbusError
+
+    class DeadLinkClient(RealUbusClient):
+        def _raw_call(self, *args, **kwargs):
+            raise UbusError(10, "Connection failed: timed out")
+
+    s = make_session(monkeypatch)
+    monkeypatch.setattr(session_mod, "UbusClient", DeadLinkClient)
+    s.connect("192.168.199.1", "root", "")
+    job = wait_job(_last(s))
+    assert job.state == "error"
+    assert "Authentication failed" not in job.error["message"]
+    assert "Connection failed" in job.error["message"]
+
+
+def _last(s) -> object:
+    jobs = [j for j in s.jobs._jobs.values()]  # noqa: SLF001
+    return jobs[-1]
+
+
+def test_disconnect_keeps_device_state(monkeypatch):
+    s = make_session(monkeypatch)
+    manager = FakeWirelessManager()
+    manager.residuals = {"radio0": [0]}
+    s._on_connected(manager, manager.get_radios(), "1.2.3.4", "root", "pw")
+    s.disconnect()
+    snap = s.state_snapshot()
+    assert snap["connected"] is False
+    assert snap["vif_indices"] == {}
+    assert manager.cleanup_calls == 0  # desktop disconnect never touches device
+    assert any("Disconnected" in t for t in log_texts(s))
+
+
+# ---------------------------------------------------------------------------
+# VIF creation: locks, limits, batch rhythm
+# ---------------------------------------------------------------------------
+
+
+def test_create_vifs_refused_while_locked(monkeypatch):
+    s = make_session(monkeypatch)
+    manager = FakeWirelessManager()
+    s._on_connected(manager, manager.get_radios(), "h", "root", "pw")
+    s.vif_op_in_progress = True
+    s.create_vifs("radio0", "ssid", "aa", "psk2", "k", 1)
+    job = wait_job(_last(s))
+    assert job.state == "error"
+    assert "Another VIF operation" in job.error["message"]
+    assert manager.created == []
+
+
+def test_create_vifs_enforces_max_stas(monkeypatch):
+    s = make_session(monkeypatch)
+    manager = FakeWirelessManager()
+    manager.residuals = {"radio0": list(range(19))}
+    s._on_connected(manager, manager.get_radios(), "h", "root", "pw")
+    s.create_vifs("radio0", "ssid", "aa", "psk2", "k", 1)
+    job = wait_job(_last(s))
+    assert job.state == "error"
+    assert "Cannot create 1 VIFs" in job.error["message"]
+    assert manager.created == []
+
+
+def test_create_vifs_batch_success(monkeypatch, no_sleep):
+    s = make_session(monkeypatch)
+    manager = FakeWirelessManager()
+    manager.iface_statuses = {
+        "vif0_net": {"up": True, "ip": "192.168.50.2"},
+        "vif1_net": {"up": True, "ip": "192.168.50.3"},
+    }
+    s._on_connected(manager, manager.get_radios(), "h", "root", "pw")
+    s.create_vifs("radio0", "home", "aa:bb", "psk2", "secret", 2)
+    job = wait_job(_last(s))
+    assert job.state == "done"
+    assert [c.index for c in manager.created] == [0, 1]
+    assert all(c.macaddr.startswith("02:") for c in manager.created)
+    assert all(c.radio_name == "radio0" and c.ssid == "home" for c in manager.created)
+    assert s.vif_indices == {"radio0": [0, 1]}
+    texts = log_texts(s)
+    assert any("VIF-0 online, IP: 192.168.50.2" in t for t in texts)
+    assert any("VIF-1 online, IP: 192.168.50.3" in t for t in texts)
+    assert any("Batch creation completed." in t for t in texts)
+    assert s.vif_op_in_progress is False
+
+
+def test_create_vifs_assoc_timeout_marks_disconnect(monkeypatch, no_sleep):
+    s = make_session(monkeypatch)
+    manager = FakeWirelessManager()  # iface never comes up
+    s._on_connected(manager, manager.get_radios(), "h", "root", "pw")
+    s.create_vifs("radio0", "home", "aa:bb", "none", "", 1)
+    job = wait_job(_last(s))
+    assert job.state == "done"
+    texts = log_texts(s)
+    assert any("association timeout (30s)" in t for t in texts)
+    assert any("wireless association failed" in t for t in texts)
+
+
+def test_create_vifs_rf_associated_without_lease_reports_offline(monkeypatch, no_sleep):
+    """Phase 1 gates on RF association, not on iface `up`.
+
+    `up` only flips once netifd reaches IFS_UP (DHCP lease bound), so a STA
+    that associates in seconds but gets a slow lease used to burn the whole
+    30s window and report 'association timeout' + disconnect even though the
+    RF link was up (reproduced live: AP showed the client connected, tool
+    logged association timeout).
+    """
+    s = make_session(monkeypatch)
+    manager = FakeWirelessManager()
+    manager.associated = {0: True}  # RF link up...
+    manager.iface_statuses = {}  # ...but no lease yet: iface never `up`
+    s._on_connected(manager, manager.get_radios(), "h", "root", "pw")
+    s.create_vifs("radio0", "home", "aa:bb", "psk2", "secret", 1)
+    job = wait_job(_last(s))
+    assert job.state == "done"
+    texts = log_texts(s)
+    assert not any("association timeout" in t for t in texts)
+    # DHCP was retried against the associated link and reported as no-lease,
+    # not as an association failure.
+    assert manager.renewed == ["vif0_net", "vif0_net", "vif0_net"]
+    assert any("associated but no IP" in t for t in texts)
+
+
+# ---------------------------------------------------------------------------
+# Delete / reconnect / refresh
+# ---------------------------------------------------------------------------
+
+
+def test_delete_all_vifs_resets_state(monkeypatch):
+    s = make_session(monkeypatch)
+    manager = FakeWirelessManager()
+    manager.residuals = {"radio0": [7, 8]}
+    s._on_connected(manager, manager.get_radios(), "h", "root", "pw")
+    s.delete_all_vifs()
+    job = wait_job(_last(s))
+    assert job.state == "done"
+    assert manager.cleanup_calls == 1
+    assert s.vif_indices == {}
+    assert s.next_vif_index == 0
+    assert any("All VIFs deleted." in t for t in log_texts(s))
+
+
+def test_delete_vifs_removes_indices(monkeypatch):
+    s = make_session(monkeypatch)
+    manager = FakeWirelessManager()
+    manager.residuals = {"radio0": [0, 1, 2]}
+    s._on_connected(manager, manager.get_radios(), "h", "root", "pw")
+    s.delete_vifs([1, 2])
+    job = wait_job(_last(s))
+    assert job.state == "done"
+    assert manager.deleted == [[1, 2]]
+    assert s.vif_indices == {"radio0": [0]}
+
+
+def test_delete_all_vifs_clears_status_view(monkeypatch):
+    """Regression: after Delete All the status view must empty.
+
+    The poller stops for good once no indices remain, so nothing else ever
+    corrects GET /api/vifs/status or pushes a `vifs` event — the web table
+    kept showing deleted clients (desktop parity: _on_all_deleted ->
+    update_clients([])).
+    """
+    s = make_session(monkeypatch)
+    manager = FakeWirelessManager()
+    manager.residuals = {"radio0": [7, 8]}
+    s._on_connected(manager, manager.get_radios(), "h", "root", "pw")
+    s._stop_polling()  # deterministic: no background tick races the assertions
+    s.poll_vif_statuses([7, 8])
+    assert len(s.cached_vif_statuses()) == 2
+
+    published: list = []
+    original = s.events.publish
+
+    def spy(event):
+        published.append(event)
+        return original(event)
+
+    s.events.publish = spy  # type: ignore[method-assign]
+
+    s.delete_all_vifs()
+    job = wait_job(_last(s))
+    assert job.state == "done"
+    assert s.cached_vif_statuses() == []
+    assert any(e.get("type") == "vifs" and e["items"] == [] for e in published)
+
+
+def test_delete_every_selected_vif_clears_status_view(monkeypatch):
+    """Selecting all rows and deleting them has the same dead-poller gap."""
+    s = make_session(monkeypatch)
+    manager = FakeWirelessManager()
+    manager.residuals = {"radio0": [7, 8]}
+    s._on_connected(manager, manager.get_radios(), "h", "root", "pw")
+    s._stop_polling()
+    s.poll_vif_statuses([7, 8])
+    s.delete_vifs([7, 8])
+    job = wait_job(_last(s))
+    assert job.state == "done"
+    assert s.vif_indices == {"radio0": []}
+    assert s.cached_vif_statuses() == []
+
+
+def test_in_flight_poll_tick_cannot_resurrect_deleted_rows(monkeypatch):
+    """A tick that captured pre-delete indices must not push rows back.
+
+    _stop_polling joins with a 2s timeout, so a slow tick can outlive the
+    delete; the publish path must re-check which indices are still tracked.
+    """
+    s = make_session(monkeypatch)
+    manager = FakeWirelessManager()
+    manager.residuals = {"radio0": [7, 8]}
+    s._on_connected(manager, manager.get_radios(), "h", "root", "pw")
+    s._stop_polling()
+    s.poll_vif_statuses([7, 8])
+    s.delete_all_vifs()
+    wait_job(_last(s))
+    s.poll_vif_statuses([7, 8])  # the old poller's late tick
+    assert s.cached_vif_statuses() == []
+
+
+def test_reconnect_redo_dhcp_when_associated(monkeypatch, no_sleep):
+    s = make_session(monkeypatch)
+    manager = FakeWirelessManager()
+    manager.residuals = {"radio0": [0]}
+    manager.associated = {0: True}
+    manager.iface_statuses = {"vif0_net": {"up": True, "ip": ""}}  # no IP yet
+    s._on_connected(manager, manager.get_radios(), "h", "root", "pw")
+    # DHCP succeeds on second probe: renew_dhcp fills the IP
+    calls = {"n": 0}
+
+    def renew(net):
+        calls["n"] += 1
+        manager.iface_statuses["vif0_net"]["ip"] = "10.0.0.9"
+        return True
+
+    manager.renew_dhcp = renew
+    s.reconnect_vifs([0])
+    job = wait_job(_last(s))
+    assert job.state == "done"
+    assert calls["n"] == 1
+    assert manager.restarted == []  # association kept -> no interface bounce
+    texts = log_texts(s)
+    assert any("redoing DHCP" in t for t in texts)
+    assert any("Reconnect finished." in t for t in texts)
+
+
+def test_reconnect_reassociates_when_disconnected(monkeypatch, no_sleep):
+    s = make_session(monkeypatch)
+    manager = FakeWirelessManager()
+    manager.residuals = {"radio0": [0]}
+    manager.associated = {0: False}
+    s._on_connected(manager, manager.get_radios(), "h", "root", "pw")
+
+    def restart(net):
+        manager.associated[0] = True
+        return True
+
+    manager.restart_interface = restart
+    manager.renew_dhcp = lambda net: (
+        manager.iface_statuses.update({"vif0_net": {"up": True, "ip": "10.0.0.5"}}) or True
+    )
+    s.reconnect_vifs([0])
+    job = wait_job(_last(s))
+    assert job.state == "done"
+    texts = log_texts(s)
+    assert any("not associated, re-associating" in t for t in texts)
+
+
+def test_refresh_clients_resyncs_indices(monkeypatch):
+    s = make_session(monkeypatch)
+    manager = FakeWirelessManager()
+    manager.residuals = {"radio1": [9]}
+    s._on_connected(manager, manager.get_radios(), "h", "root", "pw")
+    manager.residuals = {"radio1": [9, 10]}
+    result = s.refresh_clients()
+    assert result["vif_indices"] == {"radio1": [9, 10]}
+    assert s.next_vif_index == 11
+    assert any("Client list refreshed: 2" in t for t in log_texts(s))
+
+
+# ---------------------------------------------------------------------------
+# Scan
+# ---------------------------------------------------------------------------
+
+
+def test_scan_blocked_at_hardware_limit(monkeypatch):
+    s = make_session(monkeypatch)
+    manager = FakeWirelessManager()
+    manager.residuals = {"radio0": list(range(19))}
+    s._on_connected(manager, manager.get_radios(), "h", "root", "pw")
+    s.scan("radio0")
+    job = wait_job(_last(s))
+    assert job.state == "error"
+    assert "hardware limit" in job.error["message"]
+
+
+def test_scan_success(monkeypatch):
+    s = make_session(monkeypatch)
+    manager = FakeWirelessManager()
+    manager.scan_aps = [ApInfo("home", "aa:bb:cc:dd:ee:ff", 6, -45, "WPA2-PSK", 2437, "psk2")]
+    s._on_connected(manager, manager.get_radios(), "h", "root", "pw")
+    s.scan("radio0")
+    job = wait_job(_last(s))
+    assert job.state == "done"
+    # Contract: job result is ApInfo[] (an array)
+    assert job.result[0]["ssid"] == "home"
+    assert any("Scan complete. Found 1 AP(s)." in t for t in log_texts(s))
+
+
+# ---------------------------------------------------------------------------
+# Poll enrichment (assoclist truth + interface IP)
+# ---------------------------------------------------------------------------
+
+
+def test_poll_enrichment_states(monkeypatch):
+    s = make_session(monkeypatch)
+    manager = FakeWirelessManager()
+    manager.residuals = {"radio0": [0, 1, 2]}
+    manager.associated = {0: True, 1: True, 2: False}
+    manager.iface_statuses = {
+        "vif0_net": {"up": True, "ip": "10.0.0.2"},
+        "vif1_net": {"up": True, "ip": ""},
+        "vif2_net": {"up": True, "ip": "10.0.0.4"},  # stale IP, but not associated
+    }
+    s._on_connected(manager, manager.get_radios(), "h", "root", "pw")
+    s.poll_vif_statuses([0, 1, 2])
+    items = {i["index"]: i for i in s.cached_vif_statuses()}
+    assert items[0]["state"] == "online" and items[0]["ip_address"] == "10.0.0.2"
+    assert items[1]["state"] == "offline" and items[1]["ip_address"] == ""
+    assert items[2]["state"] == "disconnect" and items[2]["ip_address"] == ""
+    assert items[0]["band"] == "2g"
+
+
+# ---------------------------------------------------------------------------
+# Wired clients
+# ---------------------------------------------------------------------------
+
+
+def test_wired_vlan_validation(monkeypatch):
+    s = make_session(monkeypatch)
+    manager = FakeWirelessManager()
+    s._on_connected(manager, manager.get_radios(), "h", "root", "pw")
+    s.create_wired(1, "abc")
+    job = wait_job(_last(s))
+    assert job.state == "error"
+    assert "VLAN ID" in job.error["message"]
+    assert s.wired_manager.created == []
+
+
+def test_wired_create_restores_wan_when_no_residuals(monkeypatch, no_sleep):
+    s = make_session(monkeypatch)
+    manager = FakeWirelessManager()
+    s._on_connected(manager, manager.get_radios(), "h", "root", "pw")
+    restores_after_connect = s.wired_manager.restore_calls  # connect self-heal
+    s.create_wired(2, "")
+    job = wait_job(_last(s))
+    assert job.state == "done"
+    assert job.result == {"ok": 0, "total": 2}  # no DHCP in fake
+    assert s.wired_manager.suppress_calls == 1
+    assert s.wired_manager.apply_calls == 2
+    assert len(s.wired_manager.created) == 2
+    assert all(c[2].startswith("02:") for c in s.wired_manager.created)
+    # after the batch: no residual wcl_* -> wan suppression restored exactly once
+    assert s.wired_manager.restore_calls == restores_after_connect + 1
+
+
+def test_wired_probe_failure_degrades(monkeypatch):
+    s = make_session(monkeypatch)
+    manager = FakeWirelessManager()
+    s._on_connected(manager, manager.get_radios(), "h", "root", "pw")
+    s.wired_manager.fail_probe = True
+    result = s.refresh_wired()  # soft-degrades: keeps the current view
+    assert result["items"] == []
+    assert any("probe failed" in t for t in log_texts(s))
+
+
+# ---------------------------------------------------------------------------
+# LAN IP change & shutdown
+# ---------------------------------------------------------------------------
+
+
+def test_lan_ip_invalid_rejected(monkeypatch):
+    s = make_session(monkeypatch)
+    manager = FakeWirelessManager()
+    manager.lan_ip = "192.168.1.1"
+    s._on_connected(manager, manager.get_radios(), "192.168.1.1", "root", "pw")
+    with pytest.raises(session_mod.SessionError):
+        s.apply_lan_ip("192.168.1.1")  # same as current -> rejected
+
+
+def test_shutdown_cleans_up_residuals(monkeypatch):
+    s = make_session(monkeypatch)
+    manager = FakeWirelessManager()
+    manager.residuals = {"radio0": [0]}
+    s._on_connected(manager, manager.get_radios(), "h", "root", "pw")
+    s.shutdown()
+    assert manager.cleanup_calls == 1
+    assert any("Cleaning up VIFs on BPi..." in t for t in log_texts(s))
+    s.shutdown()  # idempotent
+    assert manager.cleanup_calls == 1
+
+
+def test_shutdown_skips_cleanup_during_lan_change(monkeypatch):
+    s = make_session(monkeypatch)
+    manager = FakeWirelessManager()
+    manager.residuals = {"radio0": [0]}
+    s._on_connected(manager, manager.get_radios(), "h", "root", "pw")
+    s._lan_ip_active = True
+    s.shutdown()
+    assert manager.cleanup_calls == 0
+    assert any("Skipping VIF cleanup" in t for t in log_texts(s))
+
+
+# ---------------------------------------------------------------------------
+# Language
+# ---------------------------------------------------------------------------
+
+
+def test_logs_follow_language_switch(monkeypatch):
+    s = make_session(monkeypatch)
+    s.log("INFO", "connecting_to", host="1.2.3.4")
+    s.set_language("zh")
+    s.log("INFO", "connecting_to", host="1.2.3.4")
+    texts = log_texts(s)
+    assert texts[0] == "Connecting to 1.2.3.4..."
+    assert texts[1] == "正在连接 1.2.3.4..."
+
+
+# ---------------------------------------------------------------------------
+# SSE state event contract
+# ---------------------------------------------------------------------------
+
+
+def test_publish_state_event_is_flat(monkeypatch):
+    """`{"type": "state", ...AppState}` at the top level (events.py header,
+    events.ts StateEvent). A nested `{"state": {...}}` payload reads as
+    connected=False in the UI, so the rail flickers to "disconnected"
+    during VIF operations and only recovers on the next GET /api/state."""
+    s = make_session(monkeypatch)
+    seen: list[dict] = []
+    monkeypatch.setattr(s.events, "publish", lambda ev: seen.append(ev))
+
+    s.publish_state()
+
+    assert len(seen) == 1
+    ev = seen[0]
+    assert ev["type"] == "state"
+    assert "state" not in ev, "state payload must be flat per the SSE contract"
+    assert ev["connected"] is False
+    assert {"connected", "host", "radios", "locks", "poll", "captures"} <= set(ev)

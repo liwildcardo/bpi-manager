@@ -31,7 +31,7 @@ jobs:
           python-version: '3.12'
 
       - name: Install pnpm
-        run: npm install -g pnpm@9
+        run: npm install -g pnpm@11
 
       - name: Build frontend
         working-directory: webui

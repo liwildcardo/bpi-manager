@@ -1,0 +1,7 @@
+# Runtime dependencies for the portable double-click launcher (recipient
+# machines). Transitives are resolved at generation time from the Aliyun
+# mirror; the generator's import smoke test gates the result.
+# Refresh: .build-venv\Scripts\python.exe packaging\build_portable_runtime.py
+fastapi==0.162.0
+uvicorn[standard]==0.54.0
+python-multipart==0.0.33

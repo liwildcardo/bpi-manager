@@ -35,8 +35,7 @@ def _show_url_dialog(url: str) -> None:
 
         ctypes.windll.user32.MessageBoxW(
             0,
-            "浏览器未能自动打开，请手动在浏览器中访问 / "
-            f"Open manually in your browser:\n\n{url}",
+            f"浏览器未能自动打开，请手动在浏览器中访问 / Open manually in your browser:\n\n{url}",
             "BPi VIF Manager Web",
             0x40,  # MB_ICONINFORMATION
         )

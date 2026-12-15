@@ -194,12 +194,15 @@ class SimulationSession:
         if not ifaces:
             return {}
         try:
-            out = ssh_exec(
-                self.host,
-                self.username,
-                build_poll_command(_STATUS_PATH, sorted(set(ifaces.values()))),
-                timeout=10,
-            ).stdout or ""
+            out = (
+                ssh_exec(
+                    self.host,
+                    self.username,
+                    build_poll_command(_STATUS_PATH, sorted(set(ifaces.values()))),
+                    timeout=10,
+                ).stdout
+                or ""
+            )
         except Exception:  # noqa: BLE001 - no baseline: fall back to first sight
             return {}
         rx = parse_rx_bytes(out.partition(POLL_SEP)[0])
@@ -219,9 +222,15 @@ class SimulationSession:
                 return
             ifaces = sorted({r["iface"] for r in self._rows.values()})
             try:
-                out = ssh_exec(
-                    self.host, self.username, build_poll_command(_STATUS_PATH, ifaces), timeout=10
-                ).stdout or ""
+                out = (
+                    ssh_exec(
+                        self.host,
+                        self.username,
+                        build_poll_command(_STATUS_PATH, ifaces),
+                        timeout=10,
+                    ).stdout
+                    or ""
+                )
             except Exception:  # noqa: BLE001 - transient read failure: skip cycle
                 return
             rx_text, _, status_text = out.partition(POLL_SEP)
@@ -284,6 +293,4 @@ class SimulationSession:
                 self._emit("ERROR", "sim_poll_error", error=e)
 
     def _publish(self) -> None:
-        self.events.publish(
-            {"type": "sim-progress", "running": self._running, "rows": self.rows()}
-        )
+        self.events.publish({"type": "sim-progress", "running": self._running, "rows": self.rows()})

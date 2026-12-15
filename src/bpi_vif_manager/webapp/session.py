@@ -386,9 +386,7 @@ class DeviceSession:
             self.vif_indices = existing
             total = sum(len(v) for v in existing.values())
             self.log("INFO", "discovered_existing_vifs", count=total)
-            self.next_vif_index = (
-                max(idx for indices in existing.values() for idx in indices) + 1
-            )
+            self.next_vif_index = max(idx for indices in existing.values() for idx in indices) + 1
             try:
                 manager.ensure_policy_routes()
             except Exception as e:  # noqa: BLE001 - self-heal must not fail the connect
@@ -489,9 +487,7 @@ class DeviceSession:
     ) -> Job:
         return self.jobs.submit(
             "create_vifs",
-            lambda job: self._job_create_vifs(
-                job, radio_name, ssid, bssid, encryption, key, count
-            ),
+            lambda job: self._job_create_vifs(job, radio_name, ssid, bssid, encryption, key, count),
         )
 
     def _job_create_vifs(
@@ -518,8 +514,13 @@ class DeviceSession:
                 msg = self.tr(
                     "max_vifs_reached", requested=count, max=self.max_stas, existing=existing
                 )
-                self.log("WARN", "max_vifs_reached", requested=count, max=self.max_stas,
-                         existing=existing)
+                self.log(
+                    "WARN",
+                    "max_vifs_reached",
+                    requested=count,
+                    max=self.max_stas,
+                    existing=existing,
+                )
                 raise SessionError(msg)
             self.vif_op_in_progress = True
 
@@ -648,9 +649,7 @@ class DeviceSession:
         self.log("INFO", "reconnecting_vifs", indices=", ".join(str(i) for i in indices))
         self.publish_state()
         try:
-            ops.run_reconnect_vifs(
-                manager, indices, self.log, cancelled=lambda: job.cancelled
-            )
+            ops.run_reconnect_vifs(manager, indices, self.log, cancelled=lambda: job.cancelled)
             self.log("INFO", "vifs_reconnect_done")
         finally:
             self.vif_op_in_progress = False
@@ -671,9 +670,7 @@ class DeviceSession:
         existing = self.manager.discover_existing_vifs()
         self.vif_indices = existing
         if existing:
-            self.next_vif_index = (
-                max(idx for indices in existing.values() for idx in indices) + 1
-            )
+            self.next_vif_index = max(idx for indices in existing.values() for idx in indices) + 1
         else:
             self.next_vif_index = 0
         self._restart_polling()
@@ -729,9 +726,7 @@ class DeviceSession:
         return {"ok": ok, "total": total}
 
     def delete_wired(self, indices: list[int]) -> Job:
-        return self.jobs.submit(
-            "delete_wired", lambda job: self._job_delete_wired(job, indices)
-        )
+        return self.jobs.submit("delete_wired", lambda job: self._job_delete_wired(job, indices))
 
     def _job_delete_wired(self, _job: Job, indices: list[int]) -> dict:
         if not self.manager or not self.wired_manager:
@@ -1080,16 +1075,12 @@ class DeviceSession:
         # Exit cleanup covers both kinds of residuals: wireless VIFs and wired
         # clients. A failing wired probe must never abort shutdown.
         try:
-            wired_residuals = bool(
-                self.wired_manager and self.wired_manager.discover_existing()
-            )
+            wired_residuals = bool(self.wired_manager and self.wired_manager.discover_existing())
             marker_present = bool(self.wired_manager and self.wired_manager.has_wan_marker())
         except Exception:  # noqa: BLE001
             wired_residuals = False
             marker_present = False
-        needs_cleanup = (
-            bool(self.manager and self.vif_indices) or wired_residuals or marker_present
-        )
+        needs_cleanup = bool(self.manager and self.vif_indices) or wired_residuals or marker_present
         if needs_cleanup and not lan_change_in_flight:
             self.log("INFO", "cleanup_vifs")
             try:

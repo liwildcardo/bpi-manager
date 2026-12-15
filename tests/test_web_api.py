@@ -212,7 +212,13 @@ def test_scan_job_result_is_ap_array(monkeypatch):
     assert isinstance(result, list), f"scan result must be an array, got {type(result)}"
     assert [ap["ssid"] for ap in result] == ["home", "office"]
     assert set(result[0]) == {
-        "ssid", "bssid", "channel", "signal", "encryption", "frequency", "uci_encryption",
+        "ssid",
+        "bssid",
+        "channel",
+        "signal",
+        "encryption",
+        "frequency",
+        "uci_encryption",
     }
 
 

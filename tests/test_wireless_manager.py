@@ -385,6 +385,7 @@ def test_normalize_system_info_load_from_ubus_q16():
     assert "load" not in normalize_system_info({"uptime": 1})
     assert normalize_system_info({"load": "n/a"})["load"] == "n/a"
 
+
 def _policy_client(
     wireless: dict | None = None,
     values: dict | None = None,
@@ -420,7 +421,9 @@ def _dump_entry(net: str, ip: str, gateway: str) -> dict:
     if ip:
         entry["ipv4-address"] = [{"address": ip, "mask": 24}]
     if gateway:
-        entry["route"] = [{"target": "0.0.0.0", "mask": 0, "nexthop": gateway, "source": f"{ip}/32"}]
+        entry["route"] = [
+            {"target": "0.0.0.0", "mask": 0, "nexthop": gateway, "source": f"{ip}/32"}
+        ]
     return entry
 
 

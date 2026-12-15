@@ -71,7 +71,11 @@ def poll_output(rx: dict[str, int], codes: dict[int, int]) -> str:
 def make_session(fake: FakeSsh, log=None) -> tuple[SimulationSession, FakeEvents]:
     events = FakeEvents()
     sim = SimulationSession(
-        "1.2.3.4", "root", events, poll_interval=3600, log=log  # type: ignore[arg-type]
+        "1.2.3.4",
+        "root",
+        events,
+        poll_interval=3600,
+        log=log,  # type: ignore[arg-type]
     )
     return sim, events
 
@@ -149,9 +153,7 @@ def test_queue_overflow_starts_in_chunks(fake):
     assert result["queued"] == 5
     first_start = next(c for c in fake.calls if "--interface" in c)
     assert first_start.count("--interface") == 200
-    fake.poll_output = poll_output(
-        {f"wcl{i}": 1 for i in range(200)}, {i: 0 for i in range(200)}
-    )
+    fake.poll_output = poll_output({f"wcl{i}": 1 for i in range(200)}, {i: 0 for i in range(200)})
     sim._tick(now=100.0)
     refills = [c for c in fake.calls if "--interface" in c][1:]
     assert sum(c.count("--interface") for c in refills) == 5

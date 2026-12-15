@@ -17,7 +17,7 @@ ROOT = Path(__file__).resolve().parent.parent
 PRESETS_TS = ROOT / "webui" / "src" / "data" / "downloadPresets.ts"
 PROBE_JSON = ROOT / "probe-results-3.json"
 
-ENTRY_RE = re.compile(r'^\s*(\{.*\}),\s*$', re.M)
+ENTRY_RE = re.compile(r"^\s*(\{.*\}),\s*$", re.M)
 
 
 def load_presets() -> list[dict]:
@@ -32,9 +32,7 @@ def test_exactly_100_entries():
 def test_all_entries_are_distinct_files():
     """No padding with the same file mirrored on N sites (user: 100个文件)."""
     presets = load_presets()
-    basenames = [
-        unquote(urlparse(p["url"]).path).rsplit("/", 1)[-1].lower() for p in presets
-    ]
+    basenames = [unquote(urlparse(p["url"]).path).rsplit("/", 1)[-1].lower() for p in presets]
     dupes = {b for b in basenames if basenames.count(b) > 1}
     assert not dupes, f"duplicate files in catalog: {sorted(dupes)}"
 

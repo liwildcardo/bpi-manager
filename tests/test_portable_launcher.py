@@ -22,13 +22,9 @@ ROOT = Path(__file__).resolve().parent.parent
 def test_requirements_covers_exactly_runtime_deps():
     text = (ROOT / "requirements-runtime.txt").read_text(encoding="utf-8")
     lines = [
-        ln.strip()
-        for ln in text.splitlines()
-        if ln.strip() and not ln.strip().startswith("#")
+        ln.strip() for ln in text.splitlines() if ln.strip() and not ln.strip().startswith("#")
     ]
-    names = {
-        ln.split("==")[0].split(">=")[0].split("[")[0].strip().lower() for ln in lines
-    }
+    names = {ln.split("==")[0].split(">=")[0].split("[")[0].strip().lower() for ln in lines}
     assert names == {"fastapi", "uvicorn", "python-multipart"}, lines
     assert not any("httpx" in ln or "pyside" in ln.lower() for ln in lines)
 

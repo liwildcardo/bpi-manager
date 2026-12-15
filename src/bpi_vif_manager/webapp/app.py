@@ -123,9 +123,7 @@ def ok(data: Any = None) -> JSONResponse:
     return JSONResponse({"ok": True, "data": data})
 
 
-def err(
-    message: str, code: str | None = None, status_code: int = 200
-) -> JSONResponse:
+def err(message: str, code: str | None = None, status_code: int = 200) -> JSONResponse:
     return JSONResponse(
         {"ok": False, "error": {"message": message, "code": code}},
         status_code=status_code,
@@ -228,7 +226,11 @@ def create_app(session: DeviceSession) -> FastAPI:
     def create_vifs(body: CreateVifBody) -> JSONResponse:
         try:
             job = session.create_vifs(
-                body.radio_name, body.ssid, body.bssid, body.encryption, body.key,
+                body.radio_name,
+                body.ssid,
+                body.bssid,
+                body.encryption,
+                body.key,
                 max(1, body.count),
             )
         except SessionError as e:
@@ -326,9 +328,7 @@ def create_app(session: DeviceSession) -> FastAPI:
     @app.post("/api/simulation/start")
     def simulation_start(body: SimulationStartBody) -> JSONResponse:
         if body.type != "download":
-            return err(
-                session.tr("sim_unknown_type", type=body.type), code="sim_unknown_type"
-            )
+            return err(session.tr("sim_unknown_type", type=body.type), code="sim_unknown_type")
         if session._lan_ip_change_in_progress():  # noqa: SLF001 - session guard check
             return err(session.tr("lan_ip_busy"))
         if session.simulation is None:

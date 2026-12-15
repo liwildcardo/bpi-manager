@@ -67,7 +67,12 @@ def test_stage_policy_route_adds_full_sections() -> None:
 def test_stage_policy_route_updates_when_stale() -> None:
     client = _client(
         {
-            "wcl0_rule": {".type": "rule", "src": "192.168.88.99/32", "lookup": "1000", "priority": "1000"},
+            "wcl0_rule": {
+                ".type": "rule",
+                "src": "192.168.88.99/32",
+                "lookup": "1000",
+                "priority": "1000",
+            },
             "wcl0_rt": {
                 ".type": "route",
                 "interface": "wcl0_net",

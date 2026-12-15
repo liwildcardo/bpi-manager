@@ -1,0 +1,1116 @@
+"""DeviceSession — the MainWindow state machine, ported from gui/main_window.py.
+
+Locks, hardware limits, discovery-on-connect, poll enrichment, LAN-IP change
+window semantics and exit cleanup all mirror the desktop app handler by
+handler. Device access uses the shared Qt-free core modules unchanged.
+"""
+
+from __future__ import annotations
+
+import threading
+import time
+from pathlib import Path
+from typing import Any
+
+from bpi_vif_manager.capture.capture_manager import CaptureManager
+from bpi_vif_manager.lan_ip import validate_lan_ip
+from bpi_vif_manager.models import VifConfig, VifStatus
+from bpi_vif_manager.simulation import DownloadTarget
+from bpi_vif_manager.ubus_client import UbusClient
+from bpi_vif_manager.webapp import i18n, localfs, ops
+from bpi_vif_manager.webapp.events import EventBus
+from bpi_vif_manager.webapp.jobs import Job, JobManager, UserError
+from bpi_vif_manager.webapp.simulation import SimulationSession
+from bpi_vif_manager.wired_manager import WiredManager
+from bpi_vif_manager.wireless_manager import WirelessManager
+
+
+class SessionError(UserError):
+    """Operation failure carrying a ready-to-display (translated) message."""
+
+
+class _VifPoller(threading.Thread):
+    """Port of StatusPollWorker + MainWindow._on_poll_statuses enrichment."""
+
+    def __init__(self, session: DeviceSession, indices: list[int]) -> None:
+        super().__init__(daemon=True)
+        self._session = session
+        self._indices = list(indices)
+        self._running = True
+        self.interval_s: float = 10.0
+        self._wake = threading.Event()
+
+    def set_interval(self, seconds: float) -> None:
+        self.interval_s = max(1.0, float(seconds))
+
+    def wake(self) -> None:
+        self._wake.set()
+
+    def stop(self) -> None:
+        self._running = False
+
+    def run(self) -> None:
+        while self._running:
+            self._wake.clear()
+            try:
+                self._session.poll_vif_statuses(self._indices)
+            except Exception:  # noqa: BLE001 - transient read failure: skip cycle
+                pass
+            self._wake.wait(self.interval_s)
+
+
+class _WiredPoller(threading.Thread):
+    """Port of WiredPollWorker."""
+
+    def __init__(self, session: DeviceSession) -> None:
+        super().__init__(daemon=True)
+        self._session = session
+        self._running = True
+        self.interval_s: float = 10.0
+        self._wake = threading.Event()
+
+    def set_interval(self, seconds: float) -> None:
+        self.interval_s = max(1.0, float(seconds))
+
+    def wake(self) -> None:
+        self._wake.set()
+
+    def stop(self) -> None:
+        self._running = False
+
+    def run(self) -> None:
+        while self._running:
+            self._wake.clear()
+            manager = self._session.wired_manager
+            if manager is not None:
+                try:
+                    statuses = manager.get_client_statuses()
+                except Exception:  # noqa: BLE001
+                    statuses = None  # transient read failure: no update this cycle
+                if statuses is not None:
+                    self._session.publish_wired_statuses(statuses)
+            self._wake.wait(self.interval_s)
+
+
+class DeviceSession:
+    def __init__(self, events: EventBus, jobs: JobManager) -> None:
+        self.events = events
+        self.jobs = jobs
+        self._lock = threading.RLock()
+        self.language = i18n.load_language()
+        self.last_host = i18n.load_last_host()
+
+        self.manager: WirelessManager | None = None
+        self.wired_manager: WiredManager | None = None
+        self.host = ""
+        self.username = ""
+        self._password = ""
+        self.radios: list = []
+        self.max_stas = 19
+        self.vif_indices: dict[str, list[int]] = {}
+        self.next_vif_index = 0
+
+        self.vif_op_in_progress = False
+        self.wired_op_in_progress = False
+        self._lan_ip_active = False
+        self._lan_ip_job: Job | None = None
+        self._pending_lan_ip = ""
+        self._has_fan = False
+
+        self.vif_interval_s = 10.0
+        self.wired_interval_s = 10.0
+        self._poller: _VifPoller | None = None
+        self._wired_poller: _WiredPoller | None = None
+
+        self.captures: dict[str, ops.CaptureRun] = {}
+        self.simulation: SimulationSession | None = None
+        self._vif_statuses: list[dict] = []
+        self._wired_statuses: list[dict] = []
+        self._shutdown_done = False
+
+    # ------------------------------------------------------------------
+    # Helpers
+    # ------------------------------------------------------------------
+
+    def tr(self, key: str, **params: Any) -> str:
+        return i18n.tr(key, self.language, **params)
+
+    def log(self, level: str, key: str, **params: Any) -> None:
+        """Translate at emit time and push (desktop LogPanel.log equivalent)."""
+        self.events.publish(
+            {
+                "type": "log",
+                "ts": time.time(),
+                "level": level,
+                "text": self.tr(key, **params),
+            }
+        )
+
+    def set_language(self, lang: str) -> None:
+        if lang in ("en", "zh"):
+            self.language = lang
+            i18n.save_language(lang)
+
+    @staticmethod
+    def default_save_dir() -> str:
+        return localfs.DEFAULT_SAVE_DIR_NAME
+
+    def state_snapshot(self) -> dict:
+        with self._lock:
+            return {
+                "connected": self.manager is not None,
+                "host": self.host,
+                "last_host": self.last_host,
+                "username": self.username,
+                "radios": [vars(r) | {"display_name": r.display_name} for r in self.radios],
+                "max_stas": self.max_stas,
+                "vif_indices": {k: list(v) for k, v in self.vif_indices.items()},
+                "locks": {
+                    "vif": self.vif_op_in_progress,
+                    "wired": self.wired_op_in_progress,
+                    "lan_ip": self._lan_ip_active,
+                },
+                "poll": {
+                    "vif_interval": self.vif_interval_s,
+                    "wired_interval": self.wired_interval_s,
+                },
+                "captures": self.capture_statuses(),
+                "language": self.language,
+                "default_save_dir": self.default_save_dir(),
+                "default_save_dir_resolved": str(localfs.resolve_save_dir("")),
+            }
+
+    def publish_state(self) -> None:
+        # Flat payload per the SSE contract (events.py header / events.ts
+        # StateEvent): type plus AppState fields at the top level. A nested
+        # {"state": {...}} reads as connected=False in the UI.
+        self.events.publish({"type": "state", **self.state_snapshot()})
+
+    def all_vif_indices(self) -> list[int]:
+        return [idx for indices in self.vif_indices.values() for idx in indices]
+
+    def vif_count_for_radio(self, radio_name: str) -> int:
+        return len(self.vif_indices.get(radio_name, []))
+
+    def _lan_ip_change_in_progress(self) -> bool:
+        """True (logging a busy warning) while a LAN IP change runs."""
+        if self._lan_ip_active:
+            self.log("WARN", "lan_ip_busy")
+            return True
+        return False
+
+    # ------------------------------------------------------------------
+    # Polling (ports _start/_stop/_restart_polling + enrichment)
+    # ------------------------------------------------------------------
+
+    def _start_polling(self) -> None:
+        indices = self.all_vif_indices()
+        if self.manager and indices:
+            self._poller = _VifPoller(self, indices)
+            self._poller.set_interval(self.vif_interval_s)
+            self._poller.start()
+
+    def _stop_polling(self) -> None:
+        if self._poller:
+            self._poller.stop()
+            self._poller.wake()
+            self._poller.join(timeout=2)
+            self._poller = None
+
+    def _restart_polling(self) -> None:
+        self._stop_polling()
+        self._start_polling()
+
+    def _start_wired_polling(self) -> None:
+        if self.wired_manager and not self._wired_poller:
+            self._wired_poller = _WiredPoller(self)
+            self._wired_poller.set_interval(self.wired_interval_s)
+            self._wired_poller.start()
+
+    def _stop_wired_polling(self) -> None:
+        if self._wired_poller:
+            self._wired_poller.stop()
+            self._wired_poller.wake()
+            self._wired_poller.join(timeout=2)
+            self._wired_poller = None
+
+    def set_poll_interval(self, target: str, seconds: float) -> None:
+        value = max(1.0, float(seconds))
+        if target == "vif":
+            self.vif_interval_s = value
+            if self._poller:
+                self._poller.set_interval(value)
+                self._poller.wake()
+        elif target == "wired":
+            self.wired_interval_s = value
+            if self._wired_poller:
+                self._wired_poller.set_interval(value)
+                self._wired_poller.wake()
+        self.publish_state()
+
+    def poll_vif_statuses(self, indices: list[int]) -> None:
+        """One polling tick: gather + enrich + publish (desktop _on_poll_statuses)."""
+        if not self.manager:
+            return
+        statuses: list[VifStatus] = []
+        for idx in indices:
+            try:
+                s = self.manager.get_vif_status(idx)
+                if s:
+                    statuses.append(s)
+            except Exception:  # noqa: BLE001
+                pass
+        try:
+            iface_statuses = self.manager.get_interface_statuses()
+        except Exception:  # noqa: BLE001
+            iface_statuses = {}
+        try:
+            associated = self.manager.get_associated_states([s.index for s in statuses])
+        except Exception:  # noqa: BLE001
+            associated = {}
+        band_map = {r.name: r.band for r in self.radios}
+        items = []
+        for s in statuses:
+            net_name = self.manager.get_vif_network_name(s.index)
+            info = iface_statuses.get(net_name, {})
+            ip = info.get("ip", "")
+            if not associated.get(s.index, False):
+                s.state = "disconnect"
+                s.ip_address = ""
+            elif ip:
+                s.ip_address = ip
+                s.state = "online"
+            else:
+                s.state = "offline"
+            s.band = band_map.get(s.radio_name, "")
+            items.append(_dc(s))
+        # A tick that began before a delete can outlive it (_stop_polling
+        # joins with a timeout): only indices the session still tracks may
+        # reach the view, or deleted rows get pushed back.
+        tracked = set(self.all_vif_indices())
+        items = [row for row in items if row["index"] in tracked]
+        self._vif_statuses = items
+        self.events.publish({"type": "vifs", "items": items})
+
+    def publish_wired_statuses(self, statuses: list) -> None:
+        items = [_dc(s) for s in statuses]
+        self._wired_statuses = items
+        self.events.publish({"type": "wired", "items": items})
+
+    def cached_vif_statuses(self) -> list[dict]:
+        return list(self._vif_statuses)
+
+    def _reconcile_vif_statuses(self) -> None:
+        """Re-publish the cached client view against the tracked VIF indices.
+
+        The poller stops for good when the last index disappears, so a delete
+        has to correct the view itself (desktop parity: _on_all_deleted ->
+        update_clients([])); otherwise GET /api/vifs/status keeps serving
+        rows the device no longer has.
+        """
+        tracked = set(self.all_vif_indices())
+        items = [row for row in self._vif_statuses if row["index"] in tracked]
+        self._vif_statuses = items
+        self.events.publish({"type": "vifs", "items": items})
+
+    def cached_wired_statuses(self) -> list[dict]:
+        return list(self._wired_statuses)
+
+    # ------------------------------------------------------------------
+    # Connect / disconnect (ports ConnectWorker + _on_connected/_on_disconnect)
+    # ------------------------------------------------------------------
+
+    def connect(self, host: str, username: str, password: str) -> Job:
+        # Remember the last-entered address even if the login later fails.
+        host = host.strip()
+        if host:
+            self.last_host = host
+            i18n.save_last_host(host)
+        return self.jobs.submit(
+            "connect", lambda job: self._job_connect(job, host, username, password)
+        )
+
+    def _job_connect(self, _job: Job, host: str, username: str, password: str) -> dict:
+        self.log("INFO", "connecting_to", host=host)
+        try:
+            client = UbusClient(host=host)
+            if not client.login(username, password):
+                self.log("ERROR", "auth_failed")
+                raise SessionError(self.tr("auth_failed"))
+            wm = WirelessManager(client, username)
+            radios = wm.get_radios()
+        except SessionError:
+            raise
+        except Exception as e:  # noqa: BLE001
+            self.log("ERROR", "connection_failed", error=e)
+            raise SessionError(self.tr("connection_failed", error=e)) from e
+        self._on_connected(wm, radios, host, username, password)
+        return {"radios": len(radios)}
+
+    def _on_connected(
+        self,
+        manager: WirelessManager,
+        radios: list,
+        host: str,
+        username: str,
+        password: str,
+    ) -> None:
+        # This flow also runs on LAN-IP-change success: a simulation started
+        # against the old address must be stopped before its session object
+        # is replaced, or its poll thread + device downloads become
+        # unstoppable and it keeps publishing phantom progress.
+        if self.simulation is not None:
+            try:
+                self.simulation.stop()
+            except Exception:  # noqa: BLE001
+                pass
+        with self._lock:
+            self.manager = manager
+            self.radios = radios
+            self.host = host
+            self.username = username
+            self._password = password
+        self.log("INFO", "connected_found_radios", count=len(radios))
+        self.max_stas = manager.get_max_stas()
+        self._has_fan = manager.has_fan_hardware()
+        if self._has_fan:
+            # Auto thermal control as the initial fan mode after connect
+            if manager.set_fan_mode("auto"):
+                self.log("INFO", "fan_mode_set", mode="auto")
+            else:
+                self.log("ERROR", "fan_mode_failed")
+
+        # Discover residual VIFs from previous sessions
+        existing = manager.discover_existing_vifs()
+        if existing:
+            self.vif_indices = existing
+            total = sum(len(v) for v in existing.values())
+            self.log("INFO", "discovered_existing_vifs", count=total)
+            self.next_vif_index = (
+                max(idx for indices in existing.values() for idx in indices) + 1
+            )
+        else:
+            self.vif_indices = {}
+            self.next_vif_index = 0
+
+        # Virtual wired clients: discover residuals and self-heal the wan
+        # suppression only when no residual wcl_* clients remain.
+        self.wired_manager = WiredManager(manager.client)
+        existing_wired: dict = {}
+        wired_statuses: list = []
+        try:
+            existing_wired = self.wired_manager.discover_existing()
+            if not existing_wired:
+                self.wired_manager.restore_wan_if_ours()
+            else:
+                wired_statuses = self.wired_manager.get_client_statuses()
+        except Exception:  # noqa: BLE001
+            self.log("WARN", "wired_probe_failed")
+            existing_wired, wired_statuses = {}, []
+        if existing_wired:
+            self.publish_wired_statuses(wired_statuses)
+            self._start_wired_polling()
+        else:
+            self.publish_wired_statuses([])
+
+        self.simulation = SimulationSession(self.host, self.username, self.events, log=self.log)
+        self._start_polling()
+        self.publish_state()
+
+    def disconnect(self) -> None:
+        """Desktop _on_disconnect: drop the session view, keep device state.
+
+        The business simulation is driven by this tool's own SSH sessions,
+        so a running simulation is stopped here (its downloads cannot outlive
+        the connection that drives them).
+        """
+        if self.simulation is not None:
+            try:
+                self.simulation.stop()
+            except Exception:  # noqa: BLE001
+                pass
+            self.simulation = None
+        self._stop_polling()
+        self._stop_wired_polling()
+        with self._lock:
+            self.manager = None
+            self.wired_manager = None
+            self.radios = []
+            self.vif_indices.clear()
+            self.next_vif_index = 0
+        self.next_vif_index = 0
+        self._vif_statuses = []
+        self._wired_statuses = []
+        self.events.publish({"type": "vifs", "items": []})
+        self.events.publish({"type": "wired", "items": []})
+        self.log("INFO", "disconnected_log")
+        self.publish_state()
+
+    # ------------------------------------------------------------------
+    # Scan (ports _on_scan)
+    # ------------------------------------------------------------------
+
+    def scan(self, radio_name: str) -> Job:
+        return self.jobs.submit("scan", lambda job: self._job_scan(job, radio_name))
+
+    def _job_scan(self, _job: Job, radio_name: str) -> dict:
+        if self._lan_ip_change_in_progress():
+            raise SessionError(self.tr("lan_ip_busy"))
+        if not self.manager:
+            raise SessionError(self.tr("not_connected"))
+        if self.vif_count_for_radio(radio_name) >= self.max_stas:
+            # Desktop shows a modal; the frontend renders it from `code`.
+            raise SessionError(self.tr("scan_blocked_max_vifs", max=self.max_stas))
+        self.log("INFO", "scanning_on", radio=radio_name)
+        try:
+            aps = ops.run_scan(self.manager, radio_name)
+        except Exception as e:  # noqa: BLE001
+            self.log("ERROR", "scan_failed", error=e)
+            raise SessionError(self.tr("scan_failed", error=e)) from e
+        self.log("INFO", "scan_complete", count=len(aps))
+        self.events.publish({"type": "scan", "radio": radio_name, "aps": [_dc(a) for a in aps]})
+        # Contract: job result is ApInfo[] (an array), not a wrapper object.
+        return [_dc(a) for a in aps]
+
+    # ------------------------------------------------------------------
+    # Wireless VIF operations (ports _on_create_vif & friends)
+    # ------------------------------------------------------------------
+
+    def create_vifs(
+        self, radio_name: str, ssid: str, bssid: str, encryption: str, key: str, count: int
+    ) -> Job:
+        return self.jobs.submit(
+            "create_vifs",
+            lambda job: self._job_create_vifs(
+                job, radio_name, ssid, bssid, encryption, key, count
+            ),
+        )
+
+    def _job_create_vifs(
+        self,
+        job: Job,
+        radio_name: str,
+        ssid: str,
+        bssid: str,
+        encryption: str,
+        key: str,
+        count: int,
+    ) -> dict:
+        if self._lan_ip_change_in_progress():
+            raise SessionError(self.tr("lan_ip_busy"))
+        manager = self.manager
+        if not manager:
+            raise SessionError(self.tr("not_connected"))
+        with self._lock:
+            if self.vif_op_in_progress:
+                self.log("WARN", "vif_op_in_progress")
+                raise SessionError(self.tr("vif_op_in_progress"))
+            existing = self.vif_count_for_radio(radio_name)
+            if existing + count > self.max_stas:
+                msg = self.tr(
+                    "max_vifs_reached", requested=count, max=self.max_stas, existing=existing
+                )
+                self.log("WARN", "max_vifs_reached", requested=count, max=self.max_stas,
+                         existing=existing)
+                raise SessionError(msg)
+            self.vif_op_in_progress = True
+
+        configs: list[VifConfig] = []
+        new_indices: list[int] = []
+        for _ in range(count):
+            idx = self.next_vif_index
+            self.next_vif_index += 1
+            configs.append(
+                VifConfig(
+                    index=idx,
+                    radio_name=radio_name,
+                    ssid=ssid,
+                    bssid=bssid,
+                    encryption=encryption,
+                    key=key,
+                    macaddr=ops.random_mac(),
+                )
+            )
+            new_indices.append(idx)
+            self.vif_indices.setdefault(radio_name, []).append(idx)
+
+        self.log("INFO", "batch_start", count=count, ssid=ssid, bssid=bssid)
+        self._restart_polling()
+        self.publish_state()
+        try:
+            ops.run_create_vifs(
+                manager,
+                configs,
+                self.log,
+                self._on_vif_result,
+                cancelled=lambda: job.cancelled,
+            )
+        finally:
+            self.log("INFO", "batch_completed")
+            self.vif_op_in_progress = False
+            self._restart_polling()
+            self.publish_state()
+        return {"indices": new_indices}
+
+    def _on_vif_result(self, index: int, state: str, ip: str) -> None:
+        if state == "online":
+            self.log("INFO", "vif_online", index=index, ip=ip)
+        elif state == "offline":
+            self.log("WARN", "vif_offline", index=index)
+        else:
+            self.log("WARN", "vif_disconnect", index=index)
+        if self._poller:
+            self._poller.wake()
+
+    def delete_vifs(self, indices: list[int]) -> Job:
+        return self.jobs.submit("delete_vifs", lambda job: self._job_delete_vifs(job, indices))
+
+    def _job_delete_vifs(self, _job: Job, indices: list[int]) -> dict:
+        if self._lan_ip_change_in_progress():
+            raise SessionError(self.tr("lan_ip_busy"))
+        manager = self.manager
+        if not manager or not indices:
+            raise SessionError(self.tr("not_connected"))
+        with self._lock:
+            if self.vif_op_in_progress:
+                self.log("WARN", "vif_op_in_progress")
+                raise SessionError(self.tr("vif_op_in_progress"))
+            self.vif_op_in_progress = True
+        self.log("INFO", "deleting_vifs", indices=", ".join(str(i) for i in indices))
+        self.publish_state()
+        try:
+            ops.run_delete_vifs(manager, indices, self.log)
+            self.log("INFO", "vifs_deleted", indices=", ".join(str(i) for i in indices))
+            for index in indices:
+                for radio_indices in self.vif_indices.values():
+                    if index in radio_indices:
+                        radio_indices.remove(index)
+                        break
+        finally:
+            self.vif_op_in_progress = False
+            self._restart_polling()
+            self._reconcile_vif_statuses()
+            self.publish_state()
+        return {"deleted": indices}
+
+    def delete_all_vifs(self) -> Job:
+        return self.jobs.submit("delete_all_vifs", self._job_delete_all_vifs)
+
+    def _job_delete_all_vifs(self, _job: Job) -> dict:
+        if self._lan_ip_change_in_progress():
+            raise SessionError(self.tr("lan_ip_busy"))
+        manager = self.manager
+        if not manager or not self.all_vif_indices():
+            raise SessionError(self.tr("not_connected"))
+        with self._lock:
+            if self.vif_op_in_progress:
+                self.log("WARN", "vif_op_in_progress")
+                raise SessionError(self.tr("vif_op_in_progress"))
+            self.vif_op_in_progress = True
+        self.log("INFO", "deleting_all_vifs")
+        self.publish_state()
+        try:
+            manager.cleanup_all_vifs()
+            self.vif_indices.clear()
+            self.next_vif_index = 0
+            self.log("INFO", "all_vifs_deleted")
+        finally:
+            self.vif_op_in_progress = False
+            self._restart_polling()
+            self._reconcile_vif_statuses()
+            self.publish_state()
+        return {"deleted": "all"}
+
+    def reconnect_vifs(self, indices: list[int]) -> Job:
+        return self.jobs.submit(
+            "reconnect_vifs", lambda job: self._job_reconnect_vifs(job, indices)
+        )
+
+    def _job_reconnect_vifs(self, job: Job, indices: list[int]) -> dict:
+        if self._lan_ip_change_in_progress():
+            raise SessionError(self.tr("lan_ip_busy"))
+        manager = self.manager
+        if not manager or not indices:
+            raise SessionError(self.tr("not_connected"))
+        with self._lock:
+            if self.vif_op_in_progress:
+                self.log("WARN", "vif_op_in_progress")
+                raise SessionError(self.tr("vif_op_in_progress"))
+            self.vif_op_in_progress = True
+        self.log("INFO", "reconnecting_vifs", indices=", ".join(str(i) for i in indices))
+        self.publish_state()
+        try:
+            ops.run_reconnect_vifs(
+                manager, indices, self.log, cancelled=lambda: job.cancelled
+            )
+            self.log("INFO", "vifs_reconnect_done")
+        finally:
+            self.vif_op_in_progress = False
+            self._restart_polling()
+            self.publish_state()
+        return {"reconnected": indices}
+
+    def refresh_clients(self) -> dict:
+        """Port of _on_refresh_clients (re-discover VIFs from the device)."""
+        if not self.manager:
+            raise SessionError(self.tr("not_connected"))
+        if self.vif_op_in_progress:
+            self.log("WARN", "vif_op_in_progress")
+            raise SessionError(self.tr("vif_op_in_progress"))
+        if self._lan_ip_active:
+            self.log("WARN", "lan_change_busy_op")
+            raise SessionError(self.tr("lan_change_busy_op"))
+        existing = self.manager.discover_existing_vifs()
+        self.vif_indices = existing
+        if existing:
+            self.next_vif_index = (
+                max(idx for indices in existing.values() for idx in indices) + 1
+            )
+        else:
+            self.next_vif_index = 0
+        self._restart_polling()
+        total = sum(len(v) for v in existing.values())
+        self.log("INFO", "clients_refreshed", count=total)
+        self.publish_state()
+        return {"vif_indices": {k: list(v) for k, v in existing.items()}}
+
+    # ------------------------------------------------------------------
+    # Virtual wired clients (ports _on_create_wired & friends)
+    # ------------------------------------------------------------------
+
+    def create_wired(self, count: int, vlan_text: str) -> Job:
+        return self.jobs.submit(
+            "create_wired", lambda job: self._job_create_wired(job, count, vlan_text)
+        )
+
+    def _job_create_wired(self, _job: Job, count: int, vlan_text: str) -> dict:
+        if not self.manager:
+            raise SessionError(self.tr("not_connected"))
+        if self._lan_ip_active:
+            self.log("WARN", "lan_change_busy_op")
+            raise SessionError(self.tr("lan_change_busy_op"))
+        vlan_id: int | None = None
+        text = (vlan_text or "").strip()
+        if text:
+            try:
+                parsed = int(text)
+            except ValueError:
+                parsed = -1
+            if not 1 <= parsed <= 4094:
+                self.log("WARN", "wired_vlan_invalid")
+                raise SessionError(self.tr("wired_vlan_invalid"))
+            vlan_id = parsed
+        with self._lock:
+            self.wired_op_in_progress = True
+        self.publish_state()
+        try:
+            ok, total = ops.run_create_wired(self.wired_manager, count, vlan_id, self.log)
+            self.log("INFO", "wired_created_done", ok=ok, total=total)
+        finally:
+            self.wired_op_in_progress = False
+            self.publish_state()
+        # Recovery condition: restore wan suppression when the batch left no
+        # residual wcl_* clients behind.
+        try:
+            if self.wired_manager is not None and not self.wired_manager.discover_existing():
+                self.wired_manager.restore_wan_if_ours()
+        except Exception:  # noqa: BLE001
+            self.log("WARN", "wired_probe_failed")
+        self._refresh_wired_locked()
+        self._start_wired_polling()
+        return {"ok": ok, "total": total}
+
+    def delete_wired(self, indices: list[int]) -> Job:
+        return self.jobs.submit(
+            "delete_wired", lambda job: self._job_delete_wired(job, indices)
+        )
+
+    def _job_delete_wired(self, _job: Job, indices: list[int]) -> dict:
+        if not self.manager or not self.wired_manager:
+            raise SessionError(self.tr("not_connected"))
+        if self._lan_ip_active:
+            self.log("WARN", "lan_change_busy_op")
+            raise SessionError(self.tr("lan_change_busy_op"))
+        with self._lock:
+            self.wired_op_in_progress = True
+        self.publish_state()
+        try:
+            ops.run_delete_wired(self.wired_manager, indices, self.log)
+        finally:
+            self.wired_op_in_progress = False
+            self.publish_state()
+        try:
+            if self.wired_manager is not None and not self.wired_manager.discover_existing():
+                self.wired_manager.restore_wan_if_ours()
+        except Exception:  # noqa: BLE001
+            self.log("WARN", "wired_probe_failed")
+        self._refresh_wired_locked()
+        return {"deleted": indices}
+
+    def delete_all_wired(self) -> Job:
+        return self.jobs.submit("delete_all_wired", self._job_delete_all_wired)
+
+    def _job_delete_all_wired(self, _job: Job) -> dict:
+        if not self.manager or not self.wired_manager:
+            raise SessionError(self.tr("not_connected"))
+        if self._lan_ip_active:
+            self.log("WARN", "lan_change_busy_op")
+            raise SessionError(self.tr("lan_change_busy_op"))
+        try:
+            indices = sorted(self.wired_manager.discover_existing())
+        except Exception:  # noqa: BLE001
+            self.log("WARN", "wired_probe_failed")
+            return {"deleted": []}
+        if not indices:
+            return {"deleted": []}
+        return self._job_delete_wired(None, indices)  # noqa: ARG003
+
+    def refresh_wired(self) -> dict:
+        if not self.wired_manager:
+            raise SessionError(self.tr("not_connected"))
+        return self._refresh_wired_locked()
+
+    def _refresh_wired_locked(self) -> dict:
+        assert self.wired_manager is not None
+        try:
+            existing = self.wired_manager.discover_existing()
+            statuses = self.wired_manager.get_client_statuses()
+        except Exception:  # noqa: BLE001 - degrade to keeping the current view
+            self.log("WARN", "wired_probe_failed")
+            return {"items": list(self._wired_statuses)}
+        self.publish_wired_statuses(statuses)
+        self.log("INFO", "wired_refreshed", count=len(existing))
+        return {"items": [_dc(s) for s in statuses]}
+
+    # ------------------------------------------------------------------
+    # Business simulation (download) helpers
+    # ------------------------------------------------------------------
+
+    def sim_targets(self, indices: list[int] | str) -> list[DownloadTarget]:
+        """Resolve wired clients to download targets.
+
+        ``"all"`` selects every virtual wired client; a list selects by
+        index. Targets without an IP are kept here — the runner counts
+        them as skipped (a client without a lease cannot bind a source).
+        """
+        if not self.manager or not self.wired_manager:
+            raise SessionError(self.tr("not_connected"))
+        statuses = self.wired_manager.get_client_statuses()
+        if indices != "all":
+            wanted = set(indices)
+            statuses = [s for s in statuses if s.index in wanted]
+        return [
+            DownloadTarget(s.index, f"wcl{s.index}", s.ip_address or "", s.macaddr or "")
+            for s in statuses
+        ]
+
+    # ------------------------------------------------------------------
+    # System (ports _refresh_system_info, fan, LAN IP, packages)
+    # ------------------------------------------------------------------
+
+    def get_system_info(self) -> dict:
+        manager = self.manager
+        if not manager:
+            raise SessionError(self.tr("not_connected"))
+        board: dict = {}
+        info: dict = {}
+        try:
+            data = manager.get_system_info()
+            board = data.get("board", {}) or {}
+            info = data.get("info", {}) or {}
+        except Exception:  # noqa: BLE001
+            pass
+        temperatures: dict = {}
+        try:
+            temperatures = manager.get_temperatures()
+        except Exception:  # noqa: BLE001
+            pass
+        fan_status: dict = {}
+        try:
+            fan_status = manager.get_fan_status()
+        except Exception:  # noqa: BLE001
+            pass
+        lan_ip = ""
+        try:
+            lan_ip = manager.get_interface_statuses().get("lan", {}).get("ip", "")
+        except Exception:  # noqa: BLE001
+            pass
+        return {
+            "board": board,
+            "info": info,
+            "temperatures": temperatures,
+            "fan": {
+                "visible": self._has_fan,
+                "mode": _fan_mode_of(fan_status),
+                "enable": fan_status.get("enable", 1),
+                "pwm": fan_status.get("pwm", 0),
+            },
+            "lan_ip": lan_ip,
+        }
+
+    def set_fan_mode(self, mode: str) -> dict:
+        if not self.manager:
+            raise SessionError(self.tr("not_connected"))
+        try:
+            ok = self.manager.set_fan_mode(mode)
+        except Exception as e:  # noqa: BLE001
+            self.log("ERROR", "fan_mode_failed")
+            raise SessionError(self.tr("fan_mode_failed")) from e
+        if ok:
+            self.log("INFO", "fan_mode_set", mode=mode)
+            return {"mode": mode}
+        self.log("ERROR", "fan_mode_failed")
+        raise SessionError(self.tr("fan_mode_failed"))
+
+    def apply_lan_ip(self, new_ip: str) -> Job:
+        """Port of _on_apply_lan_ip: validates synchronously, then jobs."""
+        if not self.manager:
+            raise SessionError(self.tr("not_connected"))
+        if (
+            self.captures
+            or self.vif_op_in_progress
+            or self.wired_op_in_progress
+            or (self.simulation is not None and self.simulation.running)
+        ):
+            self.log("WARN", "lan_ip_busy")
+            raise SessionError(self.tr("lan_ip_busy"))
+        try:
+            statuses = self.manager.get_interface_statuses()
+            current = statuses.get("lan", {}).get("ip", "")
+            validated = validate_lan_ip(new_ip, current)
+        except ValueError as e:
+            self.log("WARN", str(e))
+            raise SessionError(str(e)) from e
+
+        self._pending_lan_ip = validated
+        self._stop_polling()
+        self._stop_wired_polling()
+        self._lan_ip_active = True
+        self.publish_state()
+        job = self.jobs.submit("lan_ip", lambda j: self._job_lan_ip(j, validated))
+        self._lan_ip_job = job
+        return job
+
+    def _job_lan_ip(self, job: Job, new_ip: str) -> dict:
+        manager = self.manager
+        assert manager is not None
+        try:
+            wm, radios = ops.run_lan_ip_change(
+                manager,
+                self.host,
+                self.username,
+                self._password,
+                new_ip,
+                self.log,
+                cancelled=lambda: job.cancelled,
+            )
+        except ops.LanIpStageError as e:
+            self._lan_ip_active = False
+            self._lan_ip_job = None
+            self.disconnect()
+            if e.stage == "write":
+                self.log("ERROR", "lan_ip_write_error", error=e.detail)
+            else:
+                self.log("ERROR", "lan_ip_reconnect_error", ip=new_ip, error=e.detail)
+            raise SessionError(str(e.detail)) from e
+        self._lan_ip_active = False
+        self._lan_ip_job = None
+        self.log("INFO", "lan_ip_success", ip=new_ip)
+        self._on_connected(wm, radios, new_ip, self.username, self._password)
+        return {"ip": new_ip}
+
+    def install_packages(self, apk_paths: list[Path]) -> Job:
+        return self.jobs.submit(
+            "install_packages", lambda job: self._job_install_packages(job, apk_paths)
+        )
+
+    def _job_install_packages(self, _job: Job, apk_paths: list[Path]) -> dict:
+        if not self.manager:
+            raise SessionError(self.tr("not_connected"))
+        if self._lan_ip_active:
+            self.log("WARN", "lan_change_busy_op")
+            raise SessionError(self.tr("lan_change_busy_op"))
+        if not apk_paths:
+            self.log("WARN", "pkg_no_apks", path="")
+            raise SessionError(self.tr("pkg_no_apks", path=""))
+        ok = ops.run_install_packages(self.host, self.username, apk_paths, self.log)
+        if ok:
+            self.log("INFO", "pkg_install_ok")
+            return {"installed": [p.name for p in apk_paths]}
+        self.log("ERROR", "pkg_install_failed")
+        raise SessionError(self.tr("pkg_install_failed"))
+
+    # ------------------------------------------------------------------
+    # Capture (ports _on_start_capture / _on_stop_capture)
+    # ------------------------------------------------------------------
+
+    def capture_statuses(self) -> list[dict]:
+        out = []
+        for iface, run in self.captures.items():
+            out.append(
+                {
+                    "iface": iface,
+                    "state": getattr(run, "ui_state", "capturing"),
+                    "channel": run.channel,
+                    "bandwidth": run.bandwidth,
+                    "packets": getattr(run, "ui_packets", 0),
+                    "size_bytes": getattr(run, "ui_bytes", 0),
+                }
+            )
+        return out
+
+    def capture_start(self, save_dir: str, bands: dict) -> dict:
+        if self._lan_ip_active:
+            self.log("WARN", "lan_ip_busy")
+            raise SessionError(self.tr("lan_ip_busy"))
+        if self.captures:
+            self.log("WARN", "capture_in_progress")
+            raise SessionError(self.tr("capture_in_progress"))
+        host, username = self.host, self.username
+        if not self.manager:
+            raise SessionError(self.tr("not_connected"))
+        save_path = localfs.resolve_save_dir(save_dir)
+        save_path.mkdir(parents=True, exist_ok=True)
+        capture_mgr = CaptureManager(host, username)
+        ts = time.strftime("%y_%m_%d_%H_%M_%S")
+        ifaces: list[str] = []
+        if bands.get("2g"):
+            cfg = bands["2g"]
+            iface = "mon0"
+            path = str(save_path / f"capture_2g_{ts}.pcap")
+            self._spawn_capture(capture_mgr, iface, "phy0", cfg, path)
+            ifaces.append(iface)
+        if bands.get("5g"):
+            cfg = bands["5g"]
+            iface = "mon1"
+            path = str(save_path / f"capture_5g_{ts}.pcap")
+            self._spawn_capture(capture_mgr, iface, "phy1", cfg, path)
+            ifaces.append(iface)
+        self.publish_state()
+        return {"ifaces": ifaces, "save_dir": str(save_path)}
+
+    def _spawn_capture(
+        self, capture_mgr: CaptureManager, iface: str, phy: str, cfg: dict, path: str
+    ) -> None:
+        run = ops.CaptureRun(
+            capture_mgr,
+            iface,
+            phy,
+            int(cfg.get("channel", 1)),
+            str(cfg.get("bandwidth", "HT20")),
+            path,
+            self.log,
+            self._on_capture_stats,
+            self._on_capture_done,
+        )
+        run.ui_state = "capturing"  # type: ignore[attr-defined]
+        run.ui_packets = 0  # type: ignore[attr-defined]
+        run.ui_bytes = 0  # type: ignore[attr-defined]
+        self.captures[iface] = run
+        run.start()
+
+    def _on_capture_stats(self, iface: str, state: str, packets: int, size_bytes: int) -> None:
+        run = self.captures.get(iface)
+        if run is not None:
+            run.ui_state = state  # type: ignore[attr-defined]
+            run.ui_packets = packets  # type: ignore[attr-defined]
+            run.ui_bytes = size_bytes  # type: ignore[attr-defined]
+        self.events.publish(
+            {
+                "type": "capture-stats",
+                "iface": iface,
+                "state": state,
+                "packets": packets,
+                "size_bytes": size_bytes,
+            }
+        )
+
+    def _on_capture_done(self, iface: str) -> None:
+        self.captures.pop(iface, None)
+        self.publish_state()
+
+    def capture_stop(self, iface: str | None = None, stop_all: bool = False) -> dict:
+        stopped: list[str] = []
+        if stop_all:
+            for name, run in list(self.captures.items()):
+                run.cancel()
+                stopped.append(name)
+        elif iface and iface in self.captures:
+            self.captures[iface].cancel()
+            stopped.append(iface)
+        return {"stopped": stopped}
+
+    # ------------------------------------------------------------------
+    # Shutdown (ports closeEvent cleanup semantics)
+    # ------------------------------------------------------------------
+
+    def shutdown(self) -> None:
+        with self._lock:
+            if self._shutdown_done:
+                return
+            self._shutdown_done = True
+        # A LAN IP change may be in flight: cancel it first (the probe loop
+        # aborts within one attempt) and skip exit cleanup when the address
+        # being changed to makes the old manager unreachable.
+        lan_change_in_flight = self._lan_ip_active
+        if lan_change_in_flight and self._lan_ip_job is not None:
+            self._lan_ip_job.cancel()
+            for _ in range(100):
+                if self._lan_ip_job.state not in ("queued", "running"):
+                    break
+                time.sleep(0.1)
+        self._stop_polling()
+        self._stop_wired_polling()
+        for run in self.captures.values():
+            run.cancel()
+        self.captures.clear()
+        if self.simulation is not None:
+            try:
+                self.simulation.stop()
+            except Exception:  # noqa: BLE001
+                pass
+        # Exit cleanup covers both kinds of residuals: wireless VIFs and wired
+        # clients. A failing wired probe must never abort shutdown.
+        try:
+            wired_residuals = bool(
+                self.wired_manager and self.wired_manager.discover_existing()
+            )
+            marker_present = bool(self.wired_manager and self.wired_manager.has_wan_marker())
+        except Exception:  # noqa: BLE001
+            wired_residuals = False
+            marker_present = False
+        needs_cleanup = (
+            bool(self.manager and self.vif_indices) or wired_residuals or marker_present
+        )
+        if needs_cleanup and not lan_change_in_flight:
+            self.log("INFO", "cleanup_vifs")
+            try:
+                if self.manager:
+                    self.manager.cleanup_all_vifs()
+            except Exception:  # noqa: BLE001
+                pass
+            if self.wired_manager is not None:
+                try:
+                    self.wired_manager.cleanup_all()
+                except Exception:  # noqa: BLE001
+                    pass
+        elif needs_cleanup:
+            self.log("WARN", "cleanup_skipped_lan_change")
+
+
+def _dc(obj: Any) -> dict:
+    """Dataclass -> plain dict (snake_case fields as-is)."""
+    if hasattr(obj, "__dataclass_fields__"):
+        return {k: getattr(obj, k) for k in obj.__dataclass_fields__}
+    return dict(obj)
+
+
+def _fan_mode_of(status: dict) -> str:
+    """Derive the fan mode label from device state (desktop update_fan_status)."""
+    enable = status.get("enable", 1)
+    if enable == 1:
+        return "auto"
+    if enable == 2:
+        # PWM polarity on BPi-R3 Mini is inverted: pwm=0 -> full speed ("on")
+        return "on" if status.get("pwm", 0) == 0 else "off"
+    return "auto"

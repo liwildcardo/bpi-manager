@@ -1,6 +1,58 @@
 # BPi VIF Manager
 
-跨平台 GUI 工具，用于管理 Banana Pi BPI-R3 Mini 的无线虚拟客户端（VIF）。支持批量创建 VIF、关联指定 BSSID、DHCP 自动获取 IP、三层隔离和无线抓包。
+跨平台工具，用于管理 Banana Pi BPI-R3 Mini 的无线虚拟客户端（VIF）。支持批量创建 VIF、关联指定 BSSID、DHCP 自动获取 IP、三层隔离和无线抓包。
+
+本仓库现包含两个功能完全一致的前端：
+
+| 形态 | 入口 | 说明 |
+|------|------|------|
+| **Web 版（推荐）** | `bpi-vif-manager-web.exe`（桌面/任意非项目目录） | 双击即用：本机启动服务并自动打开浏览器，现代 Web 界面，中英双语 |
+| PySide6 桌面版（原有） | `uv run bpi-vif-manager` | Qt 桌面 GUI，功能与 Web 版一致 |
+
+## Web 版使用
+
+1. 双击 `bpi-vif-manager-web.exe`（桌面副本；无需安装 Python/Node，单文件 16MB）
+2. 默认浏览器自动打开 `http://127.0.0.1:8765`（端口被占自动 +1）
+3. 界面与桌面版一致：连接栏 + 系统信息 / 虚拟无线客户端 / 虚拟有线客户端 / 抓包 四个标签页 + 日志面板
+4. 点击右上角 **退出**：自动清理 BPi 上残留的 VIF / 虚拟有线客户端 / WAN 抑制标记后关闭（与桌面版关闭窗口的清理语义一致）
+
+命令行参数：`--port <n>` 指定端口、`--no-browser` 不自动开浏览器（服务端部署/调试用）。
+运行日志写入 `~/.bpi-vif-manager-web.log`；语言偏好与桌面版共用 `~/.bpi-vif-manager.json`。
+
+### 常见问题
+
+**双击 exe 后弹出「Microsoft Edge 未响应，因为现有实例正在以提升的权限运行。是否要用普通权限重启现有实例？」**
+
+这是浏览器单例进程的完整性级别不匹配提示：新启动的进程完整性低于（或高于）正在运行的浏览器
+实例，无法把页面请求交给它。对本工具而言，根因曾是**构建产物继承了构建环境的
+`Mandatory Label\Low Mandatory Level` 标签**——exe 以 Low 完整性运行时，向正常的（Medium）
+Edge 传递打开请求会被 Windows 拦截，于是 Edge 报“现有实例正在以提升的权限运行”（对 Low
+进程来说 Medium 确实更高）。
+
+- 已修复：交付的 exe 已在无标签目录（如桌面）中生成，以正常权限运行，不会再弹此框；
+- 若自行重新打包：务必用 `packaging\build_exe.py --out "$env:USERPROFILE\Desktop"`
+  输出到**项目目录之外**（项目树内的标签无法剥离），脚本会自动检查并提示；
+- 其他可能触发同款弹窗的环境问题：浏览器本身被设为“以管理员身份运行”——与本工具无关，
+  取消该设置即可；
+- 若浏览器仍无法自动打开，程序会弹窗显示访问地址，也可在 `~/.bpi-vif-manager-web.log` 查看。
+
+与桌面版的两处等价差异（浏览器环境所致）：
+- APK 安装改为**多选 .apk 文件上传**（桌面版为选择目录），安装流程相同（SSH 上传 /tmp → `apk add --no-network`）
+- 抓包保存路径支持文本输入与「浏览…」弹窗选目录（运行 exe 的 PC 上的路径），留空默认 `<工具目录>/captures` 并自动创建；输入相对路径时以工具文件夹为基准解析
+
+## 双击启动（免环境，随代码分发）
+
+适合把**源码目录**直接发给对方的场景：收件人电脑**无需安装 Python/Node，也无需联网**。
+
+1. 确认对方拿到的是**完整项目文件夹**（至少含 `启动.bat`、`runtime/`、`src/` 三者，需整体拷贝）
+2. 双击 `启动.bat` → 启动服务并自动打开浏览器（端口被占自动 +1，与 Web 版一致）
+3. 关闭命令行窗口即停止服务；**BPi 上的残留清理仍请用页面右上角「退出」**（与直接结束 exe 进程的语义相同）
+
+说明：
+- `runtime/` 内置便携版 Python 3.12 与全部运行时依赖，生成期预装——运行期零网络、零安装、零管理员权限
+- 刷新/重新生成 runtime（依赖升级时，开发机执行）：`.build-venv\Scripts\python.exe packaging\build_portable_runtime.py`
+- 支持参数透传：`启动.bat --no-browser --port 9000`
+- 系统要求：Windows 10/11 x64（自带 Edge）
 
 ## 硬件要求
 
@@ -70,6 +122,18 @@ ssh root@192.168.1.1 "sh /tmp/setup.sh"
 - 可选 VLAN ID（1–4094）：按 VLAN 打标分流，便于一根 trunk 线对接多台路由器
 - 状态表实时显示 MAC/VLAN/IP/状态（online / offline / disconnect，载波 + IP 双源判定）
 - 支持单个删除、全部删除、手动刷新与轮询间隔设置
+
+### 业务仿真（Tab 3 内模块，当前支持"大文件下载"）
+
+- 对勾选的一批（或全部）虚拟有线客户端**并行**发起限速大文件下载：每个下载进程在 BPi 上
+  绑定该客户端自己的 IP，流量真实经过被测路由器的对应通道
+- **单客户端限速**默认 1 Mbps（可调；`curl --limit-rate` 进程级限速）；下载数据直接丢弃
+  （/dev/null），不占 BPi 存储；只统计逐客户端的已下载流量与瞬时速度
+- **完整下载完单个文件 = 标记"下载成功"**，异常退出 = 失败，可随时一键停止
+- 默认下载链接为华为云镜像固定文件（24.8MB，限速 1Mbps 下约 3.3 分钟一轮），可手动输入任意 URL
+- 并发上限 200（超出排队，日志可见）；下载与统计经 **SSH** 执行，设备需开启 SSH 服务（dropbear）
+  并装有 curl——`firmware/` 已附带 curl 及依赖的离线 .apk（OpenWrt 25.12.1 aarch64），
+  由 `setup.sh` 一并安装，也可用"软件包安装"页面手动上传安装
 
 ### 客户端列表（Tab 2 左侧面板）
 
@@ -185,3 +249,44 @@ uv run pytest tests/ -v
 uv run ruff check src/ tests/
 uv run ruff format --check src/ tests/
 ```
+
+## 打包 Windows 可执行文件
+
+### Web 版（bpi-vif-manager-web.exe）
+
+前端 + 后端一体打包（PyInstaller 单文件、无控制台）：
+
+```powershell
+# 1. 构建前端（需 Node/pnpm；产物 webui/dist）
+cd webui; pnpm install; pnpm build; cd ..
+
+# 2. 集成前端产物并打包 exe（--out 输出到项目目录之外，避免低完整性标签）
+.build-venv\Scripts\python packaging\build_exe.py --out "$env:USERPROFILE\Desktop"
+```
+
+产物位于 `dist\bpi-vif-manager-web.exe`；带 `--out` 时同时复制到指定目录。**注意**：若项目
+树带有 `Mandatory Label\Low Mandatory Level`（沙箱残留），树内构建的 exe 会以低完整性运行
+（浏览器打不开、日志写不了），此时请使用 `--out` 输出到项目外的副本。运行时把临时文件解压
+到 exe 所在目录的 `_MEI*`（正常退出自动清理），与旧版 GUI 相同：无需管理员、不依赖 %TEMP%，
+exe 目录需可写。
+
+### 桌面版（bpi-vif-manager.exe）
+
+将应用打包为单个 exe,内置 Python 与 PySide6 运行时,目标机器**无需安装任何依赖**即可直接运行:
+
+```powershell
+# 构建虚拟环境(复用系统已装的 PySide6)并安装 PyInstaller
+python -m venv --system-site-packages .build-venv
+.build-venv\Scripts\python -m pip install pyinstaller
+
+# 打包为单文件免控制台 exe
+.build-venv\Scripts\python -m PyInstaller --noconfirm --clean --onefile --windowed `
+    --name bpi-vif-manager --runtime-tmpdir . --paths src src\bpi_vif_manager\main.py
+```
+
+产物位于 `dist\bpi-vif-manager.exe`。说明:
+
+- 单文件启动时把运行时解压到 **exe 所在目录**下的 `_MEI*` 文件夹(正常退出时自动清理),首次启动约需数秒;
+- 解压不使用系统 `%TEMP%`,因此**普通双击即可运行、无需管理员**——即使系统临时目录被安全策略限制(企业管控/安全软件/沙箱)也不受影响。相应代价:exe 所在目录需可写,请勿放在只读位置(如 `Program Files`),放普通文件夹或 U 盘即可;
+- exe 未签名,首次从网络下载后 Windows SmartScreen 可能弹出"已保护你的电脑",选择"仍要运行"即可;
+- 语言偏好等配置保存在用户主目录 `~/.bpi-vif-manager.json`,与安装位置无关。

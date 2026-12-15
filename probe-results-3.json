@@ -1,0 +1,1030 @@
+[
+ {
+  "site": "北大镜像",
+  "url": "https://mirrors.pku.edu.cn/ubuntu-releases/22.04/ubuntu-22.04.5-live-server-amd64.iso",
+  "status": 206,
+  "final_url": "https://mirrors.pku.edu.cn/ubuntu-releases/22.04/ubuntu-22.04.5-live-server-amd64.iso",
+  "size": 2136926208,
+  "elapsed_ms": 500
+ },
+ {
+  "site": "中科院镜像",
+  "url": "https://mirror.iscas.ac.cn/ubuntu-releases/22.04/ubuntu-22.04.5-live-server-amd64.iso",
+  "status": 206,
+  "final_url": "https://mirror.iscas.ac.cn/ubuntu-releases/22.04/ubuntu-22.04.5-live-server-amd64.iso",
+  "size": 2136926208,
+  "elapsed_ms": 344
+ },
+ {
+  "site": "华为云镜像",
+  "url": "https://mirrors.huaweicloud.com/alpine/v3.20/releases/x86_64/netboot-3.20.10/modloop-virt",
+  "status": 206,
+  "final_url": "https://mirrors.huaweicloud.com/alpine/v3.20/releases/x86_64/netboot-3.20.10/modloop-virt",
+  "size": 20385792,
+  "elapsed_ms": 625
+ },
+ {
+  "site": "华为云镜像",
+  "url": "https://mirrors.huaweicloud.com/alpine/v3.20/releases/x86_64/netboot-3.20.10/modloop-lts",
+  "status": 206,
+  "final_url": "https://mirrors.huaweicloud.com/alpine/v3.20/releases/x86_64/netboot-3.20.10/modloop-lts",
+  "size": 146665472,
+  "elapsed_ms": 625
+ },
+ {
+  "site": "西交镜像",
+  "url": "https://mirrors.xjtu.edu.cn/ubuntu-releases/22.04/ubuntu-22.04.5-live-server-amd64.iso",
+  "status": 206,
+  "final_url": "https://mirrors.xjtu.edu.cn/ubuntu-releases/22.04/ubuntu-22.04.5-live-server-amd64.iso",
+  "size": 2136926208,
+  "elapsed_ms": 359
+ },
+ {
+  "site": "华中科大镜像",
+  "url": "https://mirrors.hust.edu.cn/ubuntu-releases/22.04/ubuntu-22.04.5-live-server-amd64.iso",
+  "status": 206,
+  "final_url": "https://mirrors.hust.edu.cn/ubuntu-releases/22.04/ubuntu-22.04.5-live-server-amd64.iso",
+  "size": 2136926208,
+  "elapsed_ms": 375
+ },
+ {
+  "site": "哈工大镜像",
+  "url": "https://mirrors.hit.edu.cn/ubuntu-releases/22.04/ubuntu-22.04.5-live-server-amd64.iso",
+  "status": 206,
+  "final_url": "https://mirrors.hit.edu.cn/ubuntu-releases/22.04/ubuntu-22.04.5-live-server-amd64.iso",
+  "size": 2136926208,
+  "elapsed_ms": 437
+ },
+ {
+  "site": "Python官网",
+  "url": "https://www.python.org/ftp/python/3.12.8/python-3.12.8-amd64.exe",
+  "status": 206,
+  "final_url": "https://www.python.org/ftp/python/3.12.8/python-3.12.8-amd64.exe",
+  "size": 27043760,
+  "elapsed_ms": 327
+ },
+ {
+  "site": "浙大镜像",
+  "url": "https://mirrors.zju.edu.cn/ubuntu-releases/22.04/ubuntu-22.04.5-live-server-amd64.iso",
+  "status": 206,
+  "final_url": "https://mirrors.zju.edu.cn/ubuntu-releases/22.04/ubuntu-22.04.5-live-server-amd64.iso",
+  "size": 2136926208,
+  "elapsed_ms": 905
+ },
+ {
+  "site": "Sysinternals",
+  "url": "https://download.sysinternals.com/files/SysinternalsSuite.zip",
+  "status": 206,
+  "final_url": "https://download.sysinternals.com/files/SysinternalsSuite.zip",
+  "size": 374682911,
+  "elapsed_ms": 655
+ },
+ {
+  "site": "Node.js官网",
+  "url": "https://nodejs.org/dist/v22.14.0/node-v22.14.0-win-x64.zip",
+  "status": 206,
+  "final_url": "https://nodejs.org/dist/v22.14.0/node-v22.14.0-win-x64.zip",
+  "size": 34906389,
+  "elapsed_ms": 797
+ },
+ {
+  "site": "PostgreSQL官网",
+  "url": "https://ftp.postgresql.org/pub/source/v16.4/postgresql-16.4.tar.bz2",
+  "status": 206,
+  "final_url": "https://ftp.postgresql.org/pub/source/v16.4/postgresql-16.4.tar.bz2",
+  "size": 24765786,
+  "elapsed_ms": 327
+ },
+ {
+  "site": "Node.js官网",
+  "url": "https://nodejs.org/dist/v22.14.0/node-v22.14.0-linux-x64.tar.xz",
+  "status": 206,
+  "final_url": "https://nodejs.org/dist/v22.14.0/node-v22.14.0-linux-x64.tar.xz",
+  "size": 29893360,
+  "elapsed_ms": 859
+ },
+ {
+  "site": "Go官网",
+  "url": "https://go.dev/dl/go1.23.4.linux-amd64.tar.gz",
+  "status": 206,
+  "final_url": "https://dl.google.com/go/go1.23.4.linux-amd64.tar.gz",
+  "size": 73645095,
+  "elapsed_ms": 875
+ },
+ {
+  "site": "Go官网",
+  "url": "https://go.dev/dl/go1.23.4.windows-amd64.zip",
+  "status": 206,
+  "final_url": "https://dl.google.com/go/go1.23.4.windows-amd64.zip",
+  "size": 81942945,
+  "elapsed_ms": 1077
+ },
+ {
+  "site": "Redis官网",
+  "url": "https://download.redis.io/releases/redis-7.2.5.tar.gz",
+  "status": 206,
+  "final_url": "https://download.redis.io/releases/redis-7.2.5.tar.gz",
+  "size": 3386454,
+  "elapsed_ms": 905
+ },
+ {
+  "site": "Elastic官网",
+  "url": "https://artifacts.elastic.co/downloads/elasticsearch/elasticsearch-8.15.3-windows-x86_64.zip",
+  "status": 206,
+  "final_url": "https://artifacts.elastic.co/downloads/elasticsearch/elasticsearch-8.15.3-windows-x86_64.zip",
+  "size": 450718090,
+  "elapsed_ms": 1890
+ },
+ {
+  "site": "Apache归档",
+  "url": "https://archive.apache.org/dist/maven/maven-3/3.9.9/binaries/apache-maven-3.9.9-bin.zip",
+  "status": 206,
+  "final_url": "https://archive.apache.org/dist/maven/maven-3/3.9.9/binaries/apache-maven-3.9.9-bin.zip",
+  "size": 9202456,
+  "elapsed_ms": 2547
+ },
+ {
+  "site": "npmmirror二进制",
+  "url": "https://registry.npmmirror.com/-/binary/node/v22.14.0/node-v22.14.0-win-x64.zip",
+  "status": 206,
+  "final_url": "https://cdn.npmmirror.com/binaries/node/v22.14.0/node-v22.14.0-win-x64.zip",
+  "size": 34906389,
+  "elapsed_ms": 437
+ },
+ {
+  "site": "npmmirror二进制",
+  "url": "https://registry.npmmirror.com/-/binary/node/v20.18.1/node-v20.18.1-linux-x64.tar.xz",
+  "status": 206,
+  "final_url": "https://cdn.npmmirror.com/binaries/node/v20.18.1/node-v20.18.1-linux-x64.tar.xz",
+  "size": 25792116,
+  "elapsed_ms": 390
+ },
+ {
+  "site": "npmmirror二进制",
+  "url": "https://registry.npmmirror.com/-/binary/electron/33.2.1/electron-v33.2.1-win32-x64.zip",
+  "status": 206,
+  "final_url": "https://cdn.npmmirror.com/binaries/electron/33.2.1/electron-v33.2.1-win32-x64.zip",
+  "size": 115019899,
+  "elapsed_ms": 421
+ },
+ {
+  "site": "Alpine官网",
+  "url": "https://dl-cdn.alpinelinux.org/alpine/v3.20/releases/x86_64/alpine-standard-3.20.10-x86_64.iso",
+  "status": 206,
+  "final_url": "https://dl-cdn.alpinelinux.org/alpine/v3.20/releases/x86_64/alpine-standard-3.20.10-x86_64.iso",
+  "size": 203423744,
+  "elapsed_ms": 296
+ },
+ {
+  "site": "Apache归档",
+  "url": "https://archive.apache.org/dist/tomcat/tomcat-9/v9.0.97/bin/apache-tomcat-9.0.97.tar.gz",
+  "status": 206,
+  "final_url": "https://archive.apache.org/dist/tomcat/tomcat-9/v9.0.97/bin/apache-tomcat-9.0.97.tar.gz",
+  "size": 12749071,
+  "elapsed_ms": 3203
+ },
+ {
+  "site": "kernel.org",
+  "url": "https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.12.9.tar.xz",
+  "status": 206,
+  "final_url": "https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.12.9.tar.xz",
+  "size": 147988468,
+  "elapsed_ms": 405
+ },
+ {
+  "site": "kernel.org",
+  "url": "https://cdn.kernel.org/pub/linux/kernel/v5.x/linux-5.15.166.tar.xz",
+  "status": 206,
+  "final_url": "https://cdn.kernel.org/pub/linux/kernel/v5.x/linux-5.15.166.tar.xz",
+  "size": 126683128,
+  "elapsed_ms": 359
+ },
+ {
+  "site": "Mozilla归档",
+  "url": "https://archive.mozilla.org/pub/thunderbird/releases/128.5.0esr/win64/en-US/Thunderbird%20Setup%20128.5.0esr.exe",
+  "status": 206,
+  "final_url": "https://archive.mozilla.org/pub/thunderbird/releases/128.5.0esr/win64/en-US/Thunderbird%20Setup%20128.5.0esr.exe",
+  "size": 66536512,
+  "elapsed_ms": 328
+ },
+ {
+  "site": "Mozilla归档",
+  "url": "https://archive.mozilla.org/pub/firefox/releases/133.0/linux-x86_64/en-US/firefox-133.0.tar.bz2",
+  "status": 206,
+  "final_url": "https://archive.mozilla.org/pub/firefox/releases/133.0/linux-x86_64/en-US/firefox-133.0.tar.bz2",
+  "size": 89436257,
+  "elapsed_ms": 328
+ },
+ {
+  "site": "Ubuntu官网",
+  "url": "https://releases.ubuntu.com/22.04.5/ubuntu-22.04.5-live-server-amd64.iso",
+  "status": 206,
+  "final_url": "https://releases.ubuntu.com/22.04.5/ubuntu-22.04.5-live-server-amd64.iso",
+  "size": 2136926208,
+  "elapsed_ms": 2000
+ },
+ {
+  "site": "CMake官网",
+  "url": "https://cmake.org/files/v3.30/cmake-3.30.5-windows-x86_64.zip",
+  "status": 206,
+  "final_url": "https://cmake.org/files/v3.30/cmake-3.30.5-windows-x86_64.zip",
+  "size": 45417243,
+  "elapsed_ms": 4969
+ },
+ {
+  "site": "kernel.org额外",
+  "url": "https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.6.69.tar.xz",
+  "status": 206,
+  "final_url": "https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.6.69.tar.xz",
+  "size": 140462484,
+  "elapsed_ms": 360
+ },
+ {
+  "site": "Apache归档",
+  "url": "https://archive.apache.org/dist/httpd/httpd-2.4.62.tar.bz2",
+  "status": 206,
+  "final_url": "https://archive.apache.org/dist/httpd/httpd-2.4.62.tar.bz2",
+  "size": 7521661,
+  "elapsed_ms": 5250
+ },
+ {
+  "site": "curl官网",
+  "url": "https://curl.se/download/curl-8.11.1.tar.gz",
+  "status": 206,
+  "final_url": "https://curl.se/download/curl-8.11.1.tar.gz",
+  "size": 4169067,
+  "elapsed_ms": 312
+ },
+ {
+  "site": "Krita",
+  "url": "https://download.kde.org/stable/krita/5.2.6/krita-5.2.6-x86_64.appimage",
+  "status": 206,
+  "final_url": "https://kde.cs.nycu.edu.tw/ftp/Attic/krita/5.2.6/krita-5.2.6-x86_64.appimage",
+  "size": 367121600,
+  "elapsed_ms": 4828
+ },
+ {
+  "site": "Rust官网",
+  "url": "https://static.rust-lang.org/dist/rust-1.83.0-x86_64-pc-windows-msvc.tar.xz",
+  "status": 206,
+  "final_url": "https://static.rust-lang.org/dist/rust-1.83.0-x86_64-pc-windows-msvc.tar.xz",
+  "size": 161697600,
+  "elapsed_ms": 6170
+ },
+ {
+  "site": "nginx官网",
+  "url": "https://nginx.org/download/nginx-1.26.2.tar.gz",
+  "status": 206,
+  "final_url": "https://nginx.org/download/nginx-1.26.2.tar.gz",
+  "size": 1244789,
+  "elapsed_ms": 1577
+ },
+ {
+  "site": "Python官网",
+  "url": "https://www.python.org/ftp/python/3.10.11/python-3.10.11-amd64.exe",
+  "status": 206,
+  "final_url": "https://www.python.org/ftp/python/3.10.11/python-3.10.11-amd64.exe",
+  "size": 29037240,
+  "elapsed_ms": 312
+ },
+ {
+  "site": "sqlite官网",
+  "url": "https://sqlite.org/2024/sqlite-amalgamation-3470100.zip",
+  "status": 206,
+  "final_url": "https://sqlite.org/2024/sqlite-amalgamation-3470100.zip",
+  "size": 2811435,
+  "elapsed_ms": 3093
+ },
+ {
+  "site": "Elastic官网",
+  "url": "https://artifacts.elastic.co/downloads/elasticsearch/elasticsearch-8.15.3-linux-x86_64.tar.gz",
+  "status": 206,
+  "final_url": "https://artifacts.elastic.co/downloads/elasticsearch/elasticsearch-8.15.3-linux-x86_64.tar.gz",
+  "size": 608946346,
+  "elapsed_ms": 2750
+ },
+ {
+  "site": "Git官网",
+  "url": "https://github.com/git-for-windows/git/releases/download/v2.47.1.windows.1/Git-2.47.1-64-bit.exe",
+  "status": 206,
+  "final_url": "https://release-assets.githubusercontent.com/github-production-release-asset/23216272/67e30882-badc-4f28-a242-90f27d9ed99d?sp=r&sv=2018-11-09&sr=b&spr=https&se=2026-11-13T07%3A07%3A10Z&rscd=attachment%3B+filename%3DGit-2.47.1-64-bit.exe&rsct=application%2Foctet-stream&skoid=96c2d410-5711-43a1-aedd-ab1947aa7ab0&sktid=398a6654-997b-47e9-b12b-9515b896b4de&skt=2026-11-13T06%3A06%3A23Z&ske=2026-11-13T07%3A07%3A10Z&sks=b&skv=2018-11-09&sig=Kp1eITrv2wOFwd0K38r8oJifv%2FQOm1FskDJJQFSoTnI%3D&jwt=eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9.eyJpc3MiOiJnaXRodWIuY29tIiwiYXVkIjoicmVsZWFzZS1hc3NldHMuZ2l0aHVidXNlcmNvbnRlbnQuY29tIiwia2V5Ijoia2V5MSIsImV4cCI6MTc5NDU1MzE2NywibmJmIjoxNzk0NTUxMzY3LCJwYXRoIjoicmVsZWFzZWFzc2V0cHJvZHVjdGlvbi5ibG9iLmNvcmUud2luZG93cy5uZXQifQ.FK4uw4guHjjJVJ3y5yksH9kqdlsvhj1VR6OPUkQzt3Y&response-content-disposition=attachment%3B%20filename%3DGit-2.47.1-64-bit.exe&response-content-type=application%2Foctet-stream",
+  "size": 69109976,
+  "elapsed_ms": 8155
+ },
+ {
+  "site": "Apache归档",
+  "url": "https://archive.apache.org/dist/spark/spark-3.5.3/spark-3.5.3-bin-hadoop3.tgz",
+  "status": 206,
+  "final_url": "https://archive.apache.org/dist/spark/spark-3.5.3/spark-3.5.3-bin-hadoop3.tgz",
+  "size": 400864419,
+  "elapsed_ms": 3812
+ },
+ {
+  "site": "PostgreSQL官网",
+  "url": "https://ftp.postgresql.org/pub/source/v17.0/postgresql-17.0.tar.bz2",
+  "status": 206,
+  "final_url": "https://ftp.postgresql.org/pub/source/v17.0/postgresql-17.0.tar.bz2",
+  "size": 21419388,
+  "elapsed_ms": 359
+ },
+ {
+  "site": "Rust官网",
+  "url": "https://static.rust-lang.org/dist/rust-1.82.0-x86_64-pc-windows-msvc.tar.xz",
+  "status": 206,
+  "final_url": "https://static.rust-lang.org/dist/rust-1.82.0-x86_64-pc-windows-msvc.tar.xz",
+  "size": 160280284,
+  "elapsed_ms": 515
+ },
+ {
+  "site": "kernel.org",
+  "url": "https://cdn.kernel.org/pub/linux/kernel/v4.x/linux-4.19.324.tar.xz",
+  "status": 206,
+  "final_url": "https://cdn.kernel.org/pub/linux/kernel/v4.x/linux-4.19.324.tar.xz",
+  "size": 106789616,
+  "elapsed_ms": 375
+ },
+ {
+  "site": "Mozilla归档",
+  "url": "https://archive.mozilla.org/pub/firefox/releases/128.0esr/linux-x86_64/en-US/firefox-128.0esr.tar.bz2",
+  "status": 206,
+  "final_url": "https://archive.mozilla.org/pub/firefox/releases/128.0esr/linux-x86_64/en-US/firefox-128.0esr.tar.bz2",
+  "size": 86549393,
+  "elapsed_ms": 312
+ },
+ {
+  "site": "Python官网",
+  "url": "https://www.python.org/ftp/python/3.13.1/python-3.13.1-amd64.exe",
+  "status": 206,
+  "final_url": "https://www.python.org/ftp/python/3.13.1/python-3.13.1-amd64.exe",
+  "size": 28688288,
+  "elapsed_ms": 344
+ },
+ {
+  "site": "Apache归档",
+  "url": "https://archive.apache.org/dist/kafka/3.8.0/kafka_2.13-3.8.0.tgz",
+  "status": 206,
+  "final_url": "https://archive.apache.org/dist/kafka/3.8.0/kafka_2.13-3.8.0.tgz",
+  "size": 120735482,
+  "elapsed_ms": 4750
+ },
+ {
+  "site": "HandBrake",
+  "url": "https://github.com/HandBrake/HandBrake/releases/download/1.8.2/HandBrakeCLI-1.8.2-win-x86_64.zip",
+  "status": 206,
+  "final_url": "https://release-assets.githubusercontent.com/github-production-release-asset/41215835/bf560c56-de23-4d3c-8206-e1f3d2ea6e86?sp=r&sv=2018-11-09&sr=b&spr=https&se=2026-11-13T07%3A06%3A36Z&rscd=attachment%3B+filename%3DHandBrakeCLI-1.8.2-win-x86_64.zip&rsct=application%2Foctet-stream&skoid=96c2d410-5711-43a1-aedd-ab1947aa7ab0&sktid=398a6654-997b-47e9-b12b-9515b896b4de&skt=2026-11-13T06%3A05%3A57Z&ske=2026-11-13T07%3A06%3A36Z&sks=b&skv=2018-11-09&sig=c1lcx40LRNM4qA4a%2BtjKcmxzOYx2l3nEUpNE%2FTZiP%2FY%3D&jwt=eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9.eyJpc3MiOiJnaXRodWIuY29tIiwiYXVkIjoicmVsZWFzZS1hc3NldHMuZ2l0aHVidXNlcmNvbnRlbnQuY29tIiwia2V5Ijoia2V5MSIsImV4cCI6MTc5NDU1MzE2OCwibmJmIjoxNzk0NTUxMzY4LCJwYXRoIjoicmVsZWFzZWFzc2V0cHJvZHVjdGlvbi5ibG9iLmNvcmUud2luZG93cy5uZXQifQ.pn4QSzVuyQk49tee3gxk8lbc70B8F5PxUpK2npw1vYM&response-content-disposition=attachment%3B%20filename%3DHandBrakeCLI-1.8.2-win-x86_64.zip&response-content-type=application%2Foctet-stream",
+  "size": 22512993,
+  "elapsed_ms": 9234
+ },
+ {
+  "site": "Node.js官网",
+  "url": "https://nodejs.org/dist/v20.18.0/node-v20.18.0-linux-x64.tar.xz",
+  "status": 206,
+  "final_url": "https://nodejs.org/dist/v20.18.0/node-v20.18.0-linux-x64.tar.xz",
+  "size": 25738964,
+  "elapsed_ms": 1046
+ },
+ {
+  "site": "curl官网",
+  "url": "https://curl.se/download/curl-8.10.1.tar.gz",
+  "status": 206,
+  "final_url": "https://curl.se/download/curl-8.10.1.tar.gz",
+  "size": 4129962,
+  "elapsed_ms": 359
+ },
+ {
+  "site": "Go官网",
+  "url": "https://go.dev/dl/go1.22.9.linux-amd64.tar.gz",
+  "status": 206,
+  "final_url": "https://dl.google.com/go/go1.22.9.linux-amd64.tar.gz",
+  "size": 68990595,
+  "elapsed_ms": 1875
+ },
+ {
+  "site": "SQLite官网",
+  "url": "https://sqlite.org/2024/sqlite-tools-linux-x64-3470100.zip",
+  "status": 206,
+  "final_url": "https://sqlite.org/2024/sqlite-tools-linux-x64-3470100.zip",
+  "size": 3448325,
+  "elapsed_ms": 1453
+ },
+ {
+  "site": "Redis官网",
+  "url": "https://download.redis.io/releases/redis-7.0.15.tar.gz",
+  "status": 206,
+  "final_url": "https://download.redis.io/releases/redis-7.0.15.tar.gz",
+  "size": 2994329,
+  "elapsed_ms": 844
+ },
+ {
+  "site": "nginx官网",
+  "url": "https://nginx.org/download/nginx-1.24.0.tar.gz",
+  "status": 206,
+  "final_url": "https://nginx.org/download/nginx-1.24.0.tar.gz",
+  "size": 1112471,
+  "elapsed_ms": 1342
+ },
+ {
+  "site": "Sysinternals",
+  "url": "https://download.sysinternals.com/files/Autoruns.zip",
+  "status": 206,
+  "final_url": "https://download.sysinternals.com/files/Autoruns.zip",
+  "size": 3183752,
+  "elapsed_ms": 577
+ },
+ {
+  "site": "busybox官网",
+  "url": "https://busybox.net/downloads/busybox-1.35.0.tar.bz2",
+  "status": 206,
+  "final_url": "https://busybox.net/downloads/busybox-1.35.0.tar.bz2",
+  "size": 2480624,
+  "elapsed_ms": 1734
+ },
+ {
+  "site": "Apache归档",
+  "url": "https://archive.apache.org/dist/ant/binaries/apache-ant-1.10.14-bin.tar.gz",
+  "status": 206,
+  "final_url": "https://archive.apache.org/dist/ant/binaries/apache-ant-1.10.14-bin.tar.gz",
+  "size": 6903114,
+  "elapsed_ms": 3000
+ },
+ {
+  "site": "Elastic官网",
+  "url": "https://artifacts.elastic.co/downloads/elasticsearch/elasticsearch-7.17.24-linux-x86_64.tar.gz",
+  "status": 206,
+  "final_url": "https://artifacts.elastic.co/downloads/elasticsearch/elasticsearch-7.17.24-linux-x86_64.tar.gz",
+  "size": 325490239,
+  "elapsed_ms": 2109
+ },
+ {
+  "site": "Gradle官网",
+  "url": "https://services.gradle.org/distributions/gradle-8.9-bin.zip",
+  "status": 206,
+  "final_url": "https://release-assets.githubusercontent.com/github-production-release-asset/696192900/5e4f6e5d-ac37-408e-81e5-1ab67320ad64?sp=r&sv=2018-11-09&sr=b&spr=https&se=2026-11-13T07%3A04%3A07Z&rscd=attachment%3B+filename%3Dgradle-8.9-bin.zip&rsct=application%2Foctet-stream&skoid=96c2d410-5711-43a1-aedd-ab1947aa7ab0&sktid=398a6654-997b-47e9-b12b-9515b896b4de&skt=2026-11-13T06%3A04%3A03Z&ske=2026-11-13T07%3A04%3A07Z&sks=b&skv=2018-11-09&sig=fcl%2FSadoW9rK358ctWWGOmRpdDDLJs2YY38tVv01FR4%3D&jwt=eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9.eyJpc3MiOiJnaXRodWIuY29tIiwiYXVkIjoicmVsZWFzZS1hc3NldHMuZ2l0aHVidXNlcmNvbnRlbnQuY29tIiwia2V5Ijoia2V5MSIsImV4cCI6MTc5NDU1NDk3MSwibmJmIjoxNzk0NTUxMzcxLCJwYXRoIjoicmVsZWFzZWFzc2V0cHJvZHVjdGlvbi5ibG9iLmNvcmUud2luZG93cy5uZXQifQ._xASH2Utt9_TueL60ULaWi0MlWlTGgJt_vvKQ7leClY&response-content-disposition=attachment%3B%20filename%3Dgradle-8.9-bin.zip&response-content-type=application%2Foctet-stream",
+  "size": 136114148,
+  "elapsed_ms": 3343
+ },
+ {
+  "site": "Sysinternals",
+  "url": "https://download.sysinternals.com/files/ProcessExplorer.zip",
+  "status": 206,
+  "final_url": "https://download.sysinternals.com/files/ProcessExplorer.zip",
+  "size": 3871135,
+  "elapsed_ms": 2483
+ },
+ {
+  "site": "Apache归档",
+  "url": "https://archive.apache.org/dist/hadoop/common/hadoop-3.4.1/hadoop-3.4.1.tar.gz",
+  "status": 206,
+  "final_url": "https://archive.apache.org/dist/hadoop/common/hadoop-3.4.1/hadoop-3.4.1.tar.gz",
+  "size": 974002355,
+  "elapsed_ms": 4562
+ },
+ {
+  "site": "CMake官网",
+  "url": "https://cmake.org/files/v3.29/cmake-3.29.3-linux-x86_64.tar.gz",
+  "status": 206,
+  "final_url": "https://cmake.org/files/v3.29/cmake-3.29.3-linux-x86_64.tar.gz",
+  "size": 53241119,
+  "elapsed_ms": 6079
+ },
+ {
+  "site": "busybox官网",
+  "url": "https://busybox.net/downloads/busybox-1.36.1.tar.bz2",
+  "status": 206,
+  "final_url": "https://busybox.net/downloads/busybox-1.36.1.tar.bz2",
+  "size": 2525473,
+  "elapsed_ms": 11969
+ },
+ {
+  "site": "Rocky官网",
+  "url": "https://download.rockylinux.org/pub/rocky/9/isos/x86_64/Rocky-9-latest-x86_64-minimal.iso",
+  "status": 206,
+  "final_url": "https://download.rockylinux.org/pub/rocky/9/isos/x86_64/Rocky-9-latest-x86_64-minimal.iso",
+  "size": 2755067904,
+  "elapsed_ms": 937,
+  "phase": "B-listing"
+ },
+ {
+  "site": "Rocky官网",
+  "url": "https://download.rockylinux.org/pub/rocky/9/isos/x86_64/Rocky-9-latest-x86_64-boot.iso",
+  "status": 206,
+  "final_url": "https://download.rockylinux.org/pub/rocky/9/isos/x86_64/Rocky-9-latest-x86_64-boot.iso",
+  "size": 1480048640,
+  "elapsed_ms": 969,
+  "phase": "B-listing"
+ },
+ {
+  "site": "Rocky官网",
+  "url": "https://download.rockylinux.org/pub/rocky/9/isos/x86_64/Rocky-9.8-x86_64-boot.iso",
+  "status": 206,
+  "final_url": "https://download.rockylinux.org/pub/rocky/9/isos/x86_64/Rocky-9.8-x86_64-boot.iso",
+  "size": 1480048640,
+  "elapsed_ms": 1219,
+  "phase": "B-listing"
+ },
+ {
+  "site": "VLC官网",
+  "url": "https://download.videolan.org/vlc/3.0.21/win64/vlc-3.0.21-win64.7z",
+  "status": 206,
+  "final_url": "https://download.videolan.org/vlc/3.0.21/win64/vlc-3.0.21-win64.7z",
+  "size": 38914921,
+  "elapsed_ms": 1812,
+  "phase": "B-listing"
+ },
+ {
+  "site": "VLC官网",
+  "url": "https://download.videolan.org/vlc/3.0.21/win64/vlc-3.0.21-win64.zip",
+  "status": 206,
+  "final_url": "https://download.videolan.org/vlc/3.0.21/win64/vlc-3.0.21-win64.zip",
+  "size": 77665682,
+  "elapsed_ms": 2327,
+  "phase": "B-listing"
+ },
+ {
+  "site": "Fedora官网",
+  "url": "https://download.fedoraproject.org/pub/fedora/linux/releases/41/Workstation/x86_64/iso/Fedora-Workstation-Live-x86_64-41-1.4.iso",
+  "status": 206,
+  "final_url": "https://mirror.telepoint.bg/fedora/releases/41/Workstation/x86_64/iso/Fedora-Workstation-Live-x86_64-41-1.4.iso",
+  "size": 2458187776,
+  "elapsed_ms": 3000,
+  "phase": "B-listing"
+ },
+ {
+  "site": "VLC官网",
+  "url": "https://download.videolan.org/vlc/3.0.21/win64/vlc-3.0.21-win64-debugsym.7z",
+  "status": 206,
+  "final_url": "https://download.videolan.org/vlc/3.0.21/win64/vlc-3.0.21-win64-debugsym.7z",
+  "size": 77292240,
+  "elapsed_ms": 5046,
+  "phase": "B-listing"
+ },
+ {
+  "site": "Anaconda",
+  "url": "https://repo.anaconda.com/miniconda/Miniconda3-latest-Windows-x86_64.exe",
+  "status": 206,
+  "final_url": "https://repo.anaconda.com/miniconda/Miniconda3-latest-Windows-x86_64.exe",
+  "size": 162500512,
+  "elapsed_ms": 984,
+  "phase": "C-new"
+ },
+ {
+  "site": "dotNET官网",
+  "url": "https://builds.dotnet.microsoft.com/dotnet/Sdk/8.0.404/dotnet-sdk-8.0.404-win-x64.zip",
+  "status": 206,
+  "final_url": "https://builds.dotnet.microsoft.com/dotnet/Sdk/8.0.404/dotnet-sdk-8.0.404-win-x64.zip",
+  "size": 281358929,
+  "elapsed_ms": 1203,
+  "phase": "C-new"
+ },
+ {
+  "site": "dotNET官网",
+  "url": "https://builds.dotnet.microsoft.com/dotnet/Runtime/8.0.11/dotnet-runtime-8.0.11-win-x64.zip",
+  "status": 206,
+  "final_url": "https://builds.dotnet.microsoft.com/dotnet/Runtime/8.0.11/dotnet-runtime-8.0.11-win-x64.zip",
+  "size": 33336506,
+  "elapsed_ms": 1828,
+  "phase": "C-new"
+ },
+ {
+  "site": "Anaconda",
+  "url": "https://repo.anaconda.com/archive/Anaconda3-2024.10-1-Windows-x86_64.exe",
+  "status": 206,
+  "final_url": "https://repo.anaconda.com/archive/Anaconda3-2024.10-1-Windows-x86_64.exe",
+  "size": 996695888,
+  "elapsed_ms": 2000,
+  "phase": "C-new"
+ },
+ {
+  "site": "ffmpeg构建站",
+  "url": "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip",
+  "status": 206,
+  "final_url": "https://www.gyan.dev/ffmpeg/builds/packages/ffmpeg-9.0.2-essentials_build.zip",
+  "size": 114768076,
+  "elapsed_ms": 2234,
+  "phase": "C-new"
+ },
+ {
+  "site": "R语言官网",
+  "url": "https://cran.r-project.org/src/base/R-4/R-4.4.2.tar.gz",
+  "status": 206,
+  "final_url": "https://cran.r-project.org/src/base/R-4/R-4.4.2.tar.gz",
+  "size": 37582785,
+  "elapsed_ms": 2280,
+  "phase": "C-new"
+ },
+ {
+  "site": "GNU",
+  "url": "https://ftp.gnu.org/gnu/glibc/glibc-2.40.tar.xz",
+  "status": 206,
+  "final_url": "https://ftp.gnu.org/gnu/glibc/glibc-2.40.tar.xz",
+  "size": 18752204,
+  "elapsed_ms": 2405,
+  "phase": "C-new"
+ },
+ {
+  "site": "GNU",
+  "url": "https://ftp.gnu.org/gnu/make/make-4.4.1.tar.gz",
+  "status": 206,
+  "final_url": "https://ftp.gnu.org/gnu/make/make-4.4.1.tar.gz",
+  "size": 2348200,
+  "elapsed_ms": 3203,
+  "phase": "C-new"
+ },
+ {
+  "site": "OpenSSL官网",
+  "url": "https://www.openssl.org/source/openssl-3.4.0.tar.gz",
+  "status": 206,
+  "final_url": "https://release-assets.githubusercontent.com/github-production-release-asset/7634677/ff52f315-48e2-40c9-8eb6-f2103e55b520?sp=r&sv=2018-11-09&sr=b&spr=https&se=2026-11-13T07%3A36%3A16Z&rscd=attachment%3B+filename%3Dopenssl-3.4.0.tar.gz&rsct=application%2Foctet-stream&skoid=96c2d410-5711-43a1-aedd-ab1947aa7ab0&sktid=398a6654-997b-47e9-b12b-9515b896b4de&skt=2026-11-13T06%3A35%3A47Z&ske=2026-11-13T07%3A36%3A16Z&sks=b&skv=2018-11-09&sig=Kx9HeeofJ1wgw6piYVZButvko2NJiJg73rYPe9hOMks%3D&jwt=eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9.eyJpc3MiOiJnaXRodWIuY29tIiwiYXVkIjoicmVsZWFzZS1hc3NldHMuZ2l0aHVidXNlcmNvbnRlbnQuY29tIiwia2V5Ijoia2V5MSIsImV4cCI6MTc5NDU1Mzc5NCwibmJmIjoxNzk0NTUxOTk0LCJwYXRoIjoicmVsZWFzZWFzc2V0cHJvZHVjdGlvbi5ibG9iLmNvcmUud2luZG93cy5uZXQifQ.gEAZpDuC8VxcoRPxMAhdpw4qlMVjYSsFu4hvgw22m2k&response-content-disposition=attachment%3B%20filename%3Dopenssl-3.4.0.tar.gz&response-content-type=application%2Foctet-stream",
+  "size": 18320899,
+  "elapsed_ms": 3703,
+  "phase": "C-new"
+ },
+ {
+  "site": "kernel.org",
+  "url": "https://cdn.kernel.org/pub/linux/kernel/v5.x/linux-5.10.226.tar.xz",
+  "status": 206,
+  "final_url": "https://cdn.kernel.org/pub/linux/kernel/v5.x/linux-5.10.226.tar.xz",
+  "size": 120709524,
+  "elapsed_ms": 405,
+  "phase": "C-new"
+ },
+ {
+  "site": "Python官网",
+  "url": "https://www.python.org/ftp/python/3.9.13/python-3.9.13-amd64.exe",
+  "status": 206,
+  "final_url": "https://www.python.org/ftp/python/3.9.13/python-3.9.13-amd64.exe",
+  "size": 29235432,
+  "elapsed_ms": 311,
+  "phase": "C-new"
+ },
+ {
+  "site": "Mozilla归档",
+  "url": "https://archive.mozilla.org/pub/thunderbird/releases/128.5.0esr/linux-x86_64/en-US/thunderbird-128.5.0esr.tar.bz2",
+  "status": 206,
+  "final_url": "https://archive.mozilla.org/pub/thunderbird/releases/128.5.0esr/linux-x86_64/en-US/thunderbird-128.5.0esr.tar.bz2",
+  "size": 87344586,
+  "elapsed_ms": 610,
+  "phase": "C-new"
+ },
+ {
+  "site": "msys2",
+  "url": "https://repo.msys2.org/distrib/msys2-x86_64-latest.tar.xz",
+  "status": 206,
+  "final_url": "https://repo.msys2.org/distrib/msys2-x86_64-latest.tar.xz",
+  "size": 42860696,
+  "elapsed_ms": 3140,
+  "phase": "C-new"
+ },
+ {
+  "site": "CTAN",
+  "url": "https://mirror.ctan.org/systems/texlive/tlnet/install-tl-unx.tar.gz",
+  "status": 206,
+  "final_url": "https://mirrors.aliyun.com/CTAN/systems/texlive/tlnet/install-tl-unx.tar.gz",
+  "size": 5282038,
+  "elapsed_ms": 2405,
+  "phase": "C-new"
+ },
+ {
+  "site": "PostgreSQL官网",
+  "url": "https://ftp.postgresql.org/pub/source/v15.8/postgresql-15.8.tar.bz2",
+  "status": 206,
+  "final_url": "https://ftp.postgresql.org/pub/source/v15.8/postgresql-15.8.tar.bz2",
+  "size": 23119460,
+  "elapsed_ms": 280,
+  "phase": "C-new"
+ },
+ {
+  "site": "curl官网",
+  "url": "https://curl.se/download/curl-8.9.1.tar.gz",
+  "status": 206,
+  "final_url": "https://curl.se/download/curl-8.9.1.tar.gz",
+  "size": 4200000,
+  "elapsed_ms": 281,
+  "phase": "C-new"
+ },
+ {
+  "site": "DBeaver",
+  "url": "https://dbeaver.io/files/dbeaver-ce-latest-x86_64-setup.exe",
+  "status": 206,
+  "final_url": "https://release-assets.githubusercontent.com/github-production-release-asset/44662669/fac0aa17-68f2-49c0-ac7a-7a6aa87732fa?sp=r&sv=2018-11-09&sr=b&spr=https&se=2026-11-13T07%3A33%3A15Z&rscd=attachment%3B+filename%3Ddbeaver-ce-26.2.4-windows-x86_64.exe&rsct=application%2Foctet-stream&skoid=96c2d410-5711-43a1-aedd-ab1947aa7ab0&sktid=398a6654-997b-47e9-b12b-9515b896b4de&skt=2026-11-13T06%3A32%3A19Z&ske=2026-11-13T07%3A33%3A15Z&sks=b&skv=2018-11-09&sig=EfKJkTO026jiNo9LICWp8vUxaYO6pzS%2Fh7gawXpHUHQ%3D&jwt=eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9.eyJpc3MiOiJnaXRodWIuY29tIiwiYXVkIjoicmVsZWFzZS1hc3NldHMuZ2l0aHVidXNlcmNvbnRlbnQuY29tIiwia2V5Ijoia2V5MSIsImV4cCI6MTc5NDU1NTU5NCwibmJmIjoxNzk0NTUxOTk0LCJwYXRoIjoicmVsZWFzZWFzc2V0cHJvZHVjdGlvbi5ibG9iLmNvcmUud2luZG93cy5uZXQifQ._1SfqnBsZfQnmJjQFZj6VTRvYJw0umsF1bxjdSD3VFw&response-content-disposition=attachment%3B%20filename%3Ddbeaver-ce-26.2.4-windows-x86_64.exe&response-content-type=application%2Foctet-stream",
+  "size": 115077816,
+  "elapsed_ms": 4639,
+  "phase": "C-new"
+ },
+ {
+  "site": "Node.js官网",
+  "url": "https://nodejs.org/dist/v18.20.5/node-v18.20.5-win-x64.zip",
+  "status": 206,
+  "final_url": "https://nodejs.org/dist/v18.20.5/node-v18.20.5-win-x64.zip",
+  "size": 28774165,
+  "elapsed_ms": 796,
+  "phase": "C-new"
+ },
+ {
+  "site": "Go官网",
+  "url": "https://go.dev/dl/go1.21.13.linux-amd64.tar.gz",
+  "status": 206,
+  "final_url": "https://dl.google.com/go/go1.21.13.linux-amd64.tar.gz",
+  "size": 66660837,
+  "elapsed_ms": 813,
+  "phase": "C-new"
+ },
+ {
+  "site": "Rust官网",
+  "url": "https://static.rust-lang.org/dist/rust-1.81.0-x86_64-pc-windows-msvc.tar.xz",
+  "status": 206,
+  "final_url": "https://static.rust-lang.org/dist/rust-1.81.0-x86_64-pc-windows-msvc.tar.xz",
+  "size": 150937172,
+  "elapsed_ms": 1078,
+  "phase": "C-new"
+ },
+ {
+  "site": "npmmirror二进制",
+  "url": "https://registry.npmmirror.com/-/binary/node/v16.20.2/node-v16.20.2-win-x64.zip",
+  "status": 206,
+  "final_url": "https://cdn.npmmirror.com/binaries/node/v16.20.2/node-v16.20.2-win-x64.zip",
+  "size": 26923830,
+  "elapsed_ms": 375,
+  "phase": "C-new"
+ },
+ {
+  "site": "npmmirror二进制",
+  "url": "https://registry.npmmirror.com/-/binary/electron/31.7.7/electron-v31.7.7-win32-x64.zip",
+  "status": 206,
+  "final_url": "https://cdn.npmmirror.com/binaries/electron/31.7.7/electron-v31.7.7-win32-x64.zip",
+  "size": 110740332,
+  "elapsed_ms": 344,
+  "phase": "C-new"
+ },
+ {
+  "site": "npmmirror二进制",
+  "url": "https://registry.npmmirror.com/-/binary/electron/28.3.3/electron-v28.3.3-linux-x64.zip",
+  "status": 206,
+  "final_url": "https://cdn.npmmirror.com/binaries/electron/28.3.3/electron-v28.3.3-linux-x64.zip",
+  "size": 102441636,
+  "elapsed_ms": 342,
+  "phase": "C-new"
+ },
+ {
+  "site": "Redis官网",
+  "url": "https://download.redis.io/releases/redis-7.4.0.tar.gz",
+  "status": 206,
+  "final_url": "https://download.redis.io/releases/redis-7.4.0.tar.gz",
+  "size": 3525325,
+  "elapsed_ms": 922,
+  "phase": "C-new"
+ },
+ {
+  "site": "Mozilla归档",
+  "url": "https://archive.mozilla.org/pub/firefox/releases/115.15.0esr/linux-x86_64/en-US/firefox-115.15.0esr.tar.bz2",
+  "status": 206,
+  "final_url": "https://archive.mozilla.org/pub/firefox/releases/115.15.0esr/linux-x86_64/en-US/firefox-115.15.0esr.tar.bz2",
+  "size": 80447388,
+  "elapsed_ms": 280,
+  "phase": "C-new"
+ },
+ {
+  "site": "Sysinternals",
+  "url": "https://download.sysinternals.com/files/DebugView.zip",
+  "status": 206,
+  "final_url": "https://download.sysinternals.com/files/DebugView.zip",
+  "size": 1746522,
+  "elapsed_ms": 1094,
+  "phase": "C-new"
+ },
+ {
+  "site": "nginx官网",
+  "url": "https://nginx.org/download/nginx-1.27.1.tar.gz",
+  "status": 206,
+  "final_url": "https://nginx.org/download/nginx-1.27.1.tar.gz",
+  "size": 1245244,
+  "elapsed_ms": 1344,
+  "phase": "C-new"
+ },
+ {
+  "site": "Apache归档",
+  "url": "https://archive.apache.org/dist/commons/net/binaries/commons-net-3.11.1-bin.tar.gz",
+  "status": 206,
+  "final_url": "https://archive.apache.org/dist/commons/net/binaries/commons-net-3.11.1-bin.tar.gz",
+  "size": 2287991,
+  "elapsed_ms": 2655,
+  "phase": "C-new"
+ },
+ {
+  "site": "sqlite官网",
+  "url": "https://sqlite.org/2024/sqlite-amalgamation-3460100.zip",
+  "status": 206,
+  "final_url": "https://sqlite.org/2024/sqlite-amalgamation-3460100.zip",
+  "size": 2764032,
+  "elapsed_ms": 1922,
+  "phase": "C-new"
+ },
+ {
+  "site": "Elastic官网",
+  "url": "https://artifacts.elastic.co/downloads/kibana/kibana-8.15.3-linux-x86_64.tar.gz",
+  "status": 206,
+  "final_url": "https://artifacts.elastic.co/downloads/kibana/kibana-8.15.3-linux-x86_64.tar.gz",
+  "size": 336762935,
+  "elapsed_ms": 2437,
+  "phase": "C-new"
+ },
+ {
+  "site": "Calibre",
+  "url": "https://download.calibre-ebook.com/8.4.0/calibre-8.4.0-x86_64.txz",
+  "status": 206,
+  "final_url": "https://download.calibre-ebook.com/8.4.0/calibre-8.4.0-x86_64.txz",
+  "size": 191314484,
+  "elapsed_ms": 6000,
+  "phase": "C-new"
+ },
+ {
+  "site": "HandBrake",
+  "url": "https://github.com/HandBrake/HandBrake/releases/download/1.8.2/HandBrake-1.8.2-x86_64-Win_GUI.exe",
+  "status": 206,
+  "final_url": "https://release-assets.githubusercontent.com/github-production-release-asset/41215835/7b244453-e559-4e88-93f4-77e806062415?sp=r&sv=2018-11-09&sr=b&spr=https&se=2026-11-13T07%3A31%3A40Z&rscd=attachment%3B+filename%3DHandBrake-1.8.2-x86_64-Win_GUI.exe&rsct=application%2Foctet-stream&skoid=96c2d410-5711-43a1-aedd-ab1947aa7ab0&sktid=398a6654-997b-47e9-b12b-9515b896b4de&skt=2026-11-13T06%3A31%3A34Z&ske=2026-11-13T07%3A31%3A40Z&sks=b&skv=2018-11-09&sig=QICZmRlhVnk4rFbukOs1OSC6tyHfd22sEj%2BN65o2UNw%3D&jwt=eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9.eyJpc3MiOiJnaXRodWIuY29tIiwiYXVkIjoicmVsZWFzZS1hc3NldHMuZ2l0aHVidXNlcmNvbnRlbnQuY29tIiwia2V5Ijoia2V5MSIsImV4cCI6MTc5NDU1Mzc5NywibmJmIjoxNzk0NTUxOTk3LCJwYXRoIjoicmVsZWFzZWFzc2V0cHJvZHVjdGlvbi5ibG9iLmNvcmUud2luZG93cy5uZXQifQ.q69nCtN4JPrv08OJNKob89aaUK3DT8d56Iw9Dedp3rI&response-content-disposition=attachment%3B%20filename%3DHandBrake-1.8.2-x86_64-Win_GUI.exe&response-content-type=application%2Foctet-stream",
+  "size": 23779832,
+  "elapsed_ms": 1468,
+  "phase": "C-new"
+ },
+ {
+  "site": "Gradle官网",
+  "url": "https://services.gradle.org/distributions/gradle-8.5-bin.zip",
+  "status": 206,
+  "final_url": "https://release-assets.githubusercontent.com/github-production-release-asset/696192900/dcd9afce-797b-4c7f-9704-6decd18882ea?sp=r&sv=2018-11-09&sr=b&spr=https&se=2026-11-13T07%3A32%3A55Z&rscd=attachment%3B+filename%3Dgradle-8.5-bin.zip&rsct=application%2Foctet-stream&skoid=96c2d410-5711-43a1-aedd-ab1947aa7ab0&sktid=398a6654-997b-47e9-b12b-9515b896b4de&skt=2026-11-13T06%3A32%3A06Z&ske=2026-11-13T07%3A32%3A55Z&sks=b&skv=2018-11-09&sig=dcdvxisjc5YXBH%2FV7teFSPTxosvmrzQp8Ol3Cgf86LE%3D&jwt=eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9.eyJpc3MiOiJnaXRodWIuY29tIiwiYXVkIjoicmVsZWFzZS1hc3NldHMuZ2l0aHVidXNlcmNvbnRlbnQuY29tIiwia2V5Ijoia2V5MSIsImV4cCI6MTc5NDU1NTU5OCwibmJmIjoxNzk0NTUxOTk4LCJwYXRoIjoicmVsZWFzZWFzc2V0cHJvZHVjdGlvbi5ibG9iLmNvcmUud2luZG93cy5uZXQifQ.hhE2PiJYWJtSC9OR6Qj62_R8kzpc9ZPdIq8bKoSrTOg&response-content-disposition=attachment%3B%20filename%3Dgradle-8.5-bin.zip&response-content-type=application%2Foctet-stream",
+  "size": 132519731,
+  "elapsed_ms": 1734,
+  "phase": "C-new"
+ },
+ {
+  "site": "Sysinternals",
+  "url": "https://download.sysinternals.com/files/PsExec.zip",
+  "status": 206,
+  "final_url": "https://download.sysinternals.com/files/PsExec.zip",
+  "size": 1085285,
+  "elapsed_ms": 2827,
+  "phase": "C-new"
+ },
+ {
+  "site": "busybox官网",
+  "url": "https://busybox.net/downloads/busybox-1.37.0.tar.bz2",
+  "status": 206,
+  "final_url": "https://busybox.net/downloads/busybox-1.37.0.tar.bz2",
+  "size": 2565764,
+  "elapsed_ms": 4405,
+  "phase": "C-new"
+ },
+ {
+  "site": "CMake官网",
+  "url": "https://cmake.org/files/v3.28/cmake-3.28.6-linux-x86_64.tar.gz",
+  "status": 206,
+  "final_url": "https://cmake.org/files/v3.28/cmake-3.28.6-linux-x86_64.tar.gz",
+  "size": 52631175,
+  "elapsed_ms": 6718,
+  "phase": "C-new"
+ },
+ {
+  "site": "浙大镜像",
+  "url": "https://mirrors.zju.edu.cn/alpine/v3.20/releases/x86_64/alpine-standard-3.20.10-x86_64.iso",
+  "status": 206,
+  "final_url": "https://mirrors.zju.edu.cn/alpine/v3.20/releases/x86_64/alpine-standard-3.20.10-x86_64.iso",
+  "size": 203423744,
+  "elapsed_ms": 10500,
+  "phase": "C-new"
+ },
+ {
+  "site": "HashiCorp",
+  "url": "https://releases.hashicorp.com/terraform/1.9.8/terraform_1.9.8_linux_amd64.zip",
+  "phase": "D-r3",
+  "status": 206,
+  "final_url": "https://releases.hashicorp.com/terraform/1.9.8/terraform_1.9.8_linux_amd64.zip",
+  "size": 27041434
+ },
+ {
+  "site": "Kubernetes",
+  "url": "https://dl.k8s.io/release/v1.31.4/bin/linux/amd64/kubectl",
+  "phase": "D-r3",
+  "status": 206,
+  "final_url": "https://dl.k8s.io/release/v1.31.4/bin/linux/amd64/kubectl",
+  "size": 56381592
+ },
+ {
+  "site": "Grafana",
+  "url": "https://dl.grafana.com/oss/release/grafana-11.2.1.linux-amd64.tar.gz",
+  "phase": "D-r3",
+  "status": 206,
+  "final_url": "https://dl.grafana.com/oss/release/grafana-11.2.1.linux-amd64.tar.gz",
+  "size": 128799056
+ },
+ {
+  "site": "Docker官网",
+  "url": "https://download.docker.com/linux/static/stable/x86_64/docker-27.4.0.tgz",
+  "phase": "D-r3",
+  "status": 206,
+  "final_url": "https://download.docker.com/linux/static/stable/x86_64/docker-27.4.0.tgz",
+  "size": 75773499
+ },
+ {
+  "site": "ROS软件源",
+  "url": "http://packages.ros.org/ros2/ubuntu/dists/noble/main/binary-amd64/Packages.gz",
+  "phase": "D-r3",
+  "status": 206,
+  "final_url": "http://packages.ros.org/ros2/ubuntu/dists/noble/main/binary-amd64/Packages.gz",
+  "size": 2111788
+ },
+ {
+  "site": "conda-forge",
+  "url": "https://conda.anaconda.org/conda-forge/noarch/repodata.json.zst",
+  "phase": "D-r3",
+  "status": 206,
+  "final_url": "https://conda.anaconda.org/conda-forge/noarch/repodata.json.zst",
+  "size": 29583901
+ },
+ {
+  "site": "MongoDB",
+  "url": "https://fastdl.mongodb.org/linux/mongodb-linux-x86_64-ubuntu2204-7.0.14.tgz",
+  "phase": "D-r3",
+  "status": 206,
+  "final_url": "https://fastdl.mongodb.org/linux/mongodb-linux-x86_64-ubuntu2204-7.0.14.tgz",
+  "size": 84712210
+ },
+ {
+  "site": "CPAN",
+  "url": "https://www.cpan.org/src/5.0/perl-5.40.0.tar.gz",
+  "phase": "D-r3",
+  "status": 206,
+  "final_url": "https://www.cpan.org/src/5.0/perl-5.40.0.tar.gz",
+  "size": 21486520
+ },
+ {
+  "site": "BellSoft JDK",
+  "url": "https://download.bell-sw.com/java/21.0.5+11/bellsoft-jdk21.0.5+11-windows-amd64.msi",
+  "phase": "D-r3",
+  "status": 206,
+  "final_url": "https://download.bell-sw.com/java/21.0.5+11/bellsoft-jdk21.0.5+11-windows-amd64.msi",
+  "size": 215699456
+ },
+ {
+  "site": "PHP官网",
+  "url": "https://www.php.net/distributions/php-8.3.14.tar.gz",
+  "phase": "D-r3",
+  "status": 206,
+  "final_url": "https://www.php.net/distributions/php-8.3.14.tar.gz",
+  "size": 19876107
+ },
+ {
+  "site": "Helm",
+  "url": "https://get.helm.sh/helm-v3.16.4-linux-amd64.tar.gz",
+  "phase": "D-r3",
+  "status": 206,
+  "final_url": "https://get.helm.sh/helm-v3.16.4-linux-amd64.tar.gz",
+  "size": 17344287
+ },
+ {
+  "site": "Cygwin",
+  "url": "https://cygwin.com/setup-x86_64.exe",
+  "phase": "D-r3",
+  "status": 206,
+  "final_url": "https://cygwin.com/setup-x86_64.exe",
+  "size": 1604240
+ },
+ {
+  "site": "Azul Zulu",
+  "url": "https://cdn.azul.com/zulu/bin/zulu21.38.21-ca-jdk21.0.5-win_x64.msi",
+  "phase": "D-r3",
+  "status": 200,
+  "final_url": "https://cdn.azul.com/zulu/bin/zulu21.38.21-ca-jdk21.0.5-win_x64.msi",
+  "size": 185769984
+ },
+ {
+  "site": "OSGeo",
+  "url": "https://download.osgeo.org/gdal/3.9.3/gdal-3.9.3.tar.xz",
+  "phase": "D-r3",
+  "status": 206,
+  "final_url": "https://download.osgeo.org/gdal/3.9.3/gdal-3.9.3.tar.xz",
+  "size": 9110460
+ },
+ {
+  "site": "Ruby官网",
+  "url": "https://cache.ruby-lang.org/pub/ruby/3.3/ruby-3.3.6.tar.gz",
+  "phase": "D-r3",
+  "status": 206,
+  "final_url": "https://cache.ruby-lang.org/pub/ruby/3.3/ruby-3.3.6.tar.gz",
+  "size": 22153657
+ },
+ {
+  "site": "FFmpeg官网",
+  "url": "https://ffmpeg.org/releases/ffmpeg-7.1.tar.xz",
+  "phase": "D-r3",
+  "status": 206,
+  "final_url": "https://ffmpeg.org/releases/ffmpeg-7.1.tar.xz",
+  "size": 11011364
+ },
+ {
+  "site": "MariaDB",
+  "url": "https://archive.mariadb.org/mariadb-11.4.4/bintar-linux-systemd-x86_64/mariadb-11.4.4-linux-systemd-x86_64.tar.gz",
+  "phase": "D-r3",
+  "status": 206,
+  "final_url": "https://archive.mariadb.org/mariadb-11.4.4/bintar-linux-systemd-x86_64/mariadb-11.4.4-linux-systemd-x86_64.tar.gz",
+  "size": 351422593
+ }
+]

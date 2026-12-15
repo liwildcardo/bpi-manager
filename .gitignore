@@ -7,6 +7,13 @@ build/
 
 # Virtual environment
 .venv/
+.build-venv/
+
+# Node
+node_modules/
+
+# Bundled Python runtime (regenerate via packaging/build_portable_runtime.py)
+runtime/
 
 # IDE
 .idea/
@@ -15,6 +22,7 @@ build/
 
 # Testing
 .pytest_cache/
+pytest-of-tplink/
 
 # Linting
 .ruff_cache/

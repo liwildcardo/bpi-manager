@@ -39,6 +39,9 @@ jobs:
           pnpm install --frozen-lockfile
           pnpm build
 
+      - name: Sync frontend bundle into the package
+        run: Copy-Item -Recurse -Force webui\dist\* src\bpi_vif_manager\webapp\static\
+
       - name: Install build and test dependencies
         run: python -m pip install -e . -r requirements-runtime.txt pyinstaller pytest httpx
 

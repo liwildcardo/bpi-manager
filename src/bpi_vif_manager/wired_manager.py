@@ -5,10 +5,15 @@ from __future__ import annotations
 import re
 
 from bpi_vif_manager.models import WiredClientStatus
+from bpi_vif_manager.policy_routing import commit_and_reload, stage_metric, stage_policy_route
 from bpi_vif_manager.ubus_client import UbusClient
 
 _WCL_DEV_RE = re.compile(r"^wcl(\d+)_dev$")
+_WCL_NET_RE = re.compile(r"^wcl(\d+)_net$")
 _VLAN_IFNAME_RE = re.compile(r"^eth1\.(\d+)$")
+
+# Policy-routing table base: client N uses table/priority/metric _TABLE_BASE + N.
+_TABLE_BASE = 1000
 
 
 class WiredManager:
@@ -91,7 +96,7 @@ class WiredManager:
             "network",
             "interface",
             f"wcl{index}_net",
-            {"proto": "dhcp", "device": f"wcl{index}"},
+            {"proto": "dhcp", "device": f"wcl{index}", "metric": str(_TABLE_BASE + index)},
         )
         self._client.uci_add(
             "firewall",
@@ -117,6 +122,8 @@ class WiredManager:
 
         self._client.uci_delete("network", f"wcl{index}_dev")
         self._client.uci_delete("network", f"wcl{index}_net")
+        self._client.uci_delete("network", f"wcl{index}_rule")
+        self._client.uci_delete("network", f"wcl{index}_rt")
         self._client.uci_delete("firewall", f"wcl{index}_zone")
 
         if vlan_id is not None:
@@ -207,6 +214,68 @@ class WiredManager:
                 )
             )
         return statuses
+
+    def get_client_bindings(self) -> dict[int, dict]:
+        """Return DHCP bindings from the network.interface dump.
+
+        Maps client index -> {"ip": str, "gateway": str} for interfaces with
+        an IPv4 address and a default-route nexthop; unbound clients are
+        absent.
+        """
+        dump = self._client.call("network.interface", "dump", {})
+        interfaces = dump.get("interface", []) if isinstance(dump, dict) else []
+        out: dict[int, dict] = {}
+        for entry in interfaces:
+            if not isinstance(entry, dict):
+                continue
+            match = _WCL_NET_RE.match(entry.get("interface", ""))
+            if not match:
+                continue
+            addresses = entry.get("ipv4-address") or []
+            ip = ""
+            if addresses and isinstance(addresses[0], dict):
+                ip = addresses[0].get("address", "")
+            gateway = ""
+            for route in entry.get("route") or []:
+                if (
+                    isinstance(route, dict)
+                    and route.get("target") == "0.0.0.0"
+                    and route.get("mask") == 0
+                ):
+                    gateway = route.get("nexthop", "")
+                    break
+            if ip and gateway:
+                out[int(match.group(1))] = {"ip": ip, "gateway": gateway}
+        return out
+
+    def ensure_policy_routes(self) -> bool:
+        """Stage per-client metric/rule/route UCI so every client routes
+        through its own table and interface; commit+reload once on change.
+
+        Idempotent: clean sections are left untouched (no gratuitous
+        network reload). Clients without a DHCP binding only get their
+        metric backfilled; rule/route wait for the binding.
+        """
+        bindings = self.get_client_bindings()
+        changed = False
+        for index in sorted(self.discover_existing()):
+            net = f"wcl{index}_net"
+            if stage_metric(self._client, net, _TABLE_BASE + index):
+                changed = True
+            binding = bindings.get(index)
+            if binding and stage_policy_route(
+                self._client,
+                net_section=net,
+                rule_name=f"wcl{index}_rule",
+                route_name=f"wcl{index}_rt",
+                table_id=_TABLE_BASE + index,
+                ip=binding["ip"],
+                gateway=binding["gateway"],
+            ):
+                changed = True
+        if changed:
+            commit_and_reload(self._client)
+        return changed
 
     def ensure_wan_suppressed(self) -> None:
         """Disable wan/wan6 and mark each change as ours (idempotent).

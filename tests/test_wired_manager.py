@@ -3,6 +3,52 @@ from unittest.mock import MagicMock
 from bpi_vif_manager.wired_manager import WiredManager
 
 
+def _client(values: dict | None = None, dump: list | None = None) -> MagicMock:
+    client = MagicMock()
+
+    def call(method, action, args=None):
+        if (method, action) == ("uci", "get"):
+            return {"values": values or {}}
+        if (method, action) == ("network.interface", "dump"):
+            return {"interface": dump or []}
+        return {}
+
+    client.call.side_effect = call
+    return client
+
+
+def _macvlan_dev(name: str) -> dict:
+    return {
+        ".type": "device",
+        ".name": f"{name}_dev",
+        "name": name,
+        "type": "macvlan",
+        "ifname": "eth1",
+        "mode": "private",
+        "macaddr": "02:11:22:33:44:55",
+    }
+
+
+def _dump_entry(net: str, ip: str, gateway: str) -> dict:
+    entry = {"interface": net, "ipv4-address": [], "route": []}
+    if ip:
+        entry["ipv4-address"] = [{"address": ip, "mask": 24}]
+    if gateway:
+        entry["route"] = [
+            {"target": "0.0.0.0", "mask": 0, "nexthop": gateway, "source": f"{ip}/32"}
+        ]
+    return entry
+
+
+POLICY_RULE_VALUES = {"src": "192.168.88.5/32", "lookup": "1000", "priority": "1000"}
+POLICY_ROUTE_VALUES = {
+    "interface": "wcl0_net",
+    "target": "0.0.0.0/0",
+    "gateway": "192.168.88.1",
+    "table": "1000",
+}
+
+
 def test_create_client_writes_schema_without_vlan():
     client = MagicMock()
     wm = WiredManager(client)
@@ -20,7 +66,7 @@ def test_create_client_writes_schema_without_vlan():
         },
     )
     client.uci_add.assert_any_call(
-        "network", "interface", "wcl0_net", {"proto": "dhcp", "device": "wcl0"}
+        "network", "interface", "wcl0_net", {"proto": "dhcp", "device": "wcl0", "metric": "1000"}
     )
     client.uci_add.assert_any_call(
         "firewall",
@@ -321,3 +367,85 @@ def test_missing_device_is_disconnect():
     states = {s.index: s for s in wm.get_client_statuses()}
     assert states[1].state == "disconnect"
     assert states[0].state == "offline"  # carrier up, no ip in dump
+
+
+def test_create_client_stages_metric():
+    client = MagicMock()
+    wm = WiredManager(client)
+    wm.create_client(0, None, "02:11:22:33:44:55")
+    client.uci_add.assert_any_call(
+        "network", "interface", "wcl0_net", {"proto": "dhcp", "device": "wcl0", "metric": "1000"}
+    )
+
+
+def test_delete_client_removes_policy_sections():
+    client = _client(values={})
+    wm = WiredManager(client)
+    wm.delete_client(0)
+    deleted = [c.args[1] for c in client.uci_delete.call_args_list if c.args[0] == "network"]
+    assert "wcl0_rule" in deleted and "wcl0_rt" in deleted
+
+
+def test_get_client_bindings_parses_dump():
+    dump = [
+        _dump_entry("wcl0_net", "192.168.88.5", "192.168.88.1"),
+        _dump_entry("wcl1_net", "", ""),
+        {
+            "interface": "wcl2_net",
+            "ipv4-address": [{"address": "192.168.88.7", "mask": 24}],
+            "route": [],
+        },
+    ]
+    wm = WiredManager(_client(dump=dump))
+    assert wm.get_client_bindings() == {0: {"ip": "192.168.88.5", "gateway": "192.168.88.1"}}
+
+
+def test_ensure_policy_routes_stages_and_commits():
+    values = {
+        "wcl0_dev": _macvlan_dev("wcl0"),
+        "wcl0_net": {"proto": "dhcp", "device": "wcl0"},
+    }
+    dump = [_dump_entry("wcl0_net", "192.168.88.5", "192.168.88.1")]
+    client = _client(values=values, dump=dump)
+    wm = WiredManager(client)
+    assert wm.ensure_policy_routes() is True
+    client.uci_set.assert_any_call("network", "wcl0_net", {"metric": "1000"})
+    client.uci_add.assert_any_call("network", "rule", "wcl0_rule", POLICY_RULE_VALUES)
+    client.uci_add.assert_any_call("network", "route", "wcl0_rt", POLICY_ROUTE_VALUES)
+    client.uci_commit.assert_any_call("network")
+    client.call.assert_any_call("rc", "init", {"name": "network", "action": "reload"})
+
+
+def test_ensure_policy_routes_noop_when_clean():
+    values = {
+        "wcl0_dev": _macvlan_dev("wcl0"),
+        "wcl0_net": {"proto": "dhcp", "device": "wcl0", "metric": "1000"},
+        "wcl0_rule": {".type": "rule", **POLICY_RULE_VALUES},
+        "wcl0_rt": {".type": "route", **POLICY_ROUTE_VALUES},
+    }
+    dump = [_dump_entry("wcl0_net", "192.168.88.5", "192.168.88.1")]
+    client = _client(values=values, dump=dump)
+    wm = WiredManager(client)
+    assert wm.ensure_policy_routes() is False
+    client.uci_set.assert_not_called()
+    client.uci_add.assert_not_called()
+    client.uci_commit.assert_not_called()
+
+
+def test_ensure_policy_routes_backfills_metric_only():
+    values = {
+        "wcl0_dev": _macvlan_dev("wcl0"),
+        "wcl0_net": {"proto": "dhcp", "device": "wcl0"},
+        "wcl1_dev": _macvlan_dev("wcl1"),
+        "wcl1_net": {"proto": "dhcp", "device": "wcl1"},
+    }
+    dump = [
+        _dump_entry("wcl0_net", "192.168.88.5", "192.168.88.1"),
+        _dump_entry("wcl1_net", "", ""),
+    ]
+    client = _client(values=values, dump=dump)
+    wm = WiredManager(client)
+    assert wm.ensure_policy_routes() is True
+    client.uci_set.assert_any_call("network", "wcl1_net", {"metric": "1001"})
+    staged = [c.args[2] for c in client.uci_add.call_args_list]
+    assert "wcl1_rule" not in staged and "wcl1_rt" not in staged

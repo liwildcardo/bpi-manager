@@ -1,7 +1,7 @@
 /**
  * Top of the wireless tab: radio selection + scan, sortable AP
  * table with single-row selection, and the association form that creates
- * virtual wireless clients (mirrors the desktop ScanPanel).
+ * virtual wireless clients.
  */
 
 import { useEffect, useMemo, useState } from 'react';
@@ -15,7 +15,7 @@ import Panel from './Panel';
 
 const { Text } = Typography;
 
-/** Encryption options exactly as in the desktop ScanPanel (label → UCI value). */
+/** Encryption options (label → UCI value). */
 const ENCRYPTION_OPTIONS = [
   { label: 'Open', value: 'none' },
   { label: 'WEP', value: 'wep' },
@@ -74,7 +74,7 @@ export default function ScanPanel() {
 
   const onScan = async () => {
     if (!radioName) return;
-    // Hardware-limit guard before scanning (desktop parity).
+    // Hardware-limit guard before scanning.
     if (vifCountForRadio >= maxStas) {
       modal.warning({
         title: t('scan_unavailable'),
@@ -99,7 +99,7 @@ export default function ScanPanel() {
 
   const onCreate = async () => {
     if (!selectedAp || !radioName) return;
-    // Batch limit check (desktop parity).
+    // Batch limit check.
     if (vifCountForRadio + count > maxStas) {
       message.error(t('max_vifs_reached', { requested: count, max: maxStas, existing: vifCountForRadio }), 8);
       return;
@@ -204,7 +204,7 @@ export default function ScanPanel() {
             selectedRowKeys: selectedAp ? [selectedAp.bssid] : [],
             onSelect: (record) => {
               setSelectedAp(record);
-              // Auto-match the encryption mode of the selected AP (desktop parity).
+              // Auto-match the encryption mode of the selected AP.
               if (record.uci_encryption && ENCRYPTION_OPTIONS.some((o) => o.value === record.uci_encryption)) {
                 setEncryption(record.uci_encryption);
               }

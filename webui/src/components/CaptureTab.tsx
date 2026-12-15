@@ -1,7 +1,6 @@
 /**
  * Capture tab: 2.4G / 5G capture configuration, save path, start/stop
- * controls and the live per-interface status table (desktop CapturePanel
- * parity, incl. double-click-to-stop).
+ * controls and the live per-interface status table (incl. double-click-to-stop).
  */
 
 import { useCallback, useEffect, useRef, useState } from 'react';
@@ -85,7 +84,7 @@ export default function CaptureTab() {
     return off;
   }, []);
 
-  // Pre-select channels from the device radio config (desktop set_radios parity).
+  // Pre-select channels from the device radio config.
   useEffect(() => {
     const radios = appState?.radios ?? [];
     const signature = JSON.stringify(radios.map((r) => [r.name, r.band, r.channel]));

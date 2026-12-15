@@ -329,7 +329,7 @@ def create_app(session: DeviceSession) -> FastAPI:
             return err(
                 session.tr("sim_unknown_type", type=body.type), code="sim_unknown_type"
             )
-        if session._lan_ip_change_in_progress():  # noqa: SLF001 - desktop parity check
+        if session._lan_ip_change_in_progress():  # noqa: SLF001 - session guard check
             return err(session.tr("lan_ip_busy"))
         if session.simulation is None:
             return err(session.tr("not_connected"))

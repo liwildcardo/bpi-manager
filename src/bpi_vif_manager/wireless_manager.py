@@ -23,8 +23,7 @@ def normalize_system_info(info: dict) -> dict:
     """Normalize an ubus `system info` payload in place for consumers.
 
     Only `load` is touched: Q16 fixed point → raw load-average floats,
-    the contract every display path (desktop SystemPanel, web SystemTab,
-    web rail meter) formats from.
+    the contract every display path (SystemTab, web rail meter) formats from.
     """
     load = info.get("load")
     if (

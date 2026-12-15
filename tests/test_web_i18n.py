@@ -15,14 +15,6 @@ def test_every_key_has_en_and_zh():
     assert missing == []
 
 
-def test_all_desktop_keys_are_covered():
-    """The web table must be a superset of gui/i18n.py (parity contract)."""
-    from bpi_vif_manager.gui import i18n as gui_i18n  # requires PySide6 (dev only)
-
-    missing = set(gui_i18n._TRANSLATIONS) - set(i18n.TRANSLATIONS)  # noqa: SLF001
-    assert missing == set()
-
-
 def test_tr_formats_placeholders():
     assert i18n.tr("connecting_to", "en", host="1.2.3.4") == "Connecting to 1.2.3.4..."
     assert i18n.tr("connecting_to", "zh", host="1.2.3.4") == "正在连接 1.2.3.4..."

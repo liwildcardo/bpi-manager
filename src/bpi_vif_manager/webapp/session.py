@@ -1,8 +1,8 @@
-"""DeviceSession — the MainWindow state machine, ported from gui/main_window.py.
+"""DeviceSession — the device session state machine.
 
 Locks, hardware limits, discovery-on-connect, poll enrichment, LAN-IP change
-window semantics and exit cleanup all mirror the desktop app handler by
-handler. Device access uses the shared Qt-free core modules unchanged.
+window semantics and exit cleanup all follow the documented behavior of the
+tool. Device access uses the shared Qt-free core modules unchanged.
 """
 
 from __future__ import annotations
@@ -136,7 +136,7 @@ class DeviceSession:
         return i18n.tr(key, self.language, **params)
 
     def log(self, level: str, key: str, **params: Any) -> None:
-        """Translate at emit time and push (desktop LogPanel.log equivalent)."""
+        """Translate at emit time and push to the frontend log panel."""
         self.events.publish(
             {
                 "type": "log",
@@ -249,7 +249,7 @@ class DeviceSession:
         self.publish_state()
 
     def poll_vif_statuses(self, indices: list[int]) -> None:
-        """One polling tick: gather + enrich + publish (desktop _on_poll_statuses)."""
+        """One polling tick: gather + enrich + publish."""
         if not self.manager:
             return
         statuses: list[VifStatus] = []
@@ -304,8 +304,8 @@ class DeviceSession:
         """Re-publish the cached client view against the tracked VIF indices.
 
         The poller stops for good when the last index disappears, so a delete
-        has to correct the view itself (desktop parity: _on_all_deleted ->
-        update_clients([])); otherwise GET /api/vifs/status keeps serving
+        has to correct the view itself (a delete-all must publish an empty
+        client view); otherwise GET /api/vifs/status keeps serving
         rows the device no longer has.
         """
         tracked = set(self.all_vif_indices())
@@ -1106,7 +1106,7 @@ def _dc(obj: Any) -> dict:
 
 
 def _fan_mode_of(status: dict) -> str:
-    """Derive the fan mode label from device state (desktop update_fan_status)."""
+    """Derive the fan mode label from device state."""
     enable = status.get("enable", 1)
     if enable == 1:
         return "auto"

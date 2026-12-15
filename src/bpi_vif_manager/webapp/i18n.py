@@ -1,13 +1,10 @@
-"""Server-side i18n for the web backend (Qt-free).
+"""Server-side i18n for the web backend.
 
-The translation table is copied from ``bpi_vif_manager.gui.i18n`` (which cannot
-be imported without PySide6). Log messages are translated at emit time using
-the session's current language and pushed to the frontend as ready-to-display
-text — mirroring the desktop app, where log lines are rendered in the language
-active when they were written.
+Log messages are translated at emit time using the session's current language
+and pushed to the frontend as ready-to-display text, so log lines are rendered
+in the language active when they were written.
 
-Extra keys cover worker detail lines that the desktop emitted as raw English;
-here they are fully bilingual.
+Extra keys cover worker detail lines; all entries are fully bilingual.
 """
 
 from __future__ import annotations
@@ -44,7 +41,7 @@ TECHNICAL_TERMS = frozenset(
 )
 
 # Translations: key -> {"en": ..., "zh": ...}
-# Copied verbatim from gui/i18n.py, then extended with worker/web-only keys.
+# Original translation set, extended with worker/web-only keys.
 TRANSLATIONS: dict[str, dict[str, str]] = {
     # ConnectionBar
     "bpi_address": {"en": "BPi Address:", "zh": "BPi 地址:"},
@@ -519,12 +516,12 @@ def tr(key: str, lang: str = "en", **kwargs: object) -> str:
 
 
 def config_path() -> Path:
-    """Shared with the desktop app: same file, same key."""
+    """User config file holding the persisted language preference."""
     return Path.home() / ".bpi-vif-manager.json"
 
 
 def load_language() -> str:
-    """Load the persisted language ('en' default), shared with the desktop app."""
+    """Load the persisted language ('en' default)."""
     try:
         with _lock, open(config_path()) as f:
             lang = json.load(f).get("language", "en")

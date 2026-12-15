@@ -1,9 +1,8 @@
 /**
  * Translation table for the web UI.
  *
- * Every key from src/bpi_vif_manager/gui/i18n.py `_TRANSLATIONS` is ported
- * here verbatim (same key, same en/zh text), plus a small set of web-only
- * keys. Keep this table in sync with the desktop translation table.
+ * Keys cover the whole UI plus backend log strings surfaced in the log
+ * panel; every entry is fully bilingual (en/zh).
  */
 
 export type Lang = 'en' | 'zh';

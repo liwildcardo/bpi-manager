@@ -113,7 +113,7 @@ def test_disconnect_keeps_device_state(monkeypatch):
     snap = s.state_snapshot()
     assert snap["connected"] is False
     assert snap["vif_indices"] == {}
-    assert manager.cleanup_calls == 0  # desktop disconnect never touches device
+    assert manager.cleanup_calls == 0  # disconnect never touches device
     assert any("Disconnected" in t for t in log_texts(s))
 
 
@@ -241,8 +241,7 @@ def test_delete_all_vifs_clears_status_view(monkeypatch):
 
     The poller stops for good once no indices remain, so nothing else ever
     corrects GET /api/vifs/status or pushes a `vifs` event — the web table
-    kept showing deleted clients (desktop parity: _on_all_deleted ->
-    update_clients([])).
+    kept showing deleted clients (delete-all must publish an empty view).
     """
     s = make_session(monkeypatch)
     manager = FakeWirelessManager()

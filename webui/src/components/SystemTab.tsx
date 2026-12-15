@@ -128,7 +128,7 @@ export default function SystemTab() {
     }
   };
 
-  // ── Derived display values (mirrors desktop formatting) ──
+  // ── Derived display values ──
   const info = sys?.info;
   const mem = info?.memory;
   const totalMemMb = (mem?.total ?? 0) / 1024 / 1024;

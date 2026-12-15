@@ -1,7 +1,6 @@
 /**
  * Virtual wired clients tab: create form (count + optional VLAN),
  * multi-select status table and delete / refresh / polling controls
- * (mirrors the desktop WiredPanel).
  */
 
 import { useCallback, useEffect, useState } from 'react';
@@ -53,7 +52,7 @@ export default function WiredTab() {
     try {
       setRows(await apiGetWiredStatus());
     } catch {
-      /* keep the current view (desktop degradation parity) */
+      /* keep the current view */
     }
     void refreshState();
   }, [refreshState]);
@@ -79,7 +78,7 @@ export default function WiredTab() {
   const errText = (e: unknown) => (e instanceof ApiError ? e.message : String(e));
 
   const onCreate = async () => {
-    // VLAN validation (desktop parity): 1-4094 or empty.
+    // VLAN validation: 1-4094 or empty.
     let vlanId: number | undefined;
     const raw = vlan.trim();
     if (raw) {

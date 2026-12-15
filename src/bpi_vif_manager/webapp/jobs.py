@@ -1,4 +1,4 @@
-"""Background job manager (QThread workers replacement).
+"""Background job manager.
 
 Long device operations run in threads and report through the EventBus as
 ``{"type": "job", "job_id": ..., "kind": ..., "state": ..., ...}`` events.

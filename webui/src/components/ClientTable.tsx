@@ -1,7 +1,7 @@
 /**
  * Bottom of the wireless tab: virtual client status table with
  * selection, delete / reconnect / delete-all / refresh controls and a
- * polling-interval setting (mirrors the desktop ClientPanel).
+ * polling-interval setting.
  */
 
 import { useCallback, useEffect, useState } from 'react';
@@ -64,7 +64,7 @@ export default function ClientTable() {
     if (typeof v === 'number' && v > 0) setIntervalSec(v);
   }, [appState?.poll?.vif_interval]);
 
-  // Selection is keyed by VIF index and survives refreshes (desktop parity).
+  // Selection is keyed by VIF index and survives refreshes.
   useEffect(() => {
     setSelected((prev) => prev.filter((idx) => rows.some((r) => r.index === idx)));
   }, [rows]);

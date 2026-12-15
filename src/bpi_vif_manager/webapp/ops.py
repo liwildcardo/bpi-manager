@@ -1,7 +1,6 @@
-"""Device operation sequences — plain-thread ports of gui/workers.py.
+"""Device operation sequences — plain-thread worker implementations.
 
-Timing/retry rhythms are copied verbatim from the desktop workers so the web
-tool behaves identically: association wait 30 s (500 ms polls), DHCP 3 retries
+Timing/retry rhythms: association wait 30 s (500 ms polls), DHCP 3 retries
 x 5 s, wired DHCP wait 30 s (2 s polls), LAN-IP probe loop, capture streaming.
 
 Every function takes a ``log(level, key, **params)`` callback; the session
@@ -39,7 +38,7 @@ WIRED_DHCP_POLL_S = 2
 
 
 class LanIpStageError(Exception):
-    """LAN IP change failure with the desktop worker's stage tag."""
+    """LAN IP change failure with its stage tag."""
 
     def __init__(self, stage: str, detail: str) -> None:
         super().__init__(detail)

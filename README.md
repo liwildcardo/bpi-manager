@@ -2,22 +2,16 @@
 
 跨平台工具，用于管理 Banana Pi BPI-R3 Mini 的无线虚拟客户端（VIF）。支持批量创建 VIF、关联指定 BSSID、DHCP 自动获取 IP、三层隔离和无线抓包。
 
-本仓库现包含两个功能完全一致的前端：
+本工具是纯 Web 应用（中英双语）：本机启动服务并自动打开浏览器，界面为连接栏 + 系统信息 / 虚拟无线客户端 / 虚拟有线客户端 / 抓包 四个标签页 + 日志面板。
 
-| 形态 | 入口 | 说明 |
-|------|------|------|
-| **Web 版（推荐）** | `bpi-vif-manager-web.exe`（桌面/任意非项目目录） | 双击即用：本机启动服务并自动打开浏览器，现代 Web 界面，中英双语 |
-| PySide6 桌面版（原有） | `uv run bpi-vif-manager` | Qt 桌面 GUI，功能与 Web 版一致 |
+## 使用
 
-## Web 版使用
-
-1. 双击 `bpi-vif-manager-web.exe`（桌面副本；无需安装 Python/Node，单文件 16MB）
+1. 双击 `bpi-vif-manager-web.exe`（任意普通文件夹；无需安装 Python/Node，单文件 16MB）
 2. 默认浏览器自动打开 `http://127.0.0.1:8765`（端口被占自动 +1）
-3. 界面与桌面版一致：连接栏 + 系统信息 / 虚拟无线客户端 / 虚拟有线客户端 / 抓包 四个标签页 + 日志面板
-4. 点击右上角 **退出**：自动清理 BPi 上残留的 VIF / 虚拟有线客户端 / WAN 抑制标记后关闭（与桌面版关闭窗口的清理语义一致）
+3. 点击右上角 **退出**：自动清理 BPi 上残留的 VIF / 虚拟有线客户端 / WAN 抑制标记后关闭
 
 命令行参数：`--port <n>` 指定端口、`--no-browser` 不自动开浏览器（服务端部署/调试用）。
-运行日志写入 `~/.bpi-vif-manager-web.log`；语言偏好与桌面版共用 `~/.bpi-vif-manager.json`。
+运行日志写入 `~/.bpi-vif-manager-web.log`；语言偏好保存在 `~/.bpi-vif-manager.json`。
 
 ### 常见问题
 
@@ -36,8 +30,8 @@ Edge 传递打开请求会被 Windows 拦截，于是 Edge 报“现有实例正
   取消该设置即可；
 - 若浏览器仍无法自动打开，程序会弹窗显示访问地址，也可在 `~/.bpi-vif-manager-web.log` 查看。
 
-与桌面版的两处等价差异（浏览器环境所致）：
-- APK 安装改为**多选 .apk 文件上传**（桌面版为选择目录），安装流程相同（SSH 上传 /tmp → `apk add --no-network`）
+浏览器环境带来的两点说明：
+- APK 安装为**多选 .apk 文件上传**，安装流程为 SSH 上传 /tmp → `apk add --no-network`
 - 抓包保存路径支持文本输入与「浏览…」弹窗选目录（运行 exe 的 PC 上的路径），留空默认 `<工具目录>/captures` 并自动创建；输入相对路径时以工具文件夹为基准解析
 
 ## 双击启动（免环境，随代码分发）
@@ -72,8 +66,8 @@ cd bpi-vif-manager
 # 安装依赖
 uv sync --all-extras
 
-# 启动 GUI
-uv run bpi-vif-manager
+# 启动 Web 服务
+uv run bpi-vif-manager-web
 ```
 
 ### 2. BPi 首次配置（一次性）
@@ -93,7 +87,7 @@ ssh root@192.168.1.1 "sh /tmp/setup.sh"
 
 ### 3. 连接 BPi
 
-1. 启动 GUI 后，在连接栏输入 BPi 地址（默认 `192.168.1.1`）
+1. 启动应用后，在连接栏输入 BPi 地址（默认 `192.168.1.1`）
 2. 输入用户名（默认 `root`）和密码（可留空）
 3. 点击 **连接**
 
@@ -159,7 +153,7 @@ ssh root@192.168.1.1 "sh /tmp/setup.sh"
 6. 切换到"客户端"标签页查看状态
 7. （可选）切换到"虚拟有线客户端"标签页批量创建虚拟有线客户端
 8. （可选）切换到"抓包"标签页进行无线抓包
-9. 关闭 GUI 时自动清理 BPi 上所有 VIF 和虚拟有线客户端
+9. 退出应用时自动清理 BPi 上所有 VIF 和虚拟有线客户端
 ```
 
 ## VIF 创建流程
@@ -197,12 +191,13 @@ Monitor 接口自动继承 AP 信道，也可手动指定不同信道（会导�
 | 风扇控制（sysfs） | 重启后恢复 | 未清理（重启自动恢复） |
 | 安装软件包 | — | 不安装（tcpdump 由 setup.sh 从 bundled .apk 离线预装） |
 
-**工具不会在 BPi 上安装任何软件包。退出时自动清理所有 VIF、虚拟有线客户端和抓包接口。工具对系统网络配置的修改都是可复原的临时修改**（例如运行虚拟有线客户端期间临时禁用 `network.wan`/`wan6`，并在 `wcl_meta` 标记节记录被禁接口；删除最后一个客户端、退出清理或下次连接发现无残留时按标记自愈恢复——只恢复被本工具禁用的接口，用户手动禁用的接口保持原状）。注意：`vif_*` / `wcl_*` 与 wan 抑制标记等 UCI 配置**会在 BPi 重启后保留**（与无线 VIF 同语义），直到清理动作执行；正常关闭 GUI 即自动执行清理。
+**工具不会在 BPi 上安装任何软件包。退出时自动清理所有 VIF、虚拟有线客户端和抓包接口。工具对系统网络配置的修改都是可复原的临时修改**（例如运行虚拟有线客户端期间临时禁用 `network.wan`/`wan6`，并在 `wcl_meta` 标记节记录被禁接口；删除最后一个客户端、退出清理或下次连接发现无残留时按标记自愈恢复——只恢复被本工具禁用的接口，用户手动禁用的接口保持原状）。注意：`vif_*` / `wcl_*` 与 wan 抑制标记等 UCI 配置**会在 BPi 重启后保留**（与无线 VIF 同语义），直到清理动作执行；正常退出应用即自动执行清理。
 
 ## 技术栈
 
 - Python 3.10+
-- PySide6 (Qt6) — 跨平台 GUI
+- FastAPI + uvicorn — 本机 Web 服务
+- React + antd + TypeScript — Web 界面（`webui/`）
 - ubus JSON-RPC — 与 BPi 通信（VIF 管理、系统信息）
 - SSH — 系统信息采集、软件包上传安装、抓包流式传输
 - tcpdump — BPi 侧无线抓包
@@ -214,29 +209,21 @@ Monitor 接口自动继承 AP 信道，也可手动指定不同信道（会导�
 ```
 bpi-vif-manager/
 ├── src/bpi_vif_manager/
-│   ├── main.py                 # 入口点
 │   ├── models.py               # 数据模型
 │   ├── ubus_client.py          # ubus JSON-RPC 客户端
 │   ├── wireless_manager.py     # VIF 生命周期管理
 │   ├── wired_manager.py        # 虚拟有线客户端 UCI 管理（wan 抑制标记复原）
+│   ├── lan_ip.py               # LAN IP 变更
+│   ├── simulation.py           # 业务仿真（大文件下载）
 │   ├── ssh_utils.py            # SSH/SCP 共享工具
 │   ├── capture/
 │   │   └── capture_manager.py  # 抓包管理（monitor 接口 + tcpdump）
-│   └── gui/
-│       ├── main_window.py      # 主窗口（标签页布局）
-│       ├── connection_bar.py   # 连接栏
-│       ├── system_panel.py     # 系统信息面板
-│       ├── scan_panel.py       # 扫描面板
-│       ├── client_panel.py     # 客户端状态面板
-│       ├── wired_panel.py      # 虚拟有线客户端面板
-│       ├── capture_panel.py    # 抓包配置面板
-│       ├── log_panel.py        # 日志面板
-│       ├── workers.py          # QThread 工作线程
-│       └── i18n.py             # 国际化（中文/英文）
+│   └── webapp/                 # FastAPI Web 服务（session/app/ops/launcher + static 前端产物）
+├── webui/                      # React + antd 前端源码（构建产物同步到 webapp/static）
+├── packaging/                  # exe 与发行包构建脚本
 ├── firmware/
 │   ├── setup.sh                # BPi 首次配置脚本
-│   ├── tcpdump-mini-*.apk      # tcpdump 离线安装包（aarch64）
-│   └── libpcap1-*.apk          # libpcap 离线安装包（tcpdump 依赖）
+│   └── *.apk                   # tcpdump/curl 等离线安装包（aarch64）
 ├── tests/                      # 测试用例（pytest）
 ├── pyproject.toml
 └── README.md
@@ -252,7 +239,7 @@ uv run ruff format --check src/ tests/
 
 ## 打包 Windows 可执行文件
 
-### Web 版（bpi-vif-manager-web.exe）
+### 构建 bpi-vif-manager-web.exe
 
 前端 + 后端一体打包（PyInstaller 单文件、无控制台）：
 
@@ -267,26 +254,6 @@ cd webui; pnpm install; pnpm build; cd ..
 产物位于 `dist\bpi-vif-manager-web.exe`；带 `--out` 时同时复制到指定目录。**注意**：若项目
 树带有 `Mandatory Label\Low Mandatory Level`（沙箱残留），树内构建的 exe 会以低完整性运行
 （浏览器打不开、日志写不了），此时请使用 `--out` 输出到项目外的副本。运行时把临时文件解压
-到 exe 所在目录的 `_MEI*`（正常退出自动清理），与旧版 GUI 相同：无需管理员、不依赖 %TEMP%，
+到 exe 所在目录的 `_MEI*`（正常退出自动清理），无需管理员、不依赖 %TEMP%，
 exe 目录需可写。
-
-### 桌面版（bpi-vif-manager.exe）
-
-将应用打包为单个 exe,内置 Python 与 PySide6 运行时,目标机器**无需安装任何依赖**即可直接运行:
-
-```powershell
-# 构建虚拟环境(复用系统已装的 PySide6)并安装 PyInstaller
-python -m venv --system-site-packages .build-venv
-.build-venv\Scripts\python -m pip install pyinstaller
-
-# 打包为单文件免控制台 exe
-.build-venv\Scripts\python -m PyInstaller --noconfirm --clean --onefile --windowed `
-    --name bpi-vif-manager --runtime-tmpdir . --paths src src\bpi_vif_manager\main.py
-```
-
-产物位于 `dist\bpi-vif-manager.exe`。说明:
-
-- 单文件启动时把运行时解压到 **exe 所在目录**下的 `_MEI*` 文件夹(正常退出时自动清理),首次启动约需数秒;
-- 解压不使用系统 `%TEMP%`,因此**普通双击即可运行、无需管理员**——即使系统临时目录被安全策略限制(企业管控/安全软件/沙箱)也不受影响。相应代价:exe 所在目录需可写,请勿放在只读位置(如 `Program Files`),放普通文件夹或 U 盘即可;
-- exe 未签名,首次从网络下载后 Windows SmartScreen 可能弹出"已保护你的电脑",选择"仍要运行"即可;
-- 语言偏好等配置保存在用户主目录 `~/.bpi-vif-manager.json`,与安装位置无关。
+- exe 未签名，首次从网络下载后 Windows SmartScreen 可能弹出「已保护你的电脑」，选择「仍要运行」即可。

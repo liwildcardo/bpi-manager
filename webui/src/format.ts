@@ -1,4 +1,4 @@
-/** Small formatting helpers shared across panels (mirrors desktop formatting). */
+/** Small formatting helpers shared across panels. */
 
 export const BAND_LABELS: Record<string, string> = {
   '2g': '2.4GHz',

@@ -1,7 +1,7 @@
 [project]
 name = "bpi-vif-manager"
 version = "0.2.0"
-description = "Web tool for managing VIFs on Banana Pi BPI-R3 Mini (plus legacy PySide6 GUI)"
+description = "Web tool for managing VIFs on Banana Pi BPI-R3 Mini"
 requires-python = ">=3.10"
 dependencies = [
     "fastapi>=0.110",
@@ -10,18 +10,13 @@ dependencies = [
 ]
 
 [project.scripts]
-bpi-vif-manager = "bpi_vif_manager.main:main"
 bpi-vif-manager-web = "bpi_vif_manager.webapp.launcher:main"
 
 [project.optional-dependencies]
-gui = [
-    "pyside6>=6.6",
-]
 dev = [
     "pytest>=8.0",
     "ruff>=0.4",
     "pyright>=1.1",
-    "pyside6>=6.6",
     "httpx>=0.27",
     "pyinstaller>=6.0",
 ]

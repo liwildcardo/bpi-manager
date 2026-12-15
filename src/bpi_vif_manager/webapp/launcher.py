@@ -2,11 +2,11 @@
 
 Packaged with PyInstaller as the double-click ``.exe``:
 
-* binds 127.0.0.1 only (local single-user tool, like the desktop app)
+* binds 127.0.0.1 only (local single-user tool)
 * default port 8765, auto-increments when busy
 * opens the default browser shortly after startup
-* ``POST /api/shutdown`` or Ctrl+C runs the desktop closeEvent-equivalent
-  device cleanup (residual VIFs / wired clients / wan marker) before exit
+* ``POST /api/shutdown`` or Ctrl+C runs device cleanup (residual VIFs /
+  wired clients / wan marker) before exit
 """
 
 from __future__ import annotations

@@ -55,7 +55,7 @@ B 之上叠加廉价加固:每接口 `option metric 1000+N(有线)/2000+N(无线
 - `wcl{N}_net` / `vif{N}_net` 增加 `option metric '<1000+N | 2000+N>'`。
 
 **写入时机**(rule/route 依赖 DHCP 的 IP 与网关):
-1. 创建流程拿到 IP 后(`run_create_wired` 的 `_wait_wired_ip` 成功分支;VIF 创建的 `w_dhcp_ok` 分支)→ 写入该客户端 rule/route 节并 `apply()`;
+1. 创建流程**批量收尾时**由幂等 `ensure_policy_routes()` 一次性写入(`run_create_wired`/`run_create_vifs` 流程末尾;VIF 重连后同)——不在每个客户端拿到 IP 的当下写入:`network reload` 本身就是扰动,一批客户端只 reload 一次。批量中途崩溃时新客户端先经主表默认路由出网(metric 已隔离,互不影响),下一次 ensure 检查点补上;
 2. 网关来源:`network.interface dump` 中该接口默认路由的 `nexthop`(扩展 `WiredManager`,VIF 同);
 3. 幂等补齐 `ensure_policy_routes()`:对所有已发现客户端核对 metric/rule/route(缺失或 src/网关与现租约不符则重建),**仅在有变更时** commit+reload。挂载点:创建完成后、连接成功后的自愈检查、仿真启动前(每次调用廉价,直接覆盖"换 IP 后失配"边缘情况)。
 
@@ -64,13 +64,13 @@ B 之上叠加廉价加固:每接口 `option metric 1000+N(有线)/2000+N(无线
 - `config route` 绑定逻辑接口,接口被去配置时 netifd 自动摘除该表路由(rule 指向空表时回退主表,行为优雅)。
 
 **边缘情况(做出的取舍)**
-- DHCP 后续更换 IP/网关:旧 rule/route 失配 → 该客户端流量快速失败(无默认路由,Network unreachable),**其他客户端不受影响**;下一次 ensure 检查点自动修复。不做后台监视器。
+- DHCP 后续更换 IP/网关:旧 rule/route 失配 → 该客户端的流量暂按主表最低 metric 默认路由出网(经非本客户端网卡,但可用;**其他客户端不受影响**),下一次 ensure 检查点自动重建规则恢复对称路径;不做后台监视器。
 - 升级前遗留客户端:连接自愈的 ensure 会补齐 metric/rule/route。
 
 ## 留给实现者
 
 - 测试布局与用例切分(建议:`test_wired_manager`/`test_wireless_manager` 补 schema 断言与 ensure 幂等用例,ops 层补创建后写入时序用例)。
-- `UbusClient.uci_delete` 对不存在节的行为确认(应幂等)。
+- ~~`UbusClient.uci_delete` 对不存在节的行为确认(应幂等)~~ **已确认(2026-12-15 真机)**:rpcd 对不存在节返回 `UBUS_STATUS_NOT_FOUND`(ubus 退出 252),`UbusClient.call` 对非零状态抛 `UbusError` —— 因此删除路径由调用方兜底幂等(有线 `delete_client` 与无线 `_remove_vif_sections`/`cleanup_all_vifs` 均逐节 try/except),覆盖"升级前创建的客户端没有 *_rule/*_rt"与"从未拿到租约"两种情形。
 - 文档(README「对 BPi 的影响」表)同步一行:虚拟客户端路由为每客户端独立策略路由。
 
 ## 实测证据(spike,2026-12-15,设备 192.168.199.1)

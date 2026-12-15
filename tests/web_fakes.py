@@ -34,6 +34,14 @@ class FakeWirelessManager:
         self.scan_aps: list[ApInfo] = []
         self.max_stas = 19
         self.lan_ip = "192.168.1.1"
+        self.policy_route_calls = 0
+        self.policy_route_error: Exception | None = None
+
+    def ensure_policy_routes(self) -> bool:
+        self.policy_route_calls += 1
+        if self.policy_route_error is not None:
+            raise self.policy_route_error
+        return False
 
     # --- connect flow ---
     def get_radios(self) -> list[RadioInfo]:
@@ -128,6 +136,14 @@ class FakeWiredManager:
         self.residuals: dict[int, dict] = {}
         self.statuses: list[WiredClientStatus] = []
         self.fail_probe = False
+        self.policy_route_calls = 0
+        self.policy_route_error: Exception | None = None
+
+    def ensure_policy_routes(self) -> bool:
+        self.policy_route_calls += 1
+        if self.policy_route_error is not None:
+            raise self.policy_route_error
+        return False
 
     def ensure_wan_suppressed(self) -> None:
         self.suppress_calls += 1

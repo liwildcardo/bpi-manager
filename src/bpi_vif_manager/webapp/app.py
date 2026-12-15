@@ -333,6 +333,11 @@ def create_app(session: DeviceSession) -> FastAPI:
             return err(session.tr("lan_ip_busy"))
         if session.simulation is None:
             return err(session.tr("not_connected"))
+        if session.wired_manager is not None:
+            try:
+                session.wired_manager.ensure_policy_routes()
+            except Exception as e:  # noqa: BLE001 - pre-flight must not block the start
+                session.log("WARN", "policy_route_failed", error=e)
         try:
             targets = session.sim_targets(body.indices)
             result = session.simulation.start(targets, body.url, body.rate_limit_mbps)

@@ -249,3 +249,31 @@ def test_delete_running_row_refused(monkeypatch):
     body = client.post("/api/simulation/row/delete", json={"index": 0}).json()
     assert body["ok"] and body["data"]["deleted"] is False
     assert len(client.get("/api/simulation/status").json()["data"]["rows"]) == 1
+
+
+def test_simulation_start_ensures_policy_routes(monkeypatch):
+    client = make_client(monkeypatch)
+    connect(client)
+    use_fake_ssh(monkeypatch)
+    give_wired_clients(client, [(0, "10.0.0.2")])
+    body = client.post(
+        "/api/simulation/start",
+        json={"type": "download", "url": SIM_URL, "rate_limit_mbps": 1, "indices": "all"},
+    ).json()
+    assert body["ok"]
+    assert client.session_under_test.wired_manager.policy_route_calls == 1
+
+
+def test_simulation_start_survives_policy_route_error(monkeypatch):
+    client = make_client(monkeypatch)
+    connect(client)
+    use_fake_ssh(monkeypatch)
+    wm = client.session_under_test.wired_manager
+    wm.policy_route_error = RuntimeError("boom")
+    give_wired_clients(client, [(0, "10.0.0.2")])
+    body = client.post(
+        "/api/simulation/start",
+        json={"type": "download", "url": SIM_URL, "rate_limit_mbps": 1, "indices": "all"},
+    ).json()
+    assert body["ok"]
+    assert wm.policy_route_calls == 1

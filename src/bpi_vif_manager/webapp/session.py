@@ -389,6 +389,10 @@ class DeviceSession:
             self.next_vif_index = (
                 max(idx for indices in existing.values() for idx in indices) + 1
             )
+            try:
+                manager.ensure_policy_routes()
+            except Exception as e:  # noqa: BLE001 - self-heal must not fail the connect
+                self.log("WARN", "policy_route_failed", error=e)
         else:
             self.vif_indices = {}
             self.next_vif_index = 0
@@ -404,6 +408,10 @@ class DeviceSession:
                 self.wired_manager.restore_wan_if_ours()
             else:
                 wired_statuses = self.wired_manager.get_client_statuses()
+                try:
+                    self.wired_manager.ensure_policy_routes()
+                except Exception as e:  # noqa: BLE001 - self-heal must not fail the connect
+                    self.log("WARN", "policy_route_failed", error=e)
         except Exception:  # noqa: BLE001
             self.log("WARN", "wired_probe_failed")
             existing_wired, wired_statuses = {}, []

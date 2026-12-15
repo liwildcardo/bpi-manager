@@ -530,3 +530,24 @@ def test_publish_state_event_is_flat(monkeypatch):
     assert "state" not in ev, "state payload must be flat per the SSE contract"
     assert ev["connected"] is False
     assert {"connected", "host", "radios", "locks", "poll", "captures"} <= set(ev)
+
+
+def test_connect_ensures_policy_routes_for_existing(monkeypatch):
+    class ResidualManager(FakeWirelessManager):
+        def __init__(self, client=None, username: str = "root") -> None:
+            super().__init__(client, username)
+            self.residuals = {"radio0": [3, 4]}
+
+    class ResidualWired(FakeWiredManager):
+        def __init__(self, client=None) -> None:
+            super().__init__(client)
+            self.residuals = {0: {"macaddr": "02:00:00:00:00:01", "vlan_id": None}}
+
+    s = make_session(monkeypatch)
+    monkeypatch.setattr(session_mod, "WirelessManager", ResidualManager)
+    monkeypatch.setattr(session_mod, "WiredManager", ResidualWired)
+    s.connect("192.168.1.1", "root", "pw")
+    wait_job(_last(s))
+    assert s.state_snapshot()["connected"] is True
+    assert s.manager.policy_route_calls == 1
+    assert s.wired_manager.policy_route_calls == 1

@@ -86,6 +86,11 @@ def run_create_vifs(
         log("INFO", "w_created_waiting", step=i, total=total, index=cfg.index)
         _wait_associate_and_dhcp(manager, cfg.index, i, total, log, on_result, cancelled)
 
+    try:
+        manager.ensure_policy_routes()
+    except Exception as e:  # noqa: BLE001 - provisioning failure must not fail the batch
+        log("WARN", "policy_route_failed", error=e)
+
 
 def _wait_associate_and_dhcp(
     manager: WirelessManager,
@@ -257,6 +262,11 @@ def run_reconnect_vifs(
             else:
                 log("WARN", "w_rc_dhcp_failed", index=idx, retries=DHCP_RETRIES)
 
+    try:
+        manager.ensure_policy_routes()
+    except Exception as e:  # noqa: BLE001 - provisioning failure must not fail the flow
+        log("WARN", "policy_route_failed", error=e)
+
 
 def run_create_wired(
     manager: WiredManager,
@@ -311,6 +321,10 @@ def run_create_wired(
                 mac=mac,
                 timeout=f"{WIRED_DHCP_TIMEOUT_S:g}",
             )
+    try:
+        manager.ensure_policy_routes()
+    except Exception as e:  # noqa: BLE001 - provisioning failure must not fail the batch
+        log("WARN", "policy_route_failed", error=e)
     return ok, count
 
 

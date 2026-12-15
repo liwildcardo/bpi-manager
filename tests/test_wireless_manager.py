@@ -465,6 +465,14 @@ def test_delete_vif_removes_policy_sections():
     assert "vif3_rule" in deleted and "vif3_rt" in deleted
 
 
+def test_cleanup_all_vifs_removes_policy_sections():
+    client = _policy_client(wireless={"vif_3": _wifi_iface(3)})
+    manager = WirelessManager(client, "root")
+    manager.cleanup_all_vifs()
+    deleted = [c.args[1] for c in client.uci_delete.call_args_list if c.args[0] == "network"]
+    assert "vif3_rule" in deleted and "vif3_rt" in deleted
+
+
 def test_get_vif_bindings_parses_dump():
     dump = [
         _dump_entry("vif3_net", "192.168.88.10", "192.168.88.1"),

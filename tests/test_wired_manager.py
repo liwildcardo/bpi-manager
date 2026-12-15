@@ -1,5 +1,6 @@
 from unittest.mock import MagicMock
 
+from bpi_vif_manager.ubus_client import UbusError
 from bpi_vif_manager.wired_manager import WiredManager
 
 
@@ -384,6 +385,22 @@ def test_delete_client_removes_policy_sections():
     wm.delete_client(0)
     deleted = [c.args[1] for c in client.uci_delete.call_args_list if c.args[0] == "network"]
     assert "wcl0_rule" in deleted and "wcl0_rt" in deleted
+
+
+def test_delete_client_survives_missing_policy_sections():
+    client = _client(values={})
+    deleted: list[str] = []
+
+    def uci_delete(config, section, option=None):
+        if section in ("wcl0_rule", "wcl0_rt"):
+            raise UbusError("Command failed: uci delete (Not found)")
+        deleted.append(section)
+        return True
+
+    client.uci_delete.side_effect = uci_delete
+    wm = WiredManager(client)
+    wm.delete_client(0)  # must not raise: rule/rt may be absent (pre-upgrade / never bound)
+    assert "wcl0_dev" in deleted and "wcl0_net" in deleted and "wcl0_zone" in deleted
 
 
 def test_get_client_bindings_parses_dump():

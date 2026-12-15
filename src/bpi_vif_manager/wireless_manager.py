@@ -208,6 +208,8 @@ class WirelessManager:
             for cfg_name, sec in [
                 ("firewall", zone_fwd),
                 ("firewall", zone_cfg),
+                ("network", f"vif{index_str}_rt"),
+                ("network", f"vif{index_str}_rule"),
                 ("network", network),
                 ("wireless", section),
             ]:

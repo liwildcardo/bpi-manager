@@ -122,8 +122,11 @@ class WiredManager:
 
         self._client.uci_delete("network", f"wcl{index}_dev")
         self._client.uci_delete("network", f"wcl{index}_net")
-        self._client.uci_delete("network", f"wcl{index}_rule")
-        self._client.uci_delete("network", f"wcl{index}_rt")
+        for section in (f"wcl{index}_rule", f"wcl{index}_rt"):
+            try:
+                self._client.uci_delete("network", section)
+            except Exception:  # noqa: BLE001 - rpcd raises NOT_FOUND for absent sections
+                pass  # (pre-upgrade clients / never bound) — deletion must stay idempotent
         self._client.uci_delete("firewall", f"wcl{index}_zone")
 
         if vlan_id is not None:

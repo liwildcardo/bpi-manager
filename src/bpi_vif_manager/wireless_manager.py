@@ -6,10 +6,17 @@ import re
 
 from bpi_vif_manager.lan_ip import format_lan_ipaddr
 from bpi_vif_manager.models import ApInfo, RadioInfo, VifConfig, VifStatus
+from bpi_vif_manager.policy_routing import commit_and_reload, stage_metric, stage_policy_route
 from bpi_vif_manager.ssh_utils import ssh_exec
 from bpi_vif_manager.ubus_client import UbusClient
 
 _DEFAULT_MAX_STAS = 19
+
+_VIF_NET_RE = re.compile(r"^vif(\d+)_net$")
+
+# Policy-routing table base: VIF N uses table/priority/metric _TABLE_BASE + N
+# (virtual wired clients use 1000 + N; the two ranges never collide).
+_TABLE_BASE = 2000
 
 # ubus `system info` reports load averages as Q16 fixed point on the target
 # firmware — measured on hardware: {"load": [39840, 43616, 38240]} while
@@ -142,7 +149,7 @@ class WirelessManager:
             "network",
             "interface",
             config.network_name,
-            {"proto": "dhcp"},
+            {"proto": "dhcp", "metric": str(_TABLE_BASE + config.index)},
         )
 
         # 3. Add firewall zone
@@ -236,6 +243,68 @@ class WirelessManager:
             device = entry.get("device", "")
             result.setdefault(device, []).append(index)
         return result
+
+    def get_vif_bindings(self) -> dict[int, dict]:
+        """Return DHCP bindings from the network.interface dump.
+
+        Maps VIF index -> {"ip": str, "gateway": str} for interfaces with
+        an IPv4 address and a default-route nexthop; unbound VIFs are absent.
+        """
+        dump = self._client.call("network.interface", "dump", {})
+        interfaces = dump.get("interface", []) if isinstance(dump, dict) else []
+        out: dict[int, dict] = {}
+        for entry in interfaces:
+            if not isinstance(entry, dict):
+                continue
+            match = _VIF_NET_RE.match(entry.get("interface", ""))
+            if not match:
+                continue
+            addresses = entry.get("ipv4-address") or []
+            ip = ""
+            if addresses and isinstance(addresses[0], dict):
+                ip = addresses[0].get("address", "")
+            gateway = ""
+            for route in entry.get("route") or []:
+                if (
+                    isinstance(route, dict)
+                    and route.get("target") == "0.0.0.0"
+                    and route.get("mask") == 0
+                ):
+                    gateway = route.get("nexthop", "")
+                    break
+            if ip and gateway:
+                out[int(match.group(1))] = {"ip": ip, "gateway": gateway}
+        return out
+
+    def ensure_policy_routes(self) -> bool:
+        """Stage per-VIF metric/rule/route UCI so every VIF routes through
+        its own table and interface; commit+reload once on change.
+
+        Idempotent: clean sections are left untouched. VIFs without a DHCP
+        binding only get their metric backfilled. (Named like
+        WiredManager.ensure_policy_routes; both feed the same hooks.)
+        """
+        bindings = self.get_vif_bindings()
+        indices = sorted(i for group in self.discover_existing_vifs().values() for i in group)
+        changed = False
+        for index in indices:
+            net = f"vif{index}_net"
+            if stage_metric(self._client, net, _TABLE_BASE + index):
+                changed = True
+            binding = bindings.get(index)
+            if binding and stage_policy_route(
+                self._client,
+                net_section=net,
+                rule_name=f"vif{index}_rule",
+                route_name=f"vif{index}_rt",
+                table_id=_TABLE_BASE + index,
+                ip=binding["ip"],
+                gateway=binding["gateway"],
+            ):
+                changed = True
+        if changed:
+            commit_and_reload(self._client)
+        return changed
 
     def get_max_stas(self) -> int:
         """Detect max STA interfaces from ``iw list`` output.
@@ -477,6 +546,8 @@ class WirelessManager:
         for config_name, section_name in [
             ("firewall", zone_fwd),
             ("firewall", zone_cfg),
+            ("network", f"vif{index}_rt"),
+            ("network", f"vif{index}_rule"),
             ("network", network),
             ("wireless", section),
         ]:

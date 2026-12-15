@@ -5,6 +5,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from bpi_vif_manager.models import VifConfig
 from bpi_vif_manager.ubus_client import UbusClient
 from bpi_vif_manager.wireless_manager import WirelessManager
 
@@ -383,3 +384,125 @@ def test_normalize_system_info_load_from_ubus_q16():
     # Missing / malformed load is left alone.
     assert "load" not in normalize_system_info({"uptime": 1})
     assert normalize_system_info({"load": "n/a"})["load"] == "n/a"
+
+def _policy_client(
+    wireless: dict | None = None,
+    values: dict | None = None,
+    dump: list | None = None,
+) -> MagicMock:
+    client = MagicMock()
+
+    def call(method, action, args=None):
+        if (method, action) == ("uci", "get"):
+            if (args or {}).get("config") == "wireless":
+                return {"values": wireless or {}}
+            return {"values": values or {}}
+        if (method, action) == ("network.interface", "dump"):
+            return {"interface": dump or []}
+        return {}
+
+    client.call.side_effect = call
+    client.uci_get.side_effect = lambda config: {"values": wireless or {}}
+    return client
+
+
+def _wifi_iface(index: int) -> dict:
+    return {
+        ".type": "wifi-iface",
+        ".name": f"vif_{index}",
+        "device": "radio0",
+        "mode": "sta",
+    }
+
+
+def _dump_entry(net: str, ip: str, gateway: str) -> dict:
+    entry = {"interface": net, "ipv4-address": [], "route": []}
+    if ip:
+        entry["ipv4-address"] = [{"address": ip, "mask": 24}]
+    if gateway:
+        entry["route"] = [{"target": "0.0.0.0", "mask": 0, "nexthop": gateway, "source": f"{ip}/32"}]
+    return entry
+
+
+VIF_RULE_VALUES = {"src": "192.168.88.10/32", "lookup": "2003", "priority": "2003"}
+VIF_ROUTE_VALUES = {
+    "interface": "vif3_net",
+    "target": "0.0.0.0/0",
+    "gateway": "192.168.88.1",
+    "table": "2003",
+}
+
+
+def _vif3_config() -> VifConfig:
+    return VifConfig(
+        index=3,
+        radio_name="radio0",
+        ssid="HomeAP",
+        bssid="AA:BB:CC:DD:EE:01",
+        encryption="sae-mixed",
+        key="password",
+        macaddr="02:AB:CD:EF:01:02",
+    )
+
+
+def test_create_vif_stages_metric():
+    client = _policy_client()
+    manager = WirelessManager(client, "root")
+    manager.create_vif(_vif3_config())
+    client.uci_add.assert_any_call(
+        "network", "interface", "vif3_net", {"proto": "dhcp", "metric": "2003"}
+    )
+
+
+def test_delete_vif_removes_policy_sections():
+    client = _policy_client(wireless={"vif_3": _wifi_iface(3)})
+    manager = WirelessManager(client, "root")
+    manager.delete_vif(3)
+    deleted = [c.args[1] for c in client.uci_delete.call_args_list if c.args[0] == "network"]
+    assert "vif3_rule" in deleted and "vif3_rt" in deleted
+
+
+def test_get_vif_bindings_parses_dump():
+    dump = [
+        _dump_entry("vif3_net", "192.168.88.10", "192.168.88.1"),
+        _dump_entry("vif4_net", "", ""),
+        {
+            "interface": "vif5_net",
+            "ipv4-address": [{"address": "192.168.88.12", "mask": 24}],
+            "route": [],
+        },
+    ]
+    manager = WirelessManager(_policy_client(dump=dump), "root")
+    assert manager.get_vif_bindings() == {3: {"ip": "192.168.88.10", "gateway": "192.168.88.1"}}
+
+
+def test_ensure_policy_routes_stages_and_commits():
+    client = _policy_client(
+        wireless={"vif_3": _wifi_iface(3)},
+        values={"vif3_net": {"proto": "dhcp"}},
+        dump=[_dump_entry("vif3_net", "192.168.88.10", "192.168.88.1")],
+    )
+    manager = WirelessManager(client, "root")
+    assert manager.ensure_policy_routes() is True
+    client.uci_set.assert_any_call("network", "vif3_net", {"metric": "2003"})
+    client.uci_add.assert_any_call("network", "rule", "vif3_rule", VIF_RULE_VALUES)
+    client.uci_add.assert_any_call("network", "route", "vif3_rt", VIF_ROUTE_VALUES)
+    client.uci_commit.assert_any_call("network")
+    client.call.assert_any_call("rc", "init", {"name": "network", "action": "reload"})
+
+
+def test_ensure_policy_routes_noop_when_clean():
+    client = _policy_client(
+        wireless={"vif_3": _wifi_iface(3)},
+        values={
+            "vif3_net": {"proto": "dhcp", "metric": "2003"},
+            "vif3_rule": {".type": "rule", **VIF_RULE_VALUES},
+            "vif3_rt": {".type": "route", **VIF_ROUTE_VALUES},
+        },
+        dump=[_dump_entry("vif3_net", "192.168.88.10", "192.168.88.1")],
+    )
+    manager = WirelessManager(client, "root")
+    assert manager.ensure_policy_routes() is False
+    client.uci_set.assert_not_called()
+    client.uci_add.assert_not_called()
+    client.uci_commit.assert_not_called()

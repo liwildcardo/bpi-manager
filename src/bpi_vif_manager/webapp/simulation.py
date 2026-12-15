@@ -1,0 +1,289 @@
+"""Business simulation runner: per-client rate-limited large-file download.
+
+Orchestration mirrors the design doc: ONE SSH dispatcher command launches
+the selected clients' curls concurrently (each bound to its own IP, rate
+limited, body discarded); a 2 s poll loop reads interface counters and exit
+codes in a single SSH call and publishes ``sim-progress`` events. At most
+``MAX_CONCURRENT`` downloads run at once; the rest queue and fill free
+slots on later ticks.
+"""
+
+from __future__ import annotations
+
+import threading
+import time
+
+from bpi_vif_manager.simulation import (
+    POLL_SEP,
+    DownloadTarget,
+    build_poll_command,
+    build_start_command,
+    build_stop_command,
+    parse_rx_bytes,
+    parse_statuses,
+    rate_limit_arg,
+)
+from bpi_vif_manager.ssh_utils import ssh_exec
+from bpi_vif_manager.webapp.events import EventBus
+
+MAX_CONCURRENT = 200
+_STATUS_PATH = "/tmp/bpi-sim-status"
+_PID_PATH = "/tmp/bpi-sim-pids"
+_POLL_INTERVAL_S = 2.0
+_STALL_WARN_S = 300.0
+
+_TERMINAL = ("success", "failed", "stopped")
+
+
+class SimulationBusyError(Exception):
+    """A simulation is already running."""
+
+
+class SimulationToolError(Exception):
+    """The device has no usable download tool (curl)."""
+
+
+class SimulationSshError(Exception):
+    """SSH transport itself failed (ssh exits 255) — not a missing tool."""
+
+
+class SimulationSession:
+    def __init__(
+        self,
+        host: str,
+        username: str,
+        events: EventBus,
+        poll_interval: float = _POLL_INTERVAL_S,
+        log=None,
+    ) -> None:
+        self.host = host
+        self.username = username
+        self.events = events
+        self._log = log
+        self._poll_interval = poll_interval
+        self._lock = threading.RLock()
+        self._rows: dict[int, dict] = {}
+        self._queue: list[DownloadTarget] = []
+        self._url = ""
+        self._rate_arg = ""
+        self._prev_raw: dict[int, int] = {}
+        self._baseline: dict[int, int] = {}
+        self._last_progress: dict[int, tuple[float, int]] = {}
+        self._stalled: set[int] = set()
+        self._prev_t: float | None = None
+        self._running = False
+        self._thread: threading.Thread | None = None
+        self._wake = threading.Event()
+
+    @property
+    def running(self) -> bool:
+        return self._running
+
+    def rows(self) -> list[dict]:
+        with self._lock:
+            return [dict(r) for r in sorted(self._rows.values(), key=lambda r: r["index"])]
+
+    def remove_row(self, index: int) -> bool:
+        """Drop one finished row from the progress table (feedback: the user
+        must be able to delete entries). Running/queued rows are refused —
+        their download still occupies a concurrency slot and its exit code
+        must land somewhere."""
+        with self._lock:
+            row = self._rows.get(index)
+            if row is None or row["state"] not in _TERMINAL:
+                return False
+            del self._rows[index]
+            self._prev_raw.pop(index, None)
+            self._baseline.pop(index, None)
+            self._last_progress.pop(index, None)
+            self._stalled.discard(index)
+            self._publish()
+            return True
+
+    def start(self, targets: list[DownloadTarget], url: str, rate_mbps: float) -> dict:
+        with self._lock:
+            if self._running:
+                raise SimulationBusyError("a simulation is already running")
+            skipped = sum(1 for t in targets if not t.ip)
+            queue = [t for t in targets if t.ip]
+            if not queue:
+                self._rows = {}
+                self._publish()
+                return {"started": 0, "queued": 0, "skipped": skipped}
+            probe = ssh_exec(self.host, self.username, "command -v curl", timeout=10)
+            if probe.returncode == 255:
+                # ssh's own failure code: transport/auth, nothing ran remotely.
+                raise SimulationSshError(probe.stderr.strip() or "ssh unreachable")
+            if probe.returncode != 0:
+                raise SimulationToolError("curl not found on device")
+            self._url = url
+            self._rate_arg = rate_limit_arg(rate_mbps)
+            self._rows = {
+                t.index: {
+                    "index": t.index,
+                    "iface": t.iface,
+                    "mac": t.mac,
+                    "ip": t.ip,
+                    "state": "queued",
+                    "bytes": 0,
+                    "speed_bps": 0,
+                }
+                for t in queue
+            }
+            self._queue = list(queue)
+            self._prev_raw = {}
+            self._baseline = self._take_counters()  # per-run byte baseline
+            self._last_progress = {}
+            self._stalled = set()
+            self._prev_t = None
+            first = self._take_next(MAX_CONCURRENT)
+            try:
+                self._launch(first, reset=True)
+            except Exception:
+                for t in first:
+                    self._rows[t.index]["state"] = "failed"
+                self._publish()
+                raise
+            self._running = True
+            self._thread = threading.Thread(target=self._loop, daemon=True)
+            self._thread.start()
+            self._publish()
+            return {"started": len(first), "queued": len(self._queue), "skipped": skipped}
+
+    def stop(self) -> dict:
+        with self._lock:
+            if not self._running:
+                return {"stopped": 0}
+            try:
+                ssh_exec(self.host, self.username, build_stop_command(_PID_PATH), timeout=10)
+            except Exception:  # noqa: BLE001 - marking stopped matters more than kill errors
+                pass
+            stopped = 0
+            for row in self._rows.values():
+                if row["state"] in ("queued", "running"):
+                    row["state"] = "stopped"
+                    stopped += 1
+            self._queue = []
+            self._running = False
+            self._wake.set()
+            self._publish()
+            return {"stopped": stopped}
+
+    # ------------------------------------------------------------------
+    # internals
+    # ------------------------------------------------------------------
+
+    def _take_next(self, n: int) -> list[DownloadTarget]:
+        chunk = self._queue[:n]
+        self._queue = self._queue[n:]
+        for t in chunk:
+            self._rows[t.index]["state"] = "running"
+        return chunk
+
+    def _launch(self, chunk: list[DownloadTarget], reset: bool) -> None:
+        if not chunk:
+            return
+        cmd = build_start_command(
+            chunk, self._url, self._rate_arg, _STATUS_PATH, _PID_PATH, reset=reset
+        )
+        ssh_exec(self.host, self.username, cmd, timeout=15)
+
+    def _take_counters(self) -> dict[int, int]:
+        """Per-run rx counter baseline keyed by client index ({} on failure)."""
+        ifaces = {r["index"]: r["iface"] for r in self._rows.values()}
+        if not ifaces:
+            return {}
+        try:
+            out = ssh_exec(
+                self.host,
+                self.username,
+                build_poll_command(_STATUS_PATH, sorted(set(ifaces.values()))),
+                timeout=10,
+            ).stdout or ""
+        except Exception:  # noqa: BLE001 - no baseline: fall back to first sight
+            return {}
+        rx = parse_rx_bytes(out.partition(POLL_SEP)[0])
+        return {idx: rx.get(iface, 0) for idx, iface in ifaces.items()}
+
+    def _emit(self, level: str, key: str, **params) -> None:
+        if self._log is not None:
+            try:
+                self._log(level, key, **params)
+            except Exception:  # noqa: BLE001 - logging must never kill the runner
+                pass
+
+    def _tick(self, now: float | None = None) -> None:
+        now = time.monotonic() if now is None else now
+        with self._lock:
+            if not self._running:
+                return
+            ifaces = sorted({r["iface"] for r in self._rows.values()})
+            try:
+                out = ssh_exec(
+                    self.host, self.username, build_poll_command(_STATUS_PATH, ifaces), timeout=10
+                ).stdout or ""
+            except Exception:  # noqa: BLE001 - transient read failure: skip cycle
+                return
+            rx_text, _, status_text = out.partition(POLL_SEP)
+            rx = parse_rx_bytes(rx_text)
+            codes = parse_statuses(status_text)
+            elapsed = max(now - (self._prev_t if self._prev_t is not None else now), 1e-6)
+            for row in self._rows.values():
+                if row["state"] != "running":
+                    continue
+                raw = rx.get(row["iface"], self._prev_raw.get(row["index"], 0))
+                base = self._baseline.setdefault(row["index"], raw)
+                if raw < base:  # counter reset (device reboot): re-baseline
+                    self._baseline[row["index"]] = raw
+                    base = raw
+                row["bytes"] = max(0, raw - base)
+                if row["index"] in self._prev_raw:
+                    delta = raw - self._prev_raw[row["index"]]
+                    row["speed_bps"] = max(0, int(delta / elapsed))
+                else:
+                    row["speed_bps"] = 0
+                self._prev_raw[row["index"]] = raw
+                # Stall detection: no progress and no exit code for too long.
+                progress = self._last_progress.get(row["index"])
+                if progress is not None and progress[1] != raw:
+                    self._last_progress[row["index"]] = (now, raw)
+                elif progress is None:
+                    self._last_progress[row["index"]] = (now, raw)
+                elif row["index"] not in self._stalled and now - progress[0] > _STALL_WARN_S:
+                    self._stalled.add(row["index"])
+                    self._emit("WARN", "sim_stall", index=row["index"])
+                if row["index"] in codes:
+                    row["state"] = "success" if codes[row["index"]] == 0 else "failed"
+            free = MAX_CONCURRENT - sum(1 for r in self._rows.values() if r["state"] == "running")
+            if self._queue and free > 0:
+                chunk = self._take_next(free)
+                try:
+                    self._launch(chunk, reset=False)
+                except Exception as e:  # noqa: BLE001 - keep the poll thread alive
+                    for t in chunk:
+                        self._rows[t.index]["state"] = "failed"
+                    self._emit("ERROR", "sim_launch_failed", error=e)
+            self._prev_t = now
+            if self._rows and all(r["state"] in _TERMINAL for r in self._rows.values()):
+                self._running = False
+                self._wake.set()
+                ok = sum(1 for r in self._rows.values() if r["state"] == "success")
+                fail = sum(1 for r in self._rows.values() if r["state"] == "failed")
+                self._emit("INFO", "sim_finished", ok=ok, fail=fail)
+            self._publish()
+
+    def _loop(self) -> None:
+        while self._running:
+            self._wake.wait(self._poll_interval)
+            self._wake.clear()
+            if not self._running:
+                break
+            try:
+                self._tick()
+            except Exception as e:  # noqa: BLE001 - never let the poll thread die
+                self._emit("ERROR", "sim_poll_error", error=e)
+
+    def _publish(self) -> None:
+        self.events.publish(
+            {"type": "sim-progress", "running": self._running, "rows": self.rows()}
+        )

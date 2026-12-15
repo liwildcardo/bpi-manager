@@ -5,6 +5,10 @@ from __future__ import annotations
 import shlex
 import subprocess
 
+# Windows: spawn ssh hidden so a windowed GUI build (PyInstaller --windowed)
+# never flashes a console window. 0 on other platforms (ignored there).
+CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
 
 def ssh_exec(
     host: str,
@@ -36,6 +40,7 @@ def ssh_exec(
         timeout=timeout,
         capture_output=True,
         text=True,
+        creationflags=CREATE_NO_WINDOW,
     )
 
 
@@ -77,4 +82,5 @@ def upload_file(
             timeout=timeout,
             capture_output=True,
             text=True,
+            creationflags=CREATE_NO_WINDOW,
         )

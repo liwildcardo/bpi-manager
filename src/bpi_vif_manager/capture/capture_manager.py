@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import subprocess
 
-from bpi_vif_manager.ssh_utils import ssh_exec
+from bpi_vif_manager.ssh_utils import CREATE_NO_WINDOW, ssh_exec
 
 
 class CaptureManager:
@@ -53,6 +53,7 @@ class CaptureManager:
                 ],
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
+                creationflags=CREATE_NO_WINDOW,
             )
             return proc
         except Exception:

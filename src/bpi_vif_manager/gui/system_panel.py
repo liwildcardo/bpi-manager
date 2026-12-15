@@ -222,10 +222,10 @@ class SystemPanel(QWidget):
         d, h = divmod(h, 24)
         self._uptime_label.setText(f"{tr('uptime')}: {d}d {h}h {m}m")
 
-        # CPU load
+        # CPU load (raw load averages; ubus Q16 is normalized at collection)
         load = info.get("load", [0, 0, 0])
         self._load_label.setText(
-            f"{tr('cpu_load')}: {load[0] / 100:.2f} / {load[1] / 100:.2f} / {load[2] / 100:.2f}"
+            f"{tr('cpu_load')}: {load[0]:.2f} / {load[1]:.2f} / {load[2]:.2f}"
         )
 
         # Memory
@@ -254,11 +254,25 @@ class SystemPanel(QWidget):
         self._wifi5g_temp_label.setText(f"WiFi 5G: {w5g:.0f}°C")
 
     def update_fan_status(self, status: dict) -> None:
+        """Sync the fan radios from the device state (read-only, no write-back)."""
         enable = status.get("enable", 1)
-        self._fan_auto.setChecked(enable == 1)
-        if enable == 2:
-            pwm = status.get("pwm", 0)
-            if pwm > 0:
-                self._fan_on.setChecked(True)
-            else:
-                self._fan_off.setChecked(True)
+        if enable == 1:
+            self.set_fan_mode_selected("auto")
+        elif enable == 2:
+            # PWM polarity on BPi-R3 Mini is inverted: pwm=0 → full speed ("on"),
+            # pwm=255 → stopped ("off").
+            self.set_fan_mode_selected("on" if status.get("pwm", 0) == 0 else "off")
+
+    def set_fan_mode_selected(self, mode: str) -> None:
+        """Reflect a fan mode in the radios without emitting fan_mode_changed."""
+        buttons = {"auto": self._fan_auto, "on": self._fan_on, "off": self._fan_off}
+        btn = buttons.get(mode)
+        if btn is None:
+            return
+        for b in buttons.values():
+            b.blockSignals(True)
+        try:
+            btn.setChecked(True)
+        finally:
+            for b in buttons.values():
+                b.blockSignals(False)

@@ -54,7 +54,13 @@ class UbusClient:
     _UNAUTHENTICATED_TOKEN = "00000000000000000000000000000000"
 
     def login(self, username: str, password: str) -> bool:
-        """Authenticate with ubus and store session token."""
+        """Authenticate with ubus and store session token.
+
+        Returns False only for credential-level rejection (ubus status such
+        as PERMISSION_DENIED). Transport and protocol failures propagate as
+        UbusError — swallowing them made an unreachable device look like a
+        wrong password ("认证失败" for a dead link).
+        """
         self._request_id = 0
         self.session_token = None
         try:
@@ -71,7 +77,13 @@ class UbusClient:
                 self.session_token = result["ubus_rpc_session"]
                 return True
             return False
-        except UbusError:
+        except UbusError as e:
+            # status_code 10 = CONNECTION_FAILED (local or device reported);
+            # negative codes = JSON-RPC level errors (e.g. missing
+            # uhttpd-mod-ubus). Both are infrastructure problems, not
+            # credential problems.
+            if e.status_code == 10 or e.status_code < 0:
+                raise
             return False
 
     def call(self, obj: str, method: str, params: dict | list | None = None) -> dict | list:

@@ -115,6 +115,17 @@ _TRANSLATIONS: dict[str, dict[str, str]] = {
     "create_vif_failed": {"en": "Create VIF failed: {error}", "zh": "创建 VIF 失败: {error}"},
     "deleting_vif": {"en": "Deleting VIF-{index}...", "zh": "正在删除 VIF-{index}..."},
     "vif_deleted": {"en": "VIF-{index} deleted.", "zh": "VIF-{index} 已删除。"},
+    "deleting_vifs": {
+        "en": "Deleting VIFs: {indices}...",
+        "zh": "正在删除 VIF：{indices}...",
+    },
+    "vifs_deleted": {"en": "VIFs deleted: {indices}.", "zh": "VIF 已删除：{indices}。"},
+    "reconnect": {"en": "Reconnect", "zh": "重连"},
+    "reconnecting_vifs": {
+        "en": "Reconnecting VIFs: {indices}...",
+        "zh": "正在重连 VIF：{indices}...",
+    },
+    "vifs_reconnect_done": {"en": "Reconnect finished.", "zh": "重连完成。"},
     "delete_vif_failed": {"en": "Delete VIF failed: {error}", "zh": "删除 VIF 失败: {error}"},
     # ScanPanel
     "radio": {"en": "Radio:", "zh": "Radio:"},
@@ -190,6 +201,7 @@ _TRANSLATIONS: dict[str, dict[str, str]] = {
     "client_mac": {"en": "MAC Address", "zh": "MAC 地址"},
     "client_ip": {"en": "IP Address", "zh": "IP 地址"},
     "client_status": {"en": "Status", "zh": "状态"},
+    "client_select": {"en": "Select", "zh": "选择"},
     "status_online": {"en": "online", "zh": "在线"},
     "status_offline": {"en": "offline", "zh": "离线"},
     "status_disconnect": {"en": "disconnect", "zh": "未关联"},

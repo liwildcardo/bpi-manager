@@ -22,6 +22,8 @@ class ConnectionBar(QWidget):
 
     def __init__(self, parent=None):
         super().__init__(parent)
+        self._connected = False
+        self._conn_info = ""
         layout = QHBoxLayout(self)
         layout.setContentsMargins(4, 4, 4, 4)
 
@@ -63,8 +65,7 @@ class ConnectionBar(QWidget):
         self._pwd_label.setText(tr("password"))
         self._connect_btn.setText(tr("connect"))
         self._disconnect_btn.setText(tr("disconnect"))
-        if not self._connect_btn.isEnabled():
-            self._status_label.setText(tr("disconnected"))
+        self._render_status()
 
     def _on_connect(self) -> None:
         host = self._host_input.text().strip()
@@ -74,13 +75,19 @@ class ConnectionBar(QWidget):
             self.connect_clicked.emit(host, username, password)
 
     def set_connected(self, connected: bool, info: str = "") -> None:
+        self._connected = connected
+        self._conn_info = info
         self._connect_btn.setEnabled(not connected)
         self._disconnect_btn.setEnabled(connected)
         self._host_input.setEnabled(not connected)
         self._username_input.setEnabled(not connected)
         self._password_input.setEnabled(not connected)
-        if connected:
-            self._status_label.setText(f"{tr('connected')} {info}")
+        self._render_status()
+
+    def _render_status(self) -> None:
+        """Render the status label from the remembered connection state."""
+        if self._connected:
+            self._status_label.setText(f"{tr('connected')} {self._conn_info}")
             self._status_label.setStyleSheet("color: green;")
         else:
             self._status_label.setText(tr("disconnected"))

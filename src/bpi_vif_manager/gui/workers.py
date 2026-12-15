@@ -130,10 +130,17 @@ class CreateVifWorker(QThread):
         while elapsed_ms < timeout_ms:
             if self._cancelled:
                 return
-            statuses = self.manager.get_interface_statuses()
-            info = statuses.get(net_name, {})
-            if info.get("up", False):
-                associated = True
+            # RF association is the gate: iface `up` only flips at IFS_UP,
+            # which for dhcp requires the lease — waiting on it alone burned
+            # the whole window and reported 'association timeout' for a link
+            # that had associated in seconds. `up` stays as a fallback for
+            # devices where assoclist is unavailable.
+            associated = self.manager.get_associated_states([index]).get(index, False)
+            if not associated:
+                statuses = self.manager.get_interface_statuses()
+                info = statuses.get(net_name, {})
+                associated = info.get("up", False)
+            if associated:
                 self.log.emit(
                     f"[{step}/{total}] VIF-{index} associated (after {elapsed_ms / 1000:.1f}s)",
                     "INFO",
@@ -193,23 +200,103 @@ class CreateVifWorker(QThread):
             self.vif_result.emit(index, "offline", "")
 
 
-class DeleteVifWorker(QThread):
-    """Delete a VIF by index."""
+class DeleteVifsWorker(QThread):
+    """Delete VIFs by index in one batch: one commit + one wireless restart."""
 
+    log = Signal(str, str)  # message, level ("INFO"/"WARN"/"ERROR")
     completed = Signal()
-    error = Signal(str)
 
-    def __init__(self, manager: WirelessManager, index: int, parent=None):
+    def __init__(self, manager: WirelessManager, indices: list[int], parent=None):
         super().__init__(parent)
         self.manager = manager
-        self.index = index
+        self.indices = indices
 
-    def run(self):
+    def run(self) -> None:
         try:
-            self.manager.delete_vif(self.index)
-            self.completed.emit()
+            self.manager.delete_vifs(self.indices)
         except Exception as e:
-            self.error.emit(f"Delete VIF failed: {e}")
+            self.log.emit(f"Delete VIFs {self.indices} failed: {e}", "ERROR")
+        self.completed.emit()
+
+
+class ReconnectVifsWorker(QThread):
+    """Reconnect VIFs according to their current state.
+
+    - associated without IP: redo the DHCP process only (association kept)
+    - not associated: force re-association (interface bounce), then DHCP
+    - online: skipped (logged)
+    """
+
+    log = Signal(str, str)  # message, level ("INFO"/"WARN"/"ERROR")
+    completed = Signal()
+
+    ASSOC_TIMEOUT_S = 30
+    ASSOC_POLL_S = 0.5
+    DHCP_RETRIES = 3
+    DHCP_RETRY_INTERVAL_S = 5
+
+    def __init__(self, manager: WirelessManager, indices: list[int], parent=None):
+        super().__init__(parent)
+        self.manager = manager
+        self.indices = indices
+
+    def run(self) -> None:
+        for idx in self.indices:
+            net_name = self.manager.get_vif_network_name(idx)
+            associated = self._is_associated(idx)
+            ip = self._current_ip(net_name)
+            if associated and ip:
+                self.log.emit(f"VIF-{idx} already online ({ip}), skipped", "INFO")
+                continue
+            if associated:
+                self.log.emit(f"VIF-{idx} associated without IP, redoing DHCP...", "INFO")
+            else:
+                self.log.emit(f"VIF-{idx} not associated, re-associating...", "INFO")
+                self.manager.restart_interface(net_name)
+                if not self._wait_associated(idx):
+                    self.log.emit(f"VIF-{idx} re-association timeout, skipped", "WARN")
+                    continue
+            self._redo_dhcp(idx, net_name)
+        self.completed.emit()
+
+    def _is_associated(self, idx: int) -> bool:
+        try:
+            return bool(self.manager.get_associated_states([idx]).get(idx, False))
+        except Exception:
+            return False
+
+    def _current_ip(self, net_name: str) -> str:
+        try:
+            info = self.manager.get_interface_statuses().get(net_name, {})
+        except Exception:
+            return ""
+        return info.get("ip", "") if isinstance(info, dict) else ""
+
+    def _wait_associated(self, idx: int) -> bool:
+        """Poll for wireless association after a re-association attempt."""
+        elapsed = 0.0
+        while elapsed < self.ASSOC_TIMEOUT_S:
+            if self._is_associated(idx):
+                return True
+            time.sleep(self.ASSOC_POLL_S)
+            elapsed += self.ASSOC_POLL_S
+        return False
+
+    def _redo_dhcp(self, idx: int, net_name: str) -> None:
+        """Re-run the DHCP process, mirroring the create-VIF retry rhythm."""
+        for attempt in range(1, self.DHCP_RETRIES + 1):
+            ip = self._current_ip(net_name)
+            if ip:
+                self.log.emit(f"VIF-{idx} DHCP success: {ip}", "INFO")
+                return
+            self.log.emit(f"VIF-{idx} DHCP attempt {attempt}/{self.DHCP_RETRIES}...", "INFO")
+            self.manager.renew_dhcp(net_name)
+            time.sleep(self.DHCP_RETRY_INTERVAL_S)
+        ip = self._current_ip(net_name)
+        if ip:
+            self.log.emit(f"VIF-{idx} DHCP success (delayed): {ip}", "INFO")
+        else:
+            self.log.emit(f"VIF-{idx} DHCP failed after {self.DHCP_RETRIES} attempts", "WARN")
 
 
 class StatusPollWorker(QThread):

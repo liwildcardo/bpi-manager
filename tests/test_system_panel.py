@@ -3,6 +3,44 @@ from PySide6.QtWidgets import QScrollArea
 from bpi_vif_manager.gui.system_panel import SystemPanel
 
 
+def test_update_fan_status_does_not_write_back(qapp):
+    """Reading device state must not trigger fan_mode_changed (no write-back)."""
+    panel = SystemPanel()
+    got: list[str] = []
+    panel.fan_mode_changed.connect(got.append)
+    panel.update_fan_status({"enable": 2, "pwm": 255})
+    assert panel._fan_off.isChecked()
+    assert got == []
+
+
+def test_update_fan_status_maps_inverted_pwm_polarity(qapp):
+    """pwm=0 is full speed ('on'); pwm=255 is stopped ('off') on this board."""
+    panel = SystemPanel()
+    panel.update_fan_status({"enable": 2, "pwm": 0})
+    assert panel._fan_on.isChecked()
+    panel.update_fan_status({"enable": 2, "pwm": 255})
+    assert panel._fan_off.isChecked()
+    panel.update_fan_status({"enable": 1, "pwm": 128})
+    assert panel._fan_auto.isChecked()
+
+
+def test_fan_radio_click_still_emits_mode(qapp):
+    panel = SystemPanel()
+    got: list[str] = []
+    panel.fan_mode_changed.connect(got.append)
+    panel._fan_on.setChecked(True)
+    assert got == ["on"]
+
+
+def test_set_fan_mode_selected_updates_radio_silently(qapp):
+    panel = SystemPanel()
+    got: list[str] = []
+    panel.fan_mode_changed.connect(got.append)
+    panel.set_fan_mode_selected("auto")
+    assert panel._fan_auto.isChecked()
+    assert got == []
+
+
 def test_lan_group_initially_disabled(qapp):
     panel = SystemPanel()
     assert not panel._lan_input.isEnabled()

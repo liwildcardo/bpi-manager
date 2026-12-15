@@ -207,6 +207,40 @@ class TestDeleteVif:
         assert "rc.init" in methods
 
 
+def test_delete_vifs_removes_every_index_and_restarts_once():
+    client = MagicMock()
+    wm = WirelessManager(client)
+    wm.delete_vifs([0, 2])
+    deleted_sections = [args[1] for args, _kwargs in client.uci_delete.call_args_list]
+    assert "vif_0" in deleted_sections
+    assert "vif_2" in deleted_sections
+    assert "vif_1" not in deleted_sections
+    assert client.uci_commit.call_count == 3
+    client.call.assert_called_once_with("rc", "init", {"name": "wireless", "action": "restart"})
+
+
+def test_restart_interface_bounces_interface_via_ssh(monkeypatch):
+    calls: list[tuple[str, str, str]] = []
+    monkeypatch.setattr(
+        "bpi_vif_manager.wireless_manager.ssh_exec",
+        lambda host, username, cmd, timeout=0: calls.append((host, username, cmd)),
+    )
+    client = MagicMock()
+    client.host = "192.168.1.1"
+    wm = WirelessManager(client, username="root")
+    assert wm.restart_interface("vif0_net") is True
+    assert calls == [("192.168.1.1", "root", "ifdown vif0_net && ifup vif0_net")]
+
+
+def test_restart_interface_reports_ssh_failure(monkeypatch):
+    def boom(host, username, cmd, timeout=0):
+        raise RuntimeError("ssh down")
+
+    monkeypatch.setattr("bpi_vif_manager.wireless_manager.ssh_exec", boom)
+    wm = WirelessManager(MagicMock())
+    assert wm.restart_interface("vif0_net") is False
+
+
 class TestGetVifStatus:
     def test_returns_vif_status_for_existing_vif(self, manager: WirelessManager):
         status = manager.get_vif_status(0)
@@ -286,6 +320,66 @@ def test_get_associated_states_missing_iface_is_false():
     assert wm.get_associated_states([5]) == {5: False}
 
 
+def test_get_associated_states_falls_back_to_device_without_l3_device():
+    """netifd omits `l3_device` until the iface reaches IFS_UP (no lease yet).
+
+    Regression: a STA that is RF-associated but still waiting for DHCP had no
+    l3_device in the dump, so the netdev lookup failed and the client reported
+    `disconnect` while the AP listed it as connected (reproduced live on
+    device: assoclist returned the AP, tool showed 未关联).
+    """
+    client = MagicMock()
+
+    def call(obj, method, params=None):
+        if obj == "network.interface" and method == "dump":
+            # pre-lease dump shape: `device` present, `l3_device` absent
+            return {
+                "interface": [
+                    {"interface": "vif0_net", "device": "phy1-sta0", "up": False},
+                ]
+            }
+        if obj == "iwinfo" and method == "assoclist":
+            assert params["device"] == "phy1-sta0"
+            return {"results": [{"mac": "8C:86:DD:48:92:C2"}]}
+        raise AssertionError(f"unexpected call: {obj}.{method}")
+
+    client.call.side_effect = call
+    wm = WirelessManager(client)
+    assert wm.get_associated_states([0]) == {0: True}
+
+
+def test_get_associated_states_no_netdev_at_all_is_false():
+    client = MagicMock()
+
+    def call(obj, method, params=None):
+        if obj == "network.interface" and method == "dump":
+            return {"interface": [{"interface": "vif0_net"}]}  # no device, no l3_device
+        raise AssertionError(f"unexpected call: {obj}.{method}")
+
+    client.call.side_effect = call
+    wm = WirelessManager(client)
+    assert wm.get_associated_states([0]) == {0: False}
+
+
 def test_client_property_exposes_ubus_client():
     client = MagicMock()
     assert WirelessManager(client).client is client
+
+
+def test_normalize_system_info_load_from_ubus_q16():
+    """ubus `system info` reports load averages as Q16 fixed point on the
+    target firmware — measured on the device: {"load": [39840, 43616,
+    38240]} while /proc/loadavg read 0.61 0.67 0.58. Consumers (desktop
+    SystemPanel, web SystemTab, web rail meter) expect raw load averages."""
+    from bpi_vif_manager.wireless_manager import normalize_system_info
+
+    out = normalize_system_info({"uptime": 365415, "load": [39840, 43616, 38240]})
+    assert out["load"] == pytest.approx([0.61, 0.67, 0.58], abs=0.01)
+
+    # Already-raw payloads pass through untouched.
+    raw = normalize_system_info({"load": [0.61, 0.67, 0.58]})
+    assert raw["load"] == [0.61, 0.67, 0.58]
+
+    # Missing / malformed load is left alone.
+    assert "load" not in normalize_system_info({"uptime": 1})
+    assert normalize_system_info({"load": "n/a"})["load"] == "n/a"

@@ -31,9 +31,10 @@ from bpi_vif_manager.gui.workers import (
     ConnectWorker,
     CreateVifWorker,
     CreateWiredClientsWorker,
-    DeleteVifWorker,
+    DeleteVifsWorker,
     DeleteWiredClientsWorker,
     InstallPackagesWorker,
+    ReconnectVifsWorker,
     ScanWorker,
     StatusPollWorker,
     WiredPollWorker,
@@ -124,8 +125,9 @@ class MainWindow(QMainWindow):
         self._conn_bar.disconnect_clicked.connect(self._on_disconnect)
         self._scan_panel.scan_requested.connect(self._on_scan)
         self._scan_panel.vif_create_requested.connect(self._on_create_vif)
-        self._client_panel.vif_delete_requested.connect(self._on_delete_vif)
+        self._client_panel.vif_delete_requested.connect(self._on_delete_vifs)
         self._client_panel.vif_delete_all_requested.connect(self._on_delete_all_vifs)
+        self._client_panel.vif_reconnect_requested.connect(self._on_reconnect_vifs)
         self._system_panel.refresh_requested.connect(self._refresh_system_info)
         self._system_panel.fan_mode_changed.connect(self._on_fan_mode_changed)
         self._system_panel.lan_ip_apply_requested.connect(self._on_apply_lan_ip)
@@ -396,7 +398,15 @@ class MainWindow(QMainWindow):
         self._capture_panel.set_radios(radios)
         self._max_stas = manager.get_max_stas()
         self._scan_panel.set_max_stas(self._max_stas)
-        self._system_panel.set_fan_visible(manager.has_fan_hardware())
+        has_fan = manager.has_fan_hardware()
+        self._system_panel.set_fan_visible(has_fan)
+        if has_fan:
+            # 采用自动温控作为连接后的初始风扇模式
+            if manager.set_fan_mode("auto"):
+                self._system_panel.set_fan_mode_selected("auto")
+                self._log_panel.log(tr("fan_mode_set", mode="auto"))
+            else:
+                self._log_panel.log(tr("fan_mode_failed"), "ERROR")
         self._system_panel.set_lan_ip_enabled(True)
         self._system_panel.set_install_enabled(True)
         self._conn_bar.setEnabled(True)
@@ -554,7 +564,7 @@ class MainWindow(QMainWindow):
 
         self._vif_operation_in_progress = True
         self._scan_panel.set_scan_enabled(False)
-        self._client_panel.set_delete_enabled(False)
+        self._client_panel.set_actions_enabled(False)
 
         # Build configs for batch creation
         configs: list[VifConfig] = []
@@ -613,7 +623,7 @@ class MainWindow(QMainWindow):
             return
         self._vif_operation_in_progress = True
         self._scan_panel.set_scan_enabled(False)
-        self._client_panel.set_delete_enabled(False)
+        self._client_panel.set_actions_enabled(False)
         self._log_panel.log(tr("deleting_all_vifs"))
         self._cleanup_worker = _CleanupWorker(self._manager, None, self)
         self._cleanup_worker.finished.connect(self._on_all_deleted)
@@ -627,10 +637,10 @@ class MainWindow(QMainWindow):
         self._clear_vif_operation_lock()
         self._restart_polling()
 
-    def _on_delete_vif(self, index: int) -> None:
+    def _on_delete_vifs(self, indices: list[int]) -> None:
         if self._lan_ip_change_in_progress():
             return
-        if not self._manager:
+        if not self._manager or not indices:
             return
         if self._vif_operation_in_progress:
             self._log_panel.log(tr("vif_op_in_progress"), "WARN")
@@ -638,12 +648,13 @@ class MainWindow(QMainWindow):
 
         self._vif_operation_in_progress = True
         self._scan_panel.set_scan_enabled(False)
-        self._client_panel.set_delete_enabled(False)
+        self._client_panel.set_actions_enabled(False)
 
-        self._log_panel.log(tr("deleting_vif", index=index))
-        self._delete_worker = DeleteVifWorker(self._manager, index, self)
-        self._delete_worker.completed.connect(lambda: self._on_vif_deleted(index))
-        self._delete_worker.error.connect(lambda msg: self._on_vif_operation_error(msg))
+        index_text = ", ".join(str(i) for i in indices)
+        self._log_panel.log(tr("deleting_vifs", indices=index_text))
+        self._delete_worker = DeleteVifsWorker(self._manager, list(indices), self)
+        self._delete_worker.log.connect(self._log_panel.log)
+        self._delete_worker.completed.connect(lambda: self._on_vifs_deleted(indices))
         self._delete_worker.start()
 
     def _remove_vif_index(self, index: int) -> None:
@@ -653,9 +664,35 @@ class MainWindow(QMainWindow):
                 radio_indices.remove(index)
                 break
 
-    def _on_vif_deleted(self, index: int) -> None:
-        self._log_panel.log(tr("vif_deleted", index=index))
-        self._remove_vif_index(index)
+    def _on_vifs_deleted(self, indices: list[int]) -> None:
+        self._log_panel.log(tr("vifs_deleted", indices=", ".join(str(i) for i in indices)))
+        for index in indices:
+            self._remove_vif_index(index)
+        self._clear_vif_operation_lock()
+        self._restart_polling()
+
+    def _on_reconnect_vifs(self, indices: list[int]) -> None:
+        if self._lan_ip_change_in_progress():
+            return
+        if not self._manager or not indices:
+            return
+        if self._vif_operation_in_progress:
+            self._log_panel.log(tr("vif_op_in_progress"), "WARN")
+            return
+
+        self._vif_operation_in_progress = True
+        self._scan_panel.set_scan_enabled(False)
+        self._client_panel.set_actions_enabled(False)
+
+        index_text = ", ".join(str(i) for i in indices)
+        self._log_panel.log(tr("reconnecting_vifs", indices=index_text))
+        self._reconnect_worker = ReconnectVifsWorker(self._manager, list(indices), self)
+        self._reconnect_worker.log.connect(self._log_panel.log)
+        self._reconnect_worker.completed.connect(self._on_vifs_reconnected)
+        self._reconnect_worker.start()
+
+    def _on_vifs_reconnected(self) -> None:
+        self._log_panel.log(tr("vifs_reconnect_done"))
         self._clear_vif_operation_lock()
         self._restart_polling()
 
@@ -665,14 +702,10 @@ class MainWindow(QMainWindow):
         self._clear_vif_operation_lock()
         self._restart_polling()
 
-    def _on_vif_operation_error(self, msg: str) -> None:
-        self._log_panel.log(msg, "ERROR")
-        self._clear_vif_operation_lock()
-
     def _clear_vif_operation_lock(self) -> None:
         self._vif_operation_in_progress = False
         self._scan_panel.set_scan_enabled(True)
-        self._client_panel.set_delete_enabled(True)
+        self._client_panel.set_actions_enabled(True)
 
     def _start_polling(self) -> None:
         all_indices = self._all_vif_indices()

@@ -11,6 +11,31 @@ from bpi_vif_manager.ubus_client import UbusClient
 
 _DEFAULT_MAX_STAS = 19
 
+# ubus `system info` reports load averages as Q16 fixed point on the target
+# firmware — measured on hardware: {"load": [39840, 43616, 38240]} while
+# /proc/loadavg read "0.61 0.67 0.58" (39840 / 65536 = 0.608). Values at or
+# below the threshold are already raw load averages and pass through.
+_LOAD_Q16_SCALE = 65536.0
+_LOAD_Q16_MIN = 100
+
+
+def normalize_system_info(info: dict) -> dict:
+    """Normalize an ubus `system info` payload in place for consumers.
+
+    Only `load` is touched: Q16 fixed point → raw load-average floats,
+    the contract every display path (desktop SystemPanel, web SystemTab,
+    web rail meter) formats from.
+    """
+    load = info.get("load")
+    if (
+        isinstance(load, list)
+        and load
+        and all(isinstance(v, (int, float)) for v in load)
+        and max(load) > _LOAD_Q16_MIN
+    ):
+        info["load"] = [v / _LOAD_Q16_SCALE for v in load]
+    return info
+
 
 class WirelessManager:
     """Orchestrates VIF creation, deletion, scanning, and status queries."""
@@ -242,7 +267,7 @@ class WirelessManager:
         try:
             board = self._client.call("system", "board", {})
             info = self._client.call("system", "info", {})
-            return {"board": board, "info": info}
+            return {"board": board, "info": normalize_system_info(info)}
         except Exception:
             return {}
 
@@ -362,8 +387,14 @@ class WirelessManager:
         Unlike the network-interface state, this reflects the actual wireless
         link: a STA kicked off the AP (deauth/interference) has an empty
         assoclist even while its old interface/IP linger. The netdev name comes
-        from network.interface dump (l3_device): the network.wireless ubus
-        object is not accessible over ubus-rpc on this device.
+        from network.interface dump: the network.wireless ubus object is not
+        accessible over ubus-rpc on this device.
+
+        netifd only emits ``l3_device`` once the interface reached IFS_UP
+        (dhcp lease bound), so a STA that is associated but has no lease yet
+        would have no l3_device — fall back to ``device``, which is present in
+        every dump entry. Without the fallback that state reads as
+        "not associated" and the client shows 未关联 while the AP lists it.
         """
         out: dict[int, bool] = {idx: False for idx in indices}
         try:
@@ -374,7 +405,7 @@ class WirelessManager:
         if isinstance(dump, dict):
             for iface in dump.get("interface", []):
                 name = iface.get("interface", "")
-                dev = iface.get("l3_device", "")
+                dev = iface.get("l3_device") or iface.get("device", "")
                 if name and dev:
                     netdev_by_net[name] = dev
         for idx in indices:
@@ -393,6 +424,24 @@ class WirelessManager:
         """Trigger DHCP renew for a network interface."""
         try:
             self._client.call("network.interface", "renew", {"interface": network_name})
+            return True
+        except Exception:
+            return False
+
+    def restart_interface(self, network_name: str) -> bool:
+        """Bounce a network interface via SSH to force re-association + DHCP.
+
+        ifdown/ifup is the canonical netifd path for a STA link: it tears the
+        wireless association and the DHCP lease down together, then re-associates
+        and runs DHCP again on the way up.
+        """
+        try:
+            ssh_exec(
+                self._client.host,
+                self._ssh_username,
+                f"ifdown {network_name} && ifup {network_name}",
+                timeout=30,
+            )
             return True
         except Exception:
             return False
@@ -418,8 +467,8 @@ class WirelessManager:
         except Exception:
             return None
 
-    def delete_vif(self, index: int) -> None:
-        """Delete a VIF by index, removing all related UCI configs."""
+    def _remove_vif_sections(self, index: int) -> None:
+        """Remove all UCI sections belonging to one VIF (no commit/restart)."""
         section = f"vif_{index}"
         network = f"vif{index}_net"
         zone_cfg = f"vif{index}_zone_cfg"
@@ -437,10 +486,22 @@ class WirelessManager:
             except Exception:
                 pass  # Section may not exist
 
+    def _commit_and_restart(self) -> None:
         self._client.uci_commit("wireless")
         self._client.uci_commit("network")
         self._client.uci_commit("firewall")
         self._restart_wireless()
+
+    def delete_vif(self, index: int) -> None:
+        """Delete a VIF by index, removing all related UCI configs."""
+        self._remove_vif_sections(index)
+        self._commit_and_restart()
+
+    def delete_vifs(self, indices: list[int]) -> None:
+        """Delete VIFs in one batch: one commit + one wireless restart."""
+        for index in indices:
+            self._remove_vif_sections(index)
+        self._commit_and_restart()
 
     def get_vif_status(self, index: int) -> VifStatus | None:
         """Get VIF config status from UCI (no live runtime status)."""

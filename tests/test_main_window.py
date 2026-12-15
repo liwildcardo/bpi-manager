@@ -63,7 +63,8 @@ def test_device_ops_blocked_during_lan_change(qapp, monkeypatch):
     for name in (
         "ScanWorker",
         "CreateVifWorker",
-        "DeleteVifWorker",
+        "DeleteVifsWorker",
+        "ReconnectVifsWorker",
         "_CleanupWorker",
         "CaptureWorker",
         "CaptureManager",
@@ -80,12 +81,13 @@ def test_device_ops_blocked_during_lan_change(qapp, monkeypatch):
 
     w._on_scan("radio0")
     w._on_create_vif(0, "radio0", "ssid", "bssid", "psk2", "pw")
-    w._on_delete_vif(0)
+    w._on_delete_vifs([0])
+    w._on_reconnect_vifs([0])
     w._on_delete_all_vifs()
     w._on_start_capture({"2g": True, "5g": False, "2g_channel": 36, "2g_bw": "HT20"})
 
     busy = tr("lan_ip_busy")
-    assert len(logs) == 5
+    assert len(logs) == 6
     assert all(msg == busy for msg, _ in logs)
     assert w._capture_workers == {}
 
@@ -196,6 +198,51 @@ def test_vif_result_wakes_poll_worker(qapp):
     w._poll_worker.wake.assert_called_once()
 
 
+def test_delete_vifs_starts_batch_worker_with_indices(qapp, monkeypatch):
+    from bpi_vif_manager.gui import main_window as mw
+
+    worker_cls = MagicMock()
+    monkeypatch.setattr(mw, "DeleteVifsWorker", worker_cls)
+    w = _window_with_manager(qapp)
+    w._on_delete_vifs([0, 2])
+    worker_cls.assert_called_once_with(w._manager, [0, 2], w)
+    worker_cls.return_value.start.assert_called_once()
+    assert w._vif_operation_in_progress is True
+
+
+def test_delete_vifs_noop_without_indices(qapp, monkeypatch):
+    from bpi_vif_manager.gui import main_window as mw
+
+    worker_cls = MagicMock()
+    monkeypatch.setattr(mw, "DeleteVifsWorker", worker_cls)
+    w = _window_with_manager(qapp)
+    w._on_delete_vifs([])
+    worker_cls.assert_not_called()
+    assert w._vif_operation_in_progress is False
+
+
+def test_vifs_deleted_removes_indices_and_unlocks(qapp, monkeypatch):
+    w = _window_with_manager(qapp)
+    monkeypatch.setattr(w, "_restart_polling", lambda: None)
+    w._vif_indices = {"radio0": [0, 2], "radio1": [5]}
+    w._vif_operation_in_progress = True
+    w._on_vifs_deleted([0, 2])
+    assert w._vif_indices == {"radio0": [], "radio1": [5]}
+    assert w._vif_operation_in_progress is False
+
+
+def test_reconnect_vifs_starts_worker_with_indices(qapp, monkeypatch):
+    from bpi_vif_manager.gui import main_window as mw
+
+    worker_cls = MagicMock()
+    monkeypatch.setattr(mw, "ReconnectVifsWorker", worker_cls)
+    w = _window_with_manager(qapp)
+    w._on_reconnect_vifs([1])
+    worker_cls.assert_called_once_with(w._manager, [1], w)
+    worker_cls.return_value.start.assert_called_once()
+    assert w._vif_operation_in_progress is True
+
+
 # ---------------------------------------------------------------------------
 # Virtual wired clients (Task 6)
 # ---------------------------------------------------------------------------
@@ -250,6 +297,19 @@ def test_connect_discovers_and_self_heals_wired(qapp, monkeypatch):
     w._on_connected(w._manager, [])
     wm_cls.return_value.restore_wan_if_ours.assert_called_once()
     wm_cls.return_value.discover_existing.assert_called_once()
+
+
+def test_connect_sets_fan_mode_to_auto(qapp, monkeypatch):
+    """Connecting must put the fan into auto mode, not leave/write it off."""
+    wm_cls = MagicMock()
+    monkeypatch.setattr("bpi_vif_manager.gui.main_window.WiredManager", wm_cls)
+    monkeypatch.setattr("bpi_vif_manager.gui.main_window.WiredPollWorker", MagicMock())
+    w = _window_with_manager(qapp)
+    w._manager.discover_existing_vifs.return_value = {}
+    wm_cls.return_value.discover_existing.return_value = {}
+    w._on_connected(w._manager, [])
+    w._manager.set_fan_mode.assert_called_once_with("auto")
+    assert w._system_panel._fan_auto.isChecked()
 
 
 def test_connect_keeps_wan_suppressed_with_residual_wired(qapp, monkeypatch):

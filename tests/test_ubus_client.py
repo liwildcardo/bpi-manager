@@ -87,6 +87,38 @@ class TestUbusClientLogin:
         assert not client.is_connected
         assert client.session_token is None
 
+    def test_login_raises_on_connection_failure(self, client: UbusClient, monkeypatch):
+        """Transport errors must propagate, not masquerade as auth failure."""
+        from bpi_vif_manager.ubus_client import UbusError
+
+        def boom(*args, **kwargs):
+            raise UbusError(10, "Connection failed: timed out")
+
+        monkeypatch.setattr(client, "_raw_call", boom)
+        with pytest.raises(UbusError, match="Connection failed"):
+            client.login("root", "pw")
+
+    def test_login_raises_on_jsonrpc_error(self, client: UbusClient, monkeypatch):
+        """JSON-RPC level errors (e.g. missing uhttpd-mod-ubus) must propagate."""
+        from bpi_vif_manager.ubus_client import UbusError
+
+        def boom(*args, **kwargs):
+            raise UbusError(-32601, "Method not found")
+
+        monkeypatch.setattr(client, "_raw_call", boom)
+        with pytest.raises(UbusError, match="Method not found"):
+            client.login("root", "pw")
+
+    def test_login_still_false_on_permission_denied(self, client: UbusClient, monkeypatch):
+        """ubus status 6 = wrong credentials -> False (auth failure path)."""
+        from bpi_vif_manager.ubus_client import UbusError
+
+        def boom(*args, **kwargs):
+            raise UbusError(6, "Permission denied")
+
+        monkeypatch.setattr(client, "_raw_call", boom)
+        assert client.login("root", "bad") is False
+
 
 class TestUbusClientCall:
     def test_call_without_login_raises(self, client: UbusClient):

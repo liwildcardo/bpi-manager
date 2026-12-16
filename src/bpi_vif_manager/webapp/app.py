@@ -21,12 +21,14 @@ from pydantic import BaseModel, Field
 
 from bpi_vif_manager.webapp import localfs
 from bpi_vif_manager.webapp.session import DeviceSession, SessionError
+from bpi_vif_manager.webapp.shutdown_guard import ShutdownGuard
 from bpi_vif_manager.webapp.simulation import (
     MAX_CONCURRENT,
     SimulationBusyError,
     SimulationSshError,
     SimulationToolError,
 )
+from bpi_vif_manager.webapp.single_instance import APP_ID
 
 # ---------------------------------------------------------------------------
 # Request bodies
@@ -380,23 +382,43 @@ def create_app(session: DeviceSession) -> FastAPI:
         return ok({"deleted": session.simulation.remove_row(body.index)})
 
     # ------------------------------------------------------------------
-    # Shutdown
+    # Shutdown lifecycle (explicit exit + tab-close goodbye guard)
     # ------------------------------------------------------------------
+
+    def _cleanup_and_stop() -> None:
+        # Device cleanup can block on network I/O and must never hang the
+        # request or the graceful-shutdown sequence (callers run this in a
+        # background thread).
+        try:
+            session.shutdown()
+        finally:
+            hook = getattr(app.state, "on_shutdown_hook", None)
+            if hook is not None:
+                hook()
+
+    app.state.shutdown_guard = ShutdownGuard(_cleanup_and_stop)
 
     @app.post("/api/shutdown")
     def shutdown() -> JSONResponse:
-        # Respond immediately: device cleanup can block on network I/O and
-        # must never hang the request or the graceful-shutdown sequence.
-        def _run() -> None:
-            try:
-                session.shutdown()
-            finally:
-                hook = getattr(app.state, "on_shutdown_hook", None)
-                if hook is not None:
-                    hook()
-
-        threading.Thread(target=_run, daemon=True).start()
+        threading.Thread(target=_cleanup_and_stop, daemon=True).start()
         return ok({"stopping": True})
+
+    @app.get("/api/ping")
+    def ping() -> JSONResponse:
+        # Instance discovery (launcher reuse check) and a (re)loading page
+        # both mean "this instance is wanted": abort any pending auto-shutdown.
+        app.state.shutdown_guard.cancel()
+        return ok({"app": APP_ID})
+
+    @app.post("/api/hello")
+    def hello() -> JSONResponse:
+        app.state.shutdown_guard.cancel()
+        return ok({"hello": True})
+
+    @app.post("/api/goodbye")
+    def goodbye() -> JSONResponse:
+        app.state.shutdown_guard.schedule()
+        return ok({"scheduled": True})
 
     # ------------------------------------------------------------------
     # SSE event stream
@@ -405,8 +427,10 @@ def create_app(session: DeviceSession) -> FastAPI:
     @app.get("/api/events")
     async def events() -> StreamingResponse:
         q = session.events.subscribe()
+        guard = app.state.shutdown_guard
 
         async def gen():
+            guard.client_connected()
             try:
                 for past in session.events.history():
                     yield f"data: {json_dumps(past)}\n\n"
@@ -419,6 +443,7 @@ def create_app(session: DeviceSession) -> FastAPI:
                     yield f"data: {json_dumps(item)}\n\n"
             finally:
                 # GeneratorExit (client disconnect) or server stop lands here.
+                guard.client_disconnected()
                 session.events.unsubscribe(q)
 
         return StreamingResponse(

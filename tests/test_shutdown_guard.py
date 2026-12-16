@@ -1,0 +1,69 @@
+"""Tests for the goodbye/hello shutdown guard (grace timer + client count)."""
+
+from __future__ import annotations
+
+import time
+from threading import Event
+
+from bpi_vif_manager.webapp.shutdown_guard import ShutdownGuard
+
+
+def test_goodbye_fires_after_grace():
+    calls: list[int] = []
+    fired = Event()
+
+    def on_shutdown() -> None:
+        calls.append(1)
+        fired.set()
+
+    guard = ShutdownGuard(on_shutdown, grace=0.05)
+    guard.schedule()
+
+    assert fired.wait(timeout=1.0)
+    time.sleep(0.15)
+    assert len(calls) == 1
+
+
+def test_cancel_prevents_fire():
+    fired = Event()
+    guard = ShutdownGuard(fired.set, grace=0.05)
+
+    guard.schedule()
+    guard.cancel()
+
+    assert not fired.wait(timeout=0.2)
+
+
+def test_client_connect_cancels_pending():
+    fired = Event()
+    guard = ShutdownGuard(fired.set, grace=0.05)
+
+    guard.schedule()
+    guard.client_connected()
+
+    assert not fired.wait(timeout=0.2)
+    assert guard.active_clients == 1
+
+
+def test_active_client_blocks_fire():
+    fired = Event()
+    guard = ShutdownGuard(fired.set, grace=0.05)
+
+    guard.client_connected()
+    guard.schedule()
+
+    assert not fired.wait(timeout=0.2)
+
+    guard.client_disconnected()
+    guard.schedule()
+
+    assert fired.wait(timeout=1.0)
+
+
+def test_clients_floor_at_zero():
+    guard = ShutdownGuard(lambda: None, grace=0.05)
+
+    guard.client_disconnected()
+    guard.client_disconnected()
+
+    assert guard.active_clients == 0

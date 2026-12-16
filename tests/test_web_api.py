@@ -297,3 +297,67 @@ def test_capture_start_resolves_save_dir(monkeypatch, tmp_path):
         assert expected.is_dir()
         assert spawned and spawned[0].startswith(str(expected))
         s.captures.clear()  # allow the next round
+
+
+# ----------------------------------------------------------------------
+# Shutdown lifecycle routes (ping / hello / goodbye)
+# ----------------------------------------------------------------------
+
+
+def _swap_guard(client, grace: float = 0.05):
+    from threading import Event
+
+    from bpi_vif_manager.webapp.shutdown_guard import ShutdownGuard
+
+    fired = Event()
+    guard = ShutdownGuard(fired.set, grace=grace)
+    client.app.state.shutdown_guard = guard
+    return fired, guard
+
+
+def test_ping_identity_cancels_pending(monkeypatch):
+    from bpi_vif_manager.webapp.single_instance import APP_ID
+
+    client = make_client(monkeypatch)
+    fired, guard = _swap_guard(client)
+
+    body = client.get("/api/ping").json()
+    assert body["ok"] is True
+    assert body["data"]["app"] == APP_ID
+
+    guard.schedule()
+    assert client.get("/api/ping").status_code == 200
+    assert not fired.wait(timeout=0.2)
+
+
+def test_hello_cancels_pending(monkeypatch):
+    client = make_client(monkeypatch)
+    fired, guard = _swap_guard(client)
+
+    guard.schedule()
+    body = client.post("/api/hello").json()
+    assert body["ok"] is True
+    assert not fired.wait(timeout=0.2)
+
+
+def test_goodbye_schedules_fire(monkeypatch):
+    client = make_client(monkeypatch)
+    fired, _ = _swap_guard(client)
+
+    body = client.post("/api/goodbye").json()
+    assert body["ok"] is True
+    assert body["data"] == {"scheduled": True}
+    assert fired.wait(timeout=1.0)
+
+
+def test_shutdown_route_still_stops(monkeypatch):
+    from threading import Event
+
+    client = make_client(monkeypatch)
+    stopped = Event()
+    client.app.state.on_shutdown_hook = stopped.set
+
+    body = client.post("/api/shutdown").json()
+    assert body["ok"] is True
+    assert body["data"] == {"stopping": True}
+    assert stopped.wait(timeout=1.0)

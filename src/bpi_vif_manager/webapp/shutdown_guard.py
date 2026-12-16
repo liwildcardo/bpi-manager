@@ -1,0 +1,65 @@
+"""Delayed auto-shutdown for the tab-close lifecycle.
+
+The web UI sends ``POST /api/goodbye`` from ``pagehide`` (the tab is really
+going away) and ``POST /api/hello`` when a page (re)loads. The guard starts a
+grace timer on goodbye and cancels it on hello / ping / any SSE (re)connect,
+so a refresh or another open tab never kills the tool. When the timer fires
+with zero connected clients, the shutdown callback runs — the same cleanup +
+exit semantics as ``POST /api/shutdown``.
+"""
+
+from __future__ import annotations
+
+import threading
+from collections.abc import Callable
+
+
+class ShutdownGuard:
+    """Grace-timer shutdown with connected-client counting."""
+
+    def __init__(self, on_shutdown: Callable[[], None], grace: float = 10.0) -> None:
+        self._on_shutdown = on_shutdown
+        self._grace = grace
+        self._lock = threading.Lock()
+        self._timer: threading.Timer | None = None
+        self._clients = 0
+
+    @property
+    def active_clients(self) -> int:
+        with self._lock:
+            return self._clients
+
+    def client_connected(self) -> None:
+        with self._lock:
+            self._clients += 1
+        self.cancel()
+
+    def client_disconnected(self) -> None:
+        with self._lock:
+            self._clients = max(0, self._clients - 1)
+
+    def schedule(self) -> None:
+        """(Re)start the grace countdown toward auto-shutdown."""
+        with self._lock:
+            if self._timer is not None:
+                self._timer.cancel()
+            timer = threading.Timer(self._grace, lambda: self._fire(timer))
+            timer.daemon = True
+            self._timer = timer
+        timer.start()
+
+    def cancel(self) -> None:
+        """Abort a pending auto-shutdown, if any."""
+        with self._lock:
+            timer, self._timer = self._timer, None
+        if timer is not None:
+            timer.cancel()
+
+    def _fire(self, timer: threading.Timer) -> None:
+        with self._lock:
+            if self._timer is not timer:
+                return  # superseded by a newer schedule() or cancelled
+            self._timer = None
+            if self._clients > 0:
+                return
+        self._on_shutdown()

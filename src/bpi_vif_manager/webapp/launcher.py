@@ -25,7 +25,12 @@ import uvicorn
 from bpi_vif_manager.webapp.app import create_app
 from bpi_vif_manager.webapp.events import EventBus
 from bpi_vif_manager.webapp.jobs import JobManager
+from bpi_vif_manager.webapp.localfs import tool_folder
 from bpi_vif_manager.webapp.session import DeviceSession
+from bpi_vif_manager.webapp.single_instance import (
+    find_running_instance,
+    sweep_stale_mei_dirs,
+)
 
 
 def _show_url_dialog(url: str) -> None:
@@ -96,14 +101,35 @@ def find_free_port(host: str, start: int, tries: int = 20) -> int:
 
 def main(argv: list[str] | None = None) -> None:
     _ensure_logging()
+    if getattr(sys, "frozen", False):
+        # Best-effort: delete _MEI* leftovers of crashed/force-killed runs.
+        # A live instance keeps its files locked, so failure means "running".
+        sweep_stale_mei_dirs(tool_folder())
     parser = argparse.ArgumentParser(description="BPi VIF Manager (web)")
     parser.add_argument("--host", default="127.0.0.1", help="bind address (default 127.0.0.1)")
-    parser.add_argument("--port", type=int, default=8765, help="preferred port (default 8765)")
+    parser.add_argument(
+        "--port",
+        type=int,
+        default=None,
+        help="preferred port (default 8765; an explicit value skips instance reuse)",
+    )
     parser.add_argument("--no-browser", action="store_true", help="do not open a browser")
     parser.add_argument("--url-only", action="store_true", help="print the URL and exit")
     args = parser.parse_args(argv)
 
-    port = find_free_port(args.host, args.port)
+    if args.port is None:
+        # Double-click with no explicit port = "the user wants the tool":
+        # reuse the running instance instead of piling up _MEI folders.
+        existing = find_running_instance(args.host)
+        if existing:
+            if args.no_browser or args.url_only:
+                print(existing)
+            else:
+                _open_browser(existing)
+            return
+
+    preferred = args.port if args.port is not None else 8765
+    port = find_free_port(args.host, preferred)
     url = f"http://{args.host}:{port}"
 
     if args.url_only:

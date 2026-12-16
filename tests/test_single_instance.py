@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import socket
+import stat
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from threading import Thread
@@ -104,3 +106,32 @@ def test_sweep_skips_locked_dirs(tmp_path: Path, monkeypatch):
 
     assert removed == ["_MEIdead"]
     assert (tmp_path / "_MEIlive").is_dir()
+
+
+def test_sweep_never_touches_live_dirs(tmp_path: Path, monkeypatch):
+    """A live instance's dir must be skipped BEFORE deletion is attempted.
+
+    `shutil.rmtree` deletes unlocked files before failing on a locked one,
+    so even attempting it would gut a running instance's _MEI folder.
+    """
+    live = tmp_path / "_MEIlive"
+    live.mkdir()
+    (live / "victim.txt").write_text("x")
+    locked = live / "locked.dll"
+    locked.write_text("x")
+    os.chmod(locked, stat.S_IREAD)  # read-only == resists deletion and write-open
+    calls: list[str] = []
+    real_rmtree = shutil.rmtree
+
+    def spy_rmtree(path, *args, **kwargs):
+        calls.append(Path(path).name)
+        return real_rmtree(path, *args, **kwargs)
+
+    monkeypatch.setattr("bpi_vif_manager.webapp.single_instance.shutil.rmtree", spy_rmtree)
+
+    removed = sweep_stale_mei_dirs(tmp_path)
+
+    os.chmod(locked, stat.S_IREAD | stat.S_IWRITE)  # allow tmp cleanup
+    assert removed == []
+    assert calls == []  # deletion never attempted for a live dir
+    assert (live / "victim.txt").exists()  # nothing partially deleted

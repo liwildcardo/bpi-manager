@@ -11,6 +11,7 @@ files locked, so a failed delete simply means "still running").
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import urllib.request
 from collections.abc import Iterable
@@ -41,15 +42,35 @@ def find_running_instance(host: str, ports: Iterable[int] = INSTANCE_PORT_RANGE)
     return None
 
 
-def sweep_stale_mei_dirs(directory: Path) -> list[str]:
-    """Best-effort delete ``_MEI*`` dirs in ``directory``; skip locked ones.
+def _dir_in_use(path: Path) -> bool:
+    """True when any file inside resists write-open (held by a live process).
 
-    Returns the names of the directories actually removed. A delete failure
-    (OSError, e.g. files held by a live instance) leaves the folder alone.
+    A loaded DLL/pyd denies write-open on Windows, and a read-only file
+    denies it anywhere. Deletion would fail midway and leave the directory
+    partially gutted, so such directories must never be touched at all.
+    """
+    for file in path.rglob("*"):
+        if not file.is_file():
+            continue
+        try:
+            fd = os.open(file, os.O_RDWR)
+        except OSError:
+            return True
+        os.close(fd)
+    return False
+
+
+def sweep_stale_mei_dirs(directory: Path) -> list[str]:
+    """Best-effort delete stale ``_MEI*`` dirs in ``directory``.
+
+    Returns the names of the directories actually removed. Directories whose
+    files resist write-open belong to a live instance (possibly this one) and
+    are skipped before any deletion is attempted; a failed delete (OSError)
+    also leaves the folder alone.
     """
     removed: list[str] = []
     for path in sorted(directory.glob("_MEI*")):
-        if not path.is_dir():
+        if not path.is_dir() or _dir_in_use(path):
             continue
         try:
             shutil.rmtree(path)

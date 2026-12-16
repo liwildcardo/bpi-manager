@@ -23,6 +23,7 @@ import WirelessTab from './components/WirelessTab';
 import WiredTab from './components/WiredTab';
 import CaptureTab from './components/CaptureTab';
 import LogPanel from './components/LogPanel';
+import CloseHintBanner from './components/CloseHintBanner';
 import ErrorBoundary from './components/ErrorBoundary';
 import { buildTheme, type ThemeMode } from './theme';
 
@@ -190,6 +191,7 @@ function LocalizedApp() {
             <div className="app-shell">
               <SideRail active={active} onNavigate={navigate} />
               <div className="main">
+                <CloseHintBanner />
                 <div className="main__body">
                   {PANES.map((pane) => (
                     <div

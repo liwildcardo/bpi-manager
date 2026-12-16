@@ -407,6 +407,21 @@ export async function apiShutdown(): Promise<void> {
   }
 }
 
+/** Announce a (re)loaded page; cancels any pending auto-shutdown. */
+export function apiHello(): Promise<unknown> {
+  return post('/api/hello');
+}
+
+/** Fire-and-forget "the tab is really going away" beacon (sendBeacon on unload). */
+export function apiGoodbye(): void {
+  try {
+    if (navigator.sendBeacon('/api/goodbye', '')) return;
+  } catch {
+    /* fall through to fetch */
+  }
+  void fetch('/api/goodbye', { method: 'POST', keepalive: true }).catch(() => undefined);
+}
+
 // ────────────────────────────── Business simulation ──
 
 export type SimState = 'queued' | 'running' | 'success' | 'failed' | 'stopped';

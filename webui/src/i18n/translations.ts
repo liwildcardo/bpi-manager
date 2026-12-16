@@ -291,6 +291,11 @@ export const translations: Translations = {
     zh: '清理完成，可以关闭此浏览器标签页。',
   },
   exit_failed: { en: 'Exit failed: {error}', zh: '退出失败: {error}' },
+  close_hint: {
+    en: 'Closing this tab exits the tool and restores the BPi (a confirm dialog will appear).',
+    zh: '关闭浏览器标签页将退出工具并恢复 BPi（会先弹出确认框）',
+  },
+  close_hint_ok: { en: 'Got it', zh: '知道了' },
   cancel: { en: 'Cancel', zh: '取消' },
   ok: { en: 'OK', zh: '确定' },
   logs_title: { en: 'Logs', zh: '日志' },

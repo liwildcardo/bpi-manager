@@ -292,8 +292,8 @@ export const translations: Translations = {
   },
   exit_failed: { en: 'Exit failed: {error}', zh: '退出失败: {error}' },
   close_hint: {
-    en: 'Closing this tab exits the tool and restores the BPi (a confirm dialog will appear).',
-    zh: '关闭浏览器标签页将退出工具并恢复 BPi（会先弹出确认框）',
+    en: 'Closing this tab exits the tool and restores the BPi. Once you have interacted with the page, the browser asks for confirmation first.',
+    zh: '关闭浏览器标签页将退出工具并恢复 BPi。页面有过操作后，浏览器会先弹出确认框。',
   },
   close_hint_ok: { en: 'Got it', zh: '知道了' },
   cancel: { en: 'Cancel', zh: '取消' },

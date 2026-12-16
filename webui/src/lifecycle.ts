@@ -11,11 +11,25 @@
 
 import { apiGoodbye, apiHello } from './api';
 
+/**
+ * The goodbye beacon triggers exit + BPi restore, so it must only go out
+ * when the browser has actually shown (or would show) its confirm dialog.
+ * Browsers suppress `beforeunload` dialogs without user activation — e.g. a
+ * tab opened and closed without touching the page — and without that
+ * confirmation the tool must keep running (spec: never restore unconfirmed).
+ */
+function userConfirmedClose(): boolean {
+  const ua = (navigator as { userActivation?: { hasBeenActive?: boolean } }).userActivation;
+  return ua?.hasBeenActive !== false; // unknown API => assume the dialog showed
+}
+
 export function registerLifecycle(): void {
   window.addEventListener('beforeunload', (e) => {
     e.preventDefault();
     e.returnValue = '';
   });
-  window.addEventListener('pagehide', () => apiGoodbye());
+  window.addEventListener('pagehide', () => {
+    if (userConfirmedClose()) apiGoodbye();
+  });
   void apiHello();
 }

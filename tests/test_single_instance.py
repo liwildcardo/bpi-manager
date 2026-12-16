@@ -77,6 +77,15 @@ def test_probe_false_when_refused():
     assert probe_instance("127.0.0.1", port) is False
 
 
+def test_probe_false_when_stopping():
+    server, port = start_ping_server({"ok": True, "data": {"app": APP_ID, "stopping": True}})
+    try:
+        assert probe_instance("127.0.0.1", port) is False
+        assert find_running_instance("127.0.0.1", [port]) is None
+    finally:
+        stop_server(server)
+
+
 def test_sweep_removes_unlocked_mei_dirs(tmp_path: Path):
     (tmp_path / "_MEIdead").mkdir()
     (tmp_path / "keepme").mkdir()

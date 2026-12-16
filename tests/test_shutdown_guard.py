@@ -67,3 +67,13 @@ def test_clients_floor_at_zero():
     guard.client_disconnected()
 
     assert guard.active_clients == 0
+
+
+def test_stopping_state_after_begin_stopping():
+    guard = ShutdownGuard(lambda: None, grace=0.05)
+
+    assert guard.stopping is False
+
+    guard.begin_stopping()
+
+    assert guard.stopping is True

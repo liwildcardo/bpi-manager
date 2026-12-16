@@ -388,7 +388,9 @@ def create_app(session: DeviceSession) -> FastAPI:
     def _cleanup_and_stop() -> None:
         # Device cleanup can block on network I/O and must never hang the
         # request or the graceful-shutdown sequence (callers run this in a
-        # background thread).
+        # background thread). Mark stopping first: a double-click probing
+        # /api/ping during cleanup must not reuse this dying instance.
+        app.state.shutdown_guard.begin_stopping()
         try:
             session.shutdown()
         finally:
@@ -407,8 +409,9 @@ def create_app(session: DeviceSession) -> FastAPI:
     def ping() -> JSONResponse:
         # Instance discovery (launcher reuse check) and a (re)loading page
         # both mean "this instance is wanted": abort any pending auto-shutdown.
-        app.state.shutdown_guard.cancel()
-        return ok({"app": APP_ID})
+        guard = app.state.shutdown_guard
+        guard.cancel()
+        return ok({"app": APP_ID, "stopping": guard.stopping})
 
     @app.post("/api/hello")
     def hello() -> JSONResponse:

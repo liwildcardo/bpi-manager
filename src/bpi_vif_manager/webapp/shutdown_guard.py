@@ -23,11 +23,23 @@ class ShutdownGuard:
         self._lock = threading.Lock()
         self._timer: threading.Timer | None = None
         self._clients = 0
+        self._stopping = False
 
     @property
     def active_clients(self) -> int:
         with self._lock:
             return self._clients
+
+    @property
+    def stopping(self) -> bool:
+        """True once shutdown has begun: the instance must not be reused."""
+        with self._lock:
+            return self._stopping
+
+    def begin_stopping(self) -> None:
+        """Mark the instance as shutting down (idempotent)."""
+        with self._lock:
+            self._stopping = True
 
     def client_connected(self) -> None:
         with self._lock:

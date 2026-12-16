@@ -190,6 +190,27 @@ def test_sse_replays_history(monkeypatch):
     assert "Connecting to 1.2.3.4..." in first
 
 
+def test_sse_stream_counts_clients(monkeypatch):
+    """The SSE generator must feed ShutdownGuard's client count (multi-tab guard)."""
+    client = make_client(monkeypatch)
+    guard = client.app.state.shutdown_guard
+    s = client.session_under_test
+    s.log("INFO", "connecting_to", host="1.2.3.4")
+    assert guard.active_clients == 0
+
+    with client.stream("GET", "/api/events") as resp:
+        assert resp.status_code == 200
+        for line in resp.iter_lines():
+            if line.startswith("data:"):
+                break
+        assert guard.active_clients == 1
+
+    deadline = time.time() + 2
+    while guard.active_clients != 0 and time.time() < deadline:
+        time.sleep(0.02)
+    assert guard.active_clients == 0
+
+
 def test_scan_job_result_is_ap_array(monkeypatch):
     """Regression: the scan job result must be ApInfo[] (contract), so the UI
     table fills. A wrapper object like {"aps": [...]} silently emptied it."""
@@ -361,3 +382,38 @@ def test_shutdown_route_still_stops(monkeypatch):
     assert body["ok"] is True
     assert body["data"] == {"stopping": True}
     assert stopped.wait(timeout=1.0)
+
+
+def test_ping_reports_stopping_once_shutdown_started(monkeypatch):
+    """A dying instance must not be handed to a double-click as reusable."""
+    from bpi_vif_manager.webapp.single_instance import APP_ID
+
+    client = make_client(monkeypatch)
+    _, guard = _swap_guard(client)
+
+    body = client.get("/api/ping").json()
+    assert body["data"]["app"] == APP_ID
+    assert not body["data"].get("stopping")
+
+    guard.begin_stopping()
+
+    body = client.get("/api/ping").json()
+    assert body["data"]["stopping"] is True
+
+
+def test_shutdown_route_marks_stopping(monkeypatch):
+    from threading import Event
+
+    client = make_client(monkeypatch)
+    guard = client.app.state.shutdown_guard
+    stopped = Event()
+    client.app.state.on_shutdown_hook = stopped.set
+
+    body = client.post("/api/shutdown").json()
+    assert body["ok"] is True
+
+    deadline = time.time() + 2
+    while not guard.stopping and time.time() < deadline:
+        time.sleep(0.02)
+    assert guard.stopping is True
+    assert stopped.wait(timeout=2)

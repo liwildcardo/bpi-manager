@@ -31,7 +31,11 @@ def probe_instance(host: str, port: int, timeout: float = 0.4) -> bool:
     except (OSError, ValueError):
         return False
     data = payload.get("data") if isinstance(payload, dict) else None
-    return isinstance(data, dict) and data.get("app") == APP_ID
+    return (
+        isinstance(data, dict)
+        and data.get("app") == APP_ID
+        and not data.get("stopping")  # a dying instance is not reusable
+    )
 
 
 def find_running_instance(host: str, ports: Iterable[int] = INSTANCE_PORT_RANGE) -> str | None:

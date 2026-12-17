@@ -18,7 +18,7 @@ ROOT = Path(__file__).resolve().parent.parent
 PRESETS_TS = ROOT / "webui" / "src" / "data" / "downloadPresets.ts"
 PROBE_JSON = ROOT / "probe-results-3.json"
 
-ENTRY_RE = re.compile(r"^\s*(\{.*\}),\s*$", re.M)
+ENTRY_RE = re.compile(r"^\s*(\{.*\}),?\s*$", re.M)
 
 
 def load_presets() -> list[dict]:
@@ -61,6 +61,11 @@ def test_every_entry_has_passing_slow_test():
 def test_no_latest_urls():
     for p in load_presets():
         assert "latest" not in p["url"].lower(), p["url"]
+
+
+def test_entry_regex_tolerates_missing_trailing_comma():
+    line = '  {"site": "x", "name": "y", "url": "https://e/z", "bytes": 1}'
+    assert ENTRY_RE.search(line), "gate would silently skip an entry without a trailing comma"
 
 
 def test_default_url_is_in_catalog():

@@ -35,7 +35,7 @@ import StatusChip, { type ChipTone } from './StatusChip';
 const { Text } = Typography;
 
 const DEFAULT_URL =
-  'https://mirrors.huaweicloud.com/alpine/v3.20/releases/x86_64/netboot-3.20.10/initramfs-lts';
+  'https://mirrors.aliyun.com/alpine/v3.20/releases/x86_64/netboot-3.20.10/modloop-lts';
 
 /** Sim state → chip tone; `running` breathes (the "in flight" indicator). */
 const SIM_TONE: Record<SimState, ChipTone> = {

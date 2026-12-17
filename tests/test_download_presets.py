@@ -61,3 +61,11 @@ def test_every_entry_has_passing_slow_test():
 def test_no_latest_urls():
     for p in load_presets():
         assert "latest" not in p["url"].lower(), p["url"]
+
+
+def test_default_url_is_in_catalog():
+    text = (ROOT / "webui" / "src" / "components" / "SimPanel.tsx").read_text(encoding="utf-8")
+    m = re.search(r"DEFAULT_URL\s*=\s*\n?\s*'([^']+)'", text)
+    assert m, "DEFAULT_URL not found"
+    urls = {p["url"] for p in load_presets()}
+    assert m.group(1) in urls, f"default URL not in verified catalog: {m.group(1)}"

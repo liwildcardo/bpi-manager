@@ -68,6 +68,16 @@ def test_entry_regex_tolerates_missing_trailing_comma():
     assert ENTRY_RE.search(line), "gate would silently skip an entry without a trailing comma"
 
 
+def test_static_bundle_matches_catalog():
+    """The served bundle must contain the current catalog (rebuild after edits)."""
+    static = ROOT / "src" / "bpi_vif_manager" / "webapp" / "static" / "assets"
+    bundles = sorted(static.glob("index-*.js"))
+    assert bundles, "no built frontend bundle found"
+    bundle = bundles[-1].read_text(encoding="utf-8")
+    for p in load_presets():
+        assert p["url"] in bundle, f"stale bundle (rebuild webui): missing {p['url']}"
+
+
 def test_default_url_is_in_catalog():
     text = (ROOT / "webui" / "src" / "components" / "SimPanel.tsx").read_text(encoding="utf-8")
     m = re.search(r"DEFAULT_URL\s*=\s*\n?\s*'([^']+)'", text)

@@ -7,6 +7,7 @@ tool. Device access uses the shared Qt-free core modules unchanged.
 
 from __future__ import annotations
 
+import ipaddress
 import threading
 import time
 from pathlib import Path
@@ -789,23 +790,48 @@ class DeviceSession:
     # Business simulation (download) helpers
     # ------------------------------------------------------------------
 
-    def sim_targets(self, indices: list[int] | str) -> list[DownloadTarget]:
-        """Resolve wired clients to download targets.
+    def sim_targets(self, client_type: str, indices: list[int] | str) -> list[DownloadTarget]:
+        """Resolve clients of one type to download targets.
 
-        ``"all"`` selects every virtual wired client; a list selects by
-        index. Targets without an IP are kept here — the runner counts
-        them as skipped (a client without a lease cannot bind a source).
+        ``"all"`` selects every client of that type; a list selects by
+        index. Wired targets without an IP are kept here — the runner
+        counts them as skipped (a client without a lease cannot bind a
+        source). Wireless targets additionally require RF association, a
+        real netdev and a valid IPv4; anything else is skipped silently.
         """
-        if not self.manager or not self.wired_manager:
+        if client_type not in ("wired", "wireless"):
+            raise SessionError(self.tr("sim_unknown_type", type=client_type))
+        if client_type == "wired":
+            if not self.manager or not self.wired_manager:
+                raise SessionError(self.tr("not_connected"))
+            statuses = self.wired_manager.get_client_statuses()
+            if indices != "all":
+                wanted = set(indices)
+                statuses = [s for s in statuses if s.index in wanted]
+            return [
+                DownloadTarget(s.index, f"wcl{s.index}", s.ip_address or "", s.macaddr or "")
+                for s in statuses
+            ]
+
+        manager = self.manager
+        if manager is None:
             raise SessionError(self.tr("not_connected"))
-        statuses = self.wired_manager.get_client_statuses()
-        if indices != "all":
-            wanted = set(indices)
-            statuses = [s for s in statuses if s.index in wanted]
-        return [
-            DownloadTarget(s.index, f"wcl{s.index}", s.ip_address or "", s.macaddr or "")
-            for s in statuses
-        ]
+        wanted = sorted(set(self.all_vif_indices() if indices == "all" else indices))
+        netdevs = manager.get_vif_netdevs()
+        associated = manager.get_associated_states(wanted)
+        iface_statuses = manager.get_interface_statuses()
+        targets: list[DownloadTarget] = []
+        for idx in wanted:
+            status = manager.get_vif_status(idx)
+            if status is None or not associated.get(idx, False):
+                continue
+            net_name = manager.get_vif_network_name(idx)
+            ip = iface_statuses.get(net_name, {}).get("ip", "")
+            netdev = netdevs.get(idx, "")
+            if not netdev or not _is_ipv4(ip):
+                continue
+            targets.append(DownloadTarget(idx, netdev, ip, status.macaddr))
+        return targets
 
     # ------------------------------------------------------------------
     # System (ports _refresh_system_info, fan, LAN IP, packages)
@@ -1113,3 +1139,12 @@ def _fan_mode_of(status: dict) -> str:
         # PWM polarity on BPi-R3 Mini is inverted: pwm=0 -> full speed ("on")
         return "on" if status.get("pwm", 0) == 0 else "off"
     return "auto"
+
+
+def _is_ipv4(value: str) -> bool:
+    """True when *value* parses as a dotted-quad IPv4 address."""
+    try:
+        ipaddress.IPv4Address(value)
+    except ValueError:
+        return False
+    return True

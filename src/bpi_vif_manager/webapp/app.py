@@ -341,7 +341,8 @@ def create_app(session: DeviceSession) -> FastAPI:
             except Exception as e:  # noqa: BLE001 - pre-flight must not block the start
                 session.log("WARN", "policy_route_failed", error=e)
         try:
-            targets = session.sim_targets(body.indices)
+            # Task 2: route stays wired-only; client_type request field lands in Task 3.
+            targets = session.sim_targets("wired", body.indices)
             result = session.simulation.start(targets, body.url, body.rate_limit_mbps)
         except SimulationBusyError:
             session.log("WARN", "sim_busy")

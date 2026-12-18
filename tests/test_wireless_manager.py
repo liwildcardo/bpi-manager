@@ -362,6 +362,39 @@ def test_get_associated_states_no_netdev_at_all_is_false():
     assert wm.get_associated_states([0]) == {0: False}
 
 
+def test_get_vif_netdevs_maps_vif_net_to_l3_device():
+    dump = [
+        {"interface": "vif3_net", "l3_device": "phy1-sta0"},
+        {"interface": "vif4_net", "l3_device": "phy1-sta1"},
+    ]
+    wm = WirelessManager(_policy_client(dump=dump), "root")
+    assert wm.get_vif_netdevs() == {3: "phy1-sta0", 4: "phy1-sta1"}
+
+
+def test_get_vif_netdevs_ignores_non_vif_interfaces():
+    dump = [
+        {"interface": "lan", "l3_device": "br-lan"},
+        {"interface": "wan", "device": "eth0"},
+        {"interface": "vif0_net", "l3_device": "phy1-sta0"},
+    ]
+    wm = WirelessManager(_policy_client(dump=dump), "root")
+    assert wm.get_vif_netdevs() == {0: "phy1-sta0"}
+
+
+def test_get_vif_netdevs_falls_back_to_device_without_l3_device():
+    """netifd omits `l3_device` until the lease binds; `device` still names
+    the real kernel netdev, so discovery must fall back to it."""
+    dump = [{"interface": "vif0_net", "device": "phy1-sta0", "up": False}]
+    wm = WirelessManager(_policy_client(dump=dump), "root")
+    assert wm.get_vif_netdevs() == {0: "phy1-sta0"}
+
+
+def test_get_vif_netdevs_skips_entries_without_any_netdev():
+    dump = [{"interface": "vif0_net"}]  # neither l3_device nor device
+    wm = WirelessManager(_policy_client(dump=dump), "root")
+    assert wm.get_vif_netdevs() == {}
+
+
 def test_client_property_exposes_ubus_client():
     client = MagicMock()
     assert WirelessManager(client).client is client

@@ -277,3 +277,93 @@ def test_simulation_start_survives_policy_route_error(monkeypatch):
     ).json()
     assert body["ok"]
     assert wm.policy_route_calls == 1
+
+
+# ---------------------------------------------------------------------------
+# Target resolution (Task 2): wireless eligibility + wired compatibility
+# ---------------------------------------------------------------------------
+
+
+def test_sim_targets_wireless_requires_association_ip_and_netdev(monkeypatch):
+    """`sim_targets("wireless", "all")` yields only clients that are RF
+    associated, hold a real IPv4 lease, and resolve to a real netdev."""
+    client = make_client(monkeypatch)
+    connect(client)
+    s = client.session_under_test
+    s.vif_indices = {"radio0": [0, 1, 2, 3, 4, 5]}
+    wm = s.manager
+    wm.associated = {0: True, 1: True, 2: False, 3: True, 4: True, 5: True}
+    wm.iface_statuses = {
+        "vif0_net": {"up": True, "ip": "10.0.1.2"},  # eligible
+        "vif1_net": {"up": True, "ip": ""},  # associated but no lease
+        "vif2_net": {"up": True, "ip": "10.0.1.4"},  # has IP but unassociated
+        "vif3_net": {"up": True, "ip": "10.0.1.5"},  # associated + IP, no netdev
+        "vif4_net": {"up": True, "ip": "not-an-ip"},  # lease value is not IPv4
+        "vif5_net": {"up": True, "ip": "10.0.1.6"},  # UCI config gone (status None)
+    }
+    netdevs = {0: "phy1-sta0", 1: "phy1-sta1", 2: "phy1-sta2", 4: "phy1-sta4", 5: "phy1-sta5"}
+    netdev_calls: list[int] = []
+
+    def fake_netdevs():
+        netdev_calls.append(1)
+        return dict(netdevs)
+
+    wm.get_vif_netdevs = fake_netdevs  # type: ignore[method-assign]
+    real_status = wm.get_vif_status
+    wm.get_vif_status = lambda idx: None if idx == 5 else real_status(idx)  # type: ignore[method-assign]
+
+    targets = s.sim_targets("wireless", "all")
+
+    assert [(t.index, t.iface, t.ip, t.mac) for t in targets] == [
+        (0, "phy1-sta0", "10.0.1.2", "02:00:00:00:00:01")
+    ]
+    assert len(netdev_calls) == 1  # one dump per resolution
+
+
+def test_sim_targets_wireless_explicit_list_filters_by_index(monkeypatch):
+    client = make_client(monkeypatch)
+    connect(client)
+    s = client.session_under_test
+    s.vif_indices = {"radio0": [0, 1]}
+    wm = s.manager
+    wm.associated = {0: True, 1: True}
+    wm.iface_statuses = {
+        "vif0_net": {"up": True, "ip": "10.0.1.2"},
+        "vif1_net": {"up": True, "ip": ""},  # no lease: skipped even when selected
+    }
+    wm.get_vif_netdevs = lambda: {0: "phy1-sta0", 1: "phy1-sta1"}  # type: ignore[method-assign]
+
+    targets = s.sim_targets("wireless", [1, 0])
+
+    assert [(t.index, t.iface, t.ip) for t in targets] == [(0, "phy1-sta0", "10.0.1.2")]
+
+
+def test_sim_targets_wired_resolution_unchanged(monkeypatch):
+    """Wired keeps its exact semantics: wclN iface, no-IP clients kept
+    (the runner counts them as skipped), list selects by index."""
+    client = make_client(monkeypatch)
+    connect(client)
+    give_wired_clients(client, [(0, "10.0.0.2"), (1, "")])
+    s = client.session_under_test
+
+    all_targets = s.sim_targets("wired", "all")
+    assert [(t.index, t.iface, t.ip, t.mac) for t in all_targets] == [
+        (0, "wcl0", "10.0.0.2", "02:00:00:00:00:01"),
+        (1, "wcl1", "", "02:00:00:00:00:01"),
+    ]
+
+    picked = s.sim_targets("wired", [1])
+    assert [(t.index, t.iface, t.ip) for t in picked] == [(1, "wcl1", "")]
+
+
+def test_sim_targets_rejects_unknown_client_type(monkeypatch):
+    client = make_client(monkeypatch)
+    connect(client)
+    with pytest.raises(SessionError):
+        client.session_under_test.sim_targets("wifi", "all")
+
+
+def test_sim_targets_wireless_requires_connection(monkeypatch):
+    client = make_client(monkeypatch)
+    with pytest.raises(SessionError, match="Not connected"):
+        client.session_under_test.sim_targets("wireless", "all")

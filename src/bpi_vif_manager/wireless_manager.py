@@ -278,6 +278,28 @@ class WirelessManager:
                 out[int(match.group(1))] = {"ip": ip, "gateway": gateway}
         return out
 
+    def get_vif_netdevs(self) -> dict[int, str]:
+        """Map VIF index to the real netdev from the network.interface dump.
+
+        ``vifN_net`` is only the logical interface name; RX counters need the
+        actual kernel device (``phy1-sta0`` …). ``l3_device`` is absent until
+        the lease binds, so ``device`` is the fallback; entries with neither
+        are left out.
+        """
+        dump = self._client.call("network.interface", "dump", {})
+        interfaces = dump.get("interface", []) if isinstance(dump, dict) else []
+        out: dict[int, str] = {}
+        for entry in interfaces:
+            if not isinstance(entry, dict):
+                continue
+            match = _VIF_NET_RE.match(entry.get("interface", ""))
+            if not match:
+                continue
+            netdev = entry.get("l3_device") or entry.get("device") or ""
+            if netdev:
+                out[int(match.group(1))] = netdev
+        return out
+
     def ensure_policy_routes(self) -> bool:
         """Stage per-VIF metric/rule/route UCI so every VIF routes through
         its own table and interface; commit+reload once on change.

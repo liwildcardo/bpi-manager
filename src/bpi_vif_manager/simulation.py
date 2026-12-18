@@ -103,13 +103,29 @@ def build_poll_command(status_path: str, ifaces: list[str]) -> str:
     )
 
 
-def parse_rx_bytes(proc_net_dev_text: str) -> dict[str, int]:
-    """``wclN`` interface -> cumulative received bytes (only sim interfaces)."""
+def parse_rx_bytes(
+    proc_net_dev_text: str,
+    ifaces: list[str] | None = None,
+) -> dict[str, int]:
+    """``/proc/net/dev`` RX bytes per interface.
+
+    ``ifaces=None`` preserves the legacy behavior: only ``wclN`` wired
+    interfaces are parsed. With an explicit list, exactly the named
+    interfaces present in the text are returned (``phyN-staM`` wireless
+    netdevs included); interfaces missing from the text are skipped.
+    """
     out: dict[str, int] = {}
+    wanted = set(ifaces) if ifaces is not None else None
     for line in proc_net_dev_text.splitlines():
         m = _RX_RE.match(line)
-        if m and _WCL_RE.match(m.group(1)):
-            out[m.group(1)] = int(m.group(2))
+        if not m:
+            continue
+        name, nbytes = m.group(1), int(m.group(2))
+        if wanted is None:
+            if _WCL_RE.match(name):
+                out[name] = nbytes
+        elif name in wanted:
+            out[name] = nbytes
     return out
 
 

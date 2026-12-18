@@ -55,12 +55,18 @@ class SimulationSession:
         events: EventBus,
         poll_interval: float = _POLL_INTERVAL_S,
         log=None,
+        status_path: str = _STATUS_PATH,
+        pid_path: str = _PID_PATH,
+        client_type: str = "wired",
     ) -> None:
         self.host = host
         self.username = username
         self.events = events
         self._log = log
         self._poll_interval = poll_interval
+        self._status_path = status_path
+        self._pid_path = pid_path
+        self._client_type = client_type
         self._lock = threading.RLock()
         self._rows: dict[int, dict] = {}
         self._queue: list[DownloadTarget] = []
@@ -155,7 +161,7 @@ class SimulationSession:
             if not self._running:
                 return {"stopped": 0}
             try:
-                ssh_exec(self.host, self.username, build_stop_command(_PID_PATH), timeout=10)
+                ssh_exec(self.host, self.username, build_stop_command(self._pid_path), timeout=10)
             except Exception:  # noqa: BLE001 - marking stopped matters more than kill errors
                 pass
             stopped = 0
@@ -184,7 +190,7 @@ class SimulationSession:
         if not chunk:
             return
         cmd = build_start_command(
-            chunk, self._url, self._rate_arg, _STATUS_PATH, _PID_PATH, reset=reset
+            chunk, self._url, self._rate_arg, self._status_path, self._pid_path, reset=reset
         )
         ssh_exec(self.host, self.username, cmd, timeout=15)
 
@@ -198,14 +204,14 @@ class SimulationSession:
                 ssh_exec(
                     self.host,
                     self.username,
-                    build_poll_command(_STATUS_PATH, sorted(set(ifaces.values()))),
+                    build_poll_command(self._status_path, sorted(set(ifaces.values()))),
                     timeout=10,
                 ).stdout
                 or ""
             )
         except Exception:  # noqa: BLE001 - no baseline: fall back to first sight
             return {}
-        rx = parse_rx_bytes(out.partition(POLL_SEP)[0])
+        rx = parse_rx_bytes(out.partition(POLL_SEP)[0], sorted(set(ifaces.values())))
         return {idx: rx.get(iface, 0) for idx, iface in ifaces.items()}
 
     def _emit(self, level: str, key: str, **params) -> None:
@@ -226,7 +232,7 @@ class SimulationSession:
                     ssh_exec(
                         self.host,
                         self.username,
-                        build_poll_command(_STATUS_PATH, ifaces),
+                        build_poll_command(self._status_path, ifaces),
                         timeout=10,
                     ).stdout
                     or ""
@@ -234,7 +240,7 @@ class SimulationSession:
             except Exception:  # noqa: BLE001 - transient read failure: skip cycle
                 return
             rx_text, _, status_text = out.partition(POLL_SEP)
-            rx = parse_rx_bytes(rx_text)
+            rx = parse_rx_bytes(rx_text, ifaces)
             codes = parse_statuses(status_text)
             elapsed = max(now - (self._prev_t if self._prev_t is not None else now), 1e-6)
             for row in self._rows.values():
@@ -293,4 +299,11 @@ class SimulationSession:
                 self._emit("ERROR", "sim_poll_error", error=e)
 
     def _publish(self) -> None:
-        self.events.publish({"type": "sim-progress", "running": self._running, "rows": self.rows()})
+        self.events.publish(
+            {
+                "type": "sim-progress",
+                "client_type": self._client_type,
+                "running": self._running,
+                "rows": self.rows(),
+            }
+        )

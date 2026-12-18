@@ -230,3 +230,64 @@ def test_second_start_while_running_is_busy(fake):
     sim.start([DownloadTarget(1, "wcl1", "10.0.0.2")], "http://x/f", 1.0)
     with pytest.raises(SimulationBusyError):
         sim.start([DownloadTarget(2, "wcl2", "10.0.0.3")], "http://x/f", 1.0)
+
+
+def _custom_session(fake, **kwargs):
+    events = FakeEvents()
+    sim = SimulationSession(
+        "1.2.3.4",
+        "root",
+        events,
+        poll_interval=3600,
+        **kwargs,  # type: ignore[arg-type]
+    )
+    return sim, events
+
+
+def test_session_uses_custom_state_paths(fake):
+    """status_path/pid_path are honored by start, stop, and polling."""
+    sim, _ = _custom_session(
+        fake,
+        status_path="/tmp/bpi-sim-wireless-status",
+        pid_path="/tmp/bpi-sim-wireless-pids",
+    )
+    sim.start([DownloadTarget(1, "phy1-sta0", "10.0.0.2")], "http://x/f", 1.0)
+    sim.stop()
+    joined = "\n".join(fake.calls)
+    assert "/tmp/bpi-sim-wireless-status" in joined  # start + poll commands
+    assert "/tmp/bpi-sim-wireless-pids" in joined  # start + stop commands
+    assert "/tmp/bpi-sim-status" not in joined  # never the wired defaults
+    assert "/tmp/bpi-sim-pids" not in joined
+
+
+def test_published_events_include_client_type(fake):
+    sim, events = _custom_session(fake, client_type="wireless")
+    sim.start([DownloadTarget(1, "phy1-sta0", "10.0.0.2")], "http://x/f", 1.0)
+    assert events.progress()[-1]["client_type"] == "wireless"
+    sim.stop()
+    assert events.progress()[-1]["client_type"] == "wireless"
+
+
+def test_default_session_is_backwards_compatible(fake):
+    """Default constructor: default state paths + client_type 'wired'."""
+    sim, events = make_session(fake)
+    assert sim._client_type == "wired"
+    sim.start([DownloadTarget(1, "wcl1", "10.0.0.2")], "http://x/f", 1.0)
+    sim.stop()
+    joined = "\n".join(fake.calls)
+    assert "/tmp/bpi-sim-status" in joined
+    assert "/tmp/bpi-sim-pids" in joined
+    assert all(e["client_type"] == "wired" for e in events.progress())
+
+
+def test_wireless_iface_rx_bytes_tracked(fake):
+    """A phyN-sta0 row's bytes/speed come from its own netdev counters."""
+    sim, _ = make_session(fake)
+    fake.poll_script = [
+        poll_output({"phy1-sta0": 100}, {}),  # run baseline
+        poll_output({"phy1-sta0": 600}, {}),
+    ]
+    sim.start([DownloadTarget(1, "phy1-sta0", "10.0.0.2")], "http://x/f", 1.0)
+    sim._tick(now=100.0)
+    row = sim.rows()[0]
+    assert row["bytes"] == 500

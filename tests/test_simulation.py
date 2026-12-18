@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import shlex
 import subprocess
 import time
@@ -160,6 +161,69 @@ def test_parse_rx_bytes_reads_proc_net_dev():
         "wcl10: 5 0 0 0 0 0 0 0 5 0\n"
     )
     assert parse_rx_bytes(text) == {"wcl3": 1234, "wcl10": 5}
+
+
+def test_parse_rx_bytes_with_explicit_ifaces_returns_only_those():
+    """Wireless netdevs (phyN-staM) are parsed when named explicitly."""
+    text = (
+        "Inter-|   Receive                                                |  Transmit\n"
+        " face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets\n"
+        "  wcl3: 1234 0 0 0 0 0 0 0 5678 0\n"
+        "  eth0: 99 0 0 0 0 0 0 0 99 0\n"
+        "phy1-sta0: 777 0 0 0 0 0 0 0 1 0\n"
+        "phy0-sta1: 42 0 0 0 0 0 0 0 1 0\n"
+    )
+    assert parse_rx_bytes(text, ["phy1-sta0"]) == {"phy1-sta0": 777}
+    assert parse_rx_bytes(text, ["phy0-sta1", "wcl3"]) == {
+        "phy0-sta1": 42,
+        "wcl3": 1234,
+    }
+    # Missing interfaces are skipped, not defaulted.
+    assert parse_rx_bytes(text, ["phy9-sta9"]) == {}
+
+
+def test_parse_rx_bytes_default_stays_wcl_only():
+    """ifaces=None preserves the legacy wclN-only behavior exactly."""
+    text = (
+        "  wcl3: 1234 0 0 0 0 0 0 0 5678 0\n"
+        "phy1-sta0: 777 0 0 0 0 0 0 0 1 0\n"
+        "  eth0: 99 0 0 0 0 0 0 0 99 0\n"
+        "wcl10: 5 0 0 0 0 0 0 0 5 0\n"
+    )
+    assert parse_rx_bytes(text) == {"wcl3": 1234, "wcl10": 5}
+
+
+def test_build_poll_command_accepts_wireless_iface():
+    """build_poll_command already greps arbitrary iface names (phyN-staM)."""
+    poll = build_poll_command("/tmp/status", ["phy1-sta0"])
+    m = re.search(r"grep -E '([^']*)'", poll)
+    assert m is not None  # iface embedded in the grep pattern (hyphen escaped)
+    assert re.escape("phy1-sta0") in m.group(1)
+    assert shlex.quote("/tmp/status") in poll
+    assert POLL_SEP in poll
+
+
+@pytest.mark.skipif(not BASH.exists(), reason="git-bash not installed")
+def test_poll_command_pattern_matches_wireless_netdev_line(tmp_path):
+    """The generated grep pattern really matches a phyN-sta0 /proc/net/dev line."""
+    poll = build_poll_command("/tmp/status", ["phy1-sta0"])
+    pattern = re.search(r"grep -E '([^']*)'", poll).group(1)
+    sample = tmp_path / "netdev"
+    sample.write_text(
+        "Inter-|   Receive\n"
+        " face |bytes    packets\n"
+        "  wcl1: 5 0 0 0 0 0 0 0 5 0\n"
+        "phy1-sta0: 777 0 0 0 0 0 0 0 1 0\n"
+    )
+    run = subprocess.run(
+        [str(BASH), "-c", f"grep -E {shlex.quote(pattern)} {shlex.quote(str(sample))}"],
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert run.returncode == 0, run.stderr
+    assert "phy1-sta0: 777" in run.stdout
+    assert "wcl1" not in run.stdout
 
 
 def test_parse_statuses_reads_codes():

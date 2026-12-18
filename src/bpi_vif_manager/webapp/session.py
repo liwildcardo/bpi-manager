@@ -796,8 +796,10 @@ class DeviceSession:
         ``"all"`` selects every client of that type; a list selects by
         index. Wired targets without an IP are kept here — the runner
         counts them as skipped (a client without a lease cannot bind a
-        source). Wireless targets additionally require RF association, a
-        real netdev and a valid IPv4; anything else is skipped silently.
+        source). Wireless works the same way (spec §5.2): ineligible
+        clients (unassociated, no netdev, no valid IPv4) are passed
+        through with an empty ``ip`` so the runner counts them as skipped
+        and never launches them; non-existent clients are dropped.
         """
         if client_type not in ("wired", "wireless"):
             raise SessionError(self.tr("sim_unknown_type", type=client_type))
@@ -822,14 +824,18 @@ class DeviceSession:
         iface_statuses = manager.get_interface_statuses()
         targets: list[DownloadTarget] = []
         for idx in wanted:
-            status = manager.get_vif_status(idx)
-            if status is None or not associated.get(idx, False):
-                continue
+            netdev = netdevs.get(idx, "")
             net_name = manager.get_vif_network_name(idx)
             ip = iface_statuses.get(net_name, {}).get("ip", "")
-            netdev = netdevs.get(idx, "")
-            if not netdev or not _is_ipv4(ip):
+            if not (associated.get(idx, False) and netdev and _is_ipv4(ip)):
+                # Ineligible: empty ip -> the runner counts it as skipped and
+                # never queues it (same semantics as a wired client with no
+                # lease). The status RPC is not worth firing for these.
+                targets.append(DownloadTarget(idx, netdev, "", ""))
                 continue
+            status = manager.get_vif_status(idx)
+            if status is None:
+                continue  # client no longer configured: drop, like wired does
             targets.append(DownloadTarget(idx, netdev, ip, status.macaddr))
         return targets
 

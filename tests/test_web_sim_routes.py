@@ -285,8 +285,11 @@ def test_simulation_start_survives_policy_route_error(monkeypatch):
 
 
 def test_sim_targets_wireless_requires_association_ip_and_netdev(monkeypatch):
-    """`sim_targets("wireless", "all")` yields only clients that are RF
-    associated, hold a real IPv4 lease, and resolve to a real netdev."""
+    """`sim_targets("wireless", "all")` resolves real payloads only for
+    clients that are RF associated, hold a valid IPv4 lease and resolve to
+    a netdev. Ineligible clients come back with an empty ``ip`` so the
+    runner counts them as skipped (spec §5.2) and never launches them;
+    non-existent clients are dropped entirely."""
     client = make_client(monkeypatch)
     connect(client)
     s = client.session_under_test
@@ -303,6 +306,7 @@ def test_sim_targets_wireless_requires_association_ip_and_netdev(monkeypatch):
     }
     netdevs = {0: "phy1-sta0", 1: "phy1-sta1", 2: "phy1-sta2", 4: "phy1-sta4", 5: "phy1-sta5"}
     netdev_calls: list[int] = []
+    status_calls: list[int] = []
 
     def fake_netdevs():
         netdev_calls.append(1)
@@ -310,14 +314,30 @@ def test_sim_targets_wireless_requires_association_ip_and_netdev(monkeypatch):
 
     wm.get_vif_netdevs = fake_netdevs  # type: ignore[method-assign]
     real_status = wm.get_vif_status
-    wm.get_vif_status = lambda idx: None if idx == 5 else real_status(idx)  # type: ignore[method-assign]
+
+    def fake_status(idx):
+        status_calls.append(idx)
+        return None if idx == 5 else real_status(idx)
+
+    wm.get_vif_status = fake_status  # type: ignore[method-assign]
 
     targets = s.sim_targets("wireless", "all")
 
+    # Eligible client keeps its real ip/mac/netdev; ineligible ones are
+    # passed through with an empty ip (counted skipped, never launched);
+    # the status-None client (5) is absent entirely.
     assert [(t.index, t.iface, t.ip, t.mac) for t in targets] == [
-        (0, "phy1-sta0", "10.0.1.2", "02:00:00:00:00:01")
+        (0, "phy1-sta0", "10.0.1.2", "02:00:00:00:00:01"),
+        (1, "phy1-sta1", "", ""),
+        (2, "phy1-sta2", "", ""),
+        (3, "", "", ""),
+        (4, "phy1-sta4", "", ""),
     ]
     assert len(netdev_calls) == 1  # one dump per resolution
+    # The uncached UCI status RPC runs only for eligible clients: 0 passes
+    # the eligibility gate, 5 passes it but has no config left. Ineligible
+    # 1-4 must never trigger it.
+    assert status_calls == [0, 5]
 
 
 def test_sim_targets_wireless_explicit_list_filters_by_index(monkeypatch):
@@ -329,13 +349,16 @@ def test_sim_targets_wireless_explicit_list_filters_by_index(monkeypatch):
     wm.associated = {0: True, 1: True}
     wm.iface_statuses = {
         "vif0_net": {"up": True, "ip": "10.0.1.2"},
-        "vif1_net": {"up": True, "ip": ""},  # no lease: skipped even when selected
+        "vif1_net": {"up": True, "ip": ""},  # no lease: passed through with empty ip
     }
     wm.get_vif_netdevs = lambda: {0: "phy1-sta0", 1: "phy1-sta1"}  # type: ignore[method-assign]
 
     targets = s.sim_targets("wireless", [1, 0])
 
-    assert [(t.index, t.iface, t.ip) for t in targets] == [(0, "phy1-sta0", "10.0.1.2")]
+    assert [(t.index, t.iface, t.ip) for t in targets] == [
+        (0, "phy1-sta0", "10.0.1.2"),
+        (1, "phy1-sta1", ""),
+    ]
 
 
 def test_sim_targets_wired_resolution_unchanged(monkeypatch):

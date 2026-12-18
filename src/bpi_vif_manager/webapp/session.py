@@ -11,7 +11,7 @@ import ipaddress
 import threading
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from bpi_vif_manager.capture.capture_manager import CaptureManager
 from bpi_vif_manager.lan_ip import validate_lan_ip
@@ -850,7 +850,9 @@ class DeviceSession:
     # Business simulation (download) helpers
     # ------------------------------------------------------------------
 
-    def sim_targets(self, client_type: str, indices: list[int] | str) -> list[DownloadTarget]:
+    def sim_targets(
+        self, client_type: str, indices: list[int] | Literal["all"]
+    ) -> list[DownloadTarget]:
         """Resolve clients of one type to download targets.
 
         ``"all"`` selects every client of that type; a list selects by
@@ -878,7 +880,10 @@ class DeviceSession:
         manager = self.manager
         if manager is None:
             raise SessionError(self.tr("not_connected"))
-        wanted = sorted(set(self.all_vif_indices() if indices == "all" else indices))
+        if indices == "all":
+            wanted = sorted(self.all_vif_indices())
+        else:
+            wanted = sorted(set(indices))
         netdevs = manager.get_vif_netdevs()
         associated = manager.get_associated_states(wanted)
         iface_statuses = manager.get_interface_statuses()

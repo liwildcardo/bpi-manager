@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import threading
 import time
+from typing import Any
 
 from bpi_vif_manager.simulation import (
     POLL_SEP,
@@ -68,7 +69,7 @@ class SimulationSession:
         self._pid_path = pid_path
         self._client_type = client_type
         self._lock = threading.RLock()
-        self._rows: dict[int, dict] = {}
+        self._rows: dict[int, dict[str, Any]] = {}
         self._queue: list[DownloadTarget] = []
         self._url = ""
         self._rate_arg = ""
@@ -85,7 +86,7 @@ class SimulationSession:
     def running(self) -> bool:
         return self._running
 
-    def rows(self) -> list[dict]:
+    def rows(self) -> list[dict[str, Any]]:
         with self._lock:
             return [dict(r) for r in sorted(self._rows.values(), key=lambda r: r["index"])]
 
@@ -106,7 +107,7 @@ class SimulationSession:
             self._publish()
             return True
 
-    def start(self, targets: list[DownloadTarget], url: str, rate_mbps: float) -> dict:
+    def start(self, targets: list[DownloadTarget], url: str, rate_mbps: float) -> dict[str, Any]:
         with self._lock:
             if self._running:
                 raise SimulationBusyError("a simulation is already running")
@@ -156,7 +157,7 @@ class SimulationSession:
             self._publish()
             return {"started": len(first), "queued": len(self._queue), "skipped": skipped}
 
-    def stop(self) -> dict:
+    def stop(self) -> dict[str, Any]:
         with self._lock:
             if not self._running:
                 return {"stopped": 0}

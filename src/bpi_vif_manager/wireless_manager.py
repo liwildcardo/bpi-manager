@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from typing import Any
 
 from bpi_vif_manager.lan_ip import format_lan_ipaddr
 from bpi_vif_manager.models import ApInfo, RadioInfo, VifConfig, VifStatus
@@ -286,12 +287,13 @@ class WirelessManager:
         the lease binds, so ``device`` is the fallback; entries with neither
         are left out.
         """
-        dump = self._client.call("network.interface", "dump", {})
-        interfaces = dump.get("interface", []) if isinstance(dump, dict) else []
+        dump: Any = self._client.call("network.interface", "dump", {})
+        interfaces: Any = dump.get("interface", []) if isinstance(dump, dict) else []
         out: dict[int, str] = {}
-        for entry in interfaces:
-            if not isinstance(entry, dict):
+        for item in interfaces:
+            if not isinstance(item, dict):
                 continue
+            entry: dict[str, Any] = item
             match = _VIF_NET_RE.match(entry.get("interface", ""))
             if not match:
                 continue
@@ -450,7 +452,7 @@ class WirelessManager:
         except Exception:
             return {"enable": 1, "pwm": 0}
 
-    def get_interface_statuses(self) -> dict[str, dict]:
+    def get_interface_statuses(self) -> dict[str, dict[str, Any]]:
         """Get network interface statuses via network.interface.dump.
 
         Returns dict mapping interface name -> {up: bool, ip: str}.
@@ -460,7 +462,7 @@ class WirelessManager:
         except Exception:
             return {}
         ifaces = result.get("interface", []) if isinstance(result, dict) else []
-        out: dict[str, dict] = {}
+        out: dict[str, dict[str, Any]] = {}
         for iface in ifaces:
             name = iface.get("interface", "")
             up = iface.get("up", False)

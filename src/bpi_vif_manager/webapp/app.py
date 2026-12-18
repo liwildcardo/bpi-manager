@@ -110,10 +110,16 @@ class SimulationStartBody(BaseModel):
     url: str
     rate_limit_mbps: float = Field(default=1.0, ge=0.1)
     indices: list[int] | Literal["all"] = "all"
+    client_type: Literal["wired", "wireless"] = "wired"
+
+
+class SimulationStopBody(BaseModel):
+    client_type: Literal["wired", "wireless"] = "wired"
 
 
 class RowDeleteBody(BaseModel):
     index: int
+    client_type: Literal["wired", "wireless"] = "wired"
 
 
 # ---------------------------------------------------------------------------
@@ -333,17 +339,21 @@ def create_app(session: DeviceSession) -> FastAPI:
             return err(session.tr("sim_unknown_type", type=body.type), code="sim_unknown_type")
         if session._lan_ip_change_in_progress():  # noqa: SLF001 - session guard check
             return err(session.tr("lan_ip_busy"))
-        if session.simulation is None:
+        sim = session.simulations.get(body.client_type)
+        if sim is None:
             return err(session.tr("not_connected"))
-        if session.wired_manager is not None:
+        # Pre-flight policy routes for THIS client type (spec §5.4): wired
+        # uses WiredManager's 1000+N tables, wireless the wireless manager's
+        # 2000+N. A failure only warns — it never blocks the start.
+        preflight = session.wired_manager if body.client_type == "wired" else session.manager
+        if preflight is not None:
             try:
-                session.wired_manager.ensure_policy_routes()
+                preflight.ensure_policy_routes()
             except Exception as e:  # noqa: BLE001 - pre-flight must not block the start
                 session.log("WARN", "policy_route_failed", error=e)
         try:
-            # Task 2: route stays wired-only; client_type request field lands in Task 3.
-            targets = session.sim_targets("wired", body.indices)
-            result = session.simulation.start(targets, body.url, body.rate_limit_mbps)
+            targets = session.sim_targets(body.client_type, body.indices)
+            result = sim.start(targets, body.url, body.rate_limit_mbps)
         except SimulationBusyError:
             session.log("WARN", "sim_busy")
             return err(session.tr("sim_busy"), code="sim_busy")
@@ -363,24 +373,28 @@ def create_app(session: DeviceSession) -> FastAPI:
         return ok(result)
 
     @app.post("/api/simulation/stop")
-    def simulation_stop() -> JSONResponse:
-        if session.simulation is None:
+    def simulation_stop(body: SimulationStopBody | None = None) -> JSONResponse:
+        # Optional body: old clients post with no payload at all (wired).
+        client_type = "wired" if body is None else body.client_type
+        sim = session.simulations.get(client_type)
+        if sim is None:
             return ok({"stopped": 0})
-        result = session.simulation.stop()
+        result = sim.stop()
         if result["stopped"]:
             session.log("INFO", "sim_stopped", count=result["stopped"])
         return ok(result)
 
     @app.get("/api/simulation/status")
-    def simulation_status() -> JSONResponse:
-        sim = session.simulation
+    def simulation_status(client_type: Literal["wired", "wireless"] = "wired") -> JSONResponse:
+        sim = session.simulations.get(client_type)
         return ok({"running": bool(sim and sim.running), "rows": sim.rows() if sim else []})
 
     @app.post("/api/simulation/row/delete")
     def simulation_row_delete(body: RowDeleteBody) -> JSONResponse:
-        if session.simulation is None:
+        sim = session.simulations.get(body.client_type)
+        if sim is None:
             return ok({"deleted": False})
-        return ok({"deleted": session.simulation.remove_row(body.index)})
+        return ok({"deleted": sim.remove_row(body.index)})
 
     # ------------------------------------------------------------------
     # Shutdown lifecycle (explicit exit + tab-close goodbye guard)

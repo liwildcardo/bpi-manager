@@ -7,11 +7,19 @@ import time
 import pytest
 
 from bpi_vif_manager.models import ApInfo
+from bpi_vif_manager.simulation import DownloadTarget
 from bpi_vif_manager.webapp import ops
 from bpi_vif_manager.webapp import session as session_mod
 from bpi_vif_manager.webapp.events import EventBus
 from bpi_vif_manager.webapp.jobs import JobManager
+from tests.test_web_simulation import FakeSsh
 from tests.web_fakes import FakeUbusClient, FakeWiredManager, FakeWirelessManager
+
+# Sessions created by make_session are registered here so the autouse
+# teardown can kill any simulation poll thread a test left running
+# (otherwise leaked threads run real ssh every 2 s after monkeypatch
+# reverts).
+_sessions: list = []
 
 
 def make_session(monkeypatch) -> session_mod.DeviceSession:
@@ -21,6 +29,7 @@ def make_session(monkeypatch) -> session_mod.DeviceSession:
     monkeypatch.setattr(session_mod, "WirelessManager", FakeWirelessManager)
     monkeypatch.setattr(session_mod, "WiredManager", FakeWiredManager)
     monkeypatch.setattr(session_mod, "UbusClient", FakeUbusClient)
+    _sessions.append(s)
     return s
 
 
@@ -39,6 +48,47 @@ def log_texts(s) -> list[str]:
 @pytest.fixture()
 def no_sleep(monkeypatch):
     monkeypatch.setattr(ops.time, "sleep", lambda _s: None)
+
+
+@pytest.fixture(autouse=True)
+def _stop_simulations_after_test():
+    yield
+    for s in _sessions:
+        # Both sessions: wired via the compat alias, wireless when present.
+        for sim in (s.simulation, getattr(s, "wireless_simulation", None)):
+            if sim is not None and sim.running:
+                sim._running = False  # bypass ssh: deterministic thread death
+                sim._wake.set()
+                if sim._thread is not None:
+                    sim._thread.join(timeout=5)
+    _sessions.clear()
+
+
+def make_connected(monkeypatch) -> session_mod.DeviceSession:
+    """Connected session with fake device managers (no SSH connect job)."""
+    s = make_session(monkeypatch)
+    manager = FakeWirelessManager()
+    s._on_connected(manager, manager.get_radios(), "h", "root", "pw")
+    return s
+
+
+def fake_ssh(monkeypatch) -> FakeSsh:
+    fs = FakeSsh()
+    monkeypatch.setattr("bpi_vif_manager.webapp.simulation.ssh_exec", fs)
+    return fs
+
+
+def start_sim(s, client_type: str) -> None:
+    """Launch one download on the given session (fake ssh underneath)."""
+    iface = "wcl0" if client_type == "wired" else "phy1-sta0"
+    ip = "10.0.0.2" if client_type == "wired" else "10.0.1.2"
+    target = DownloadTarget(0, iface, ip, "02:00:00:00:00:01")
+    s.simulations[client_type].start([target], "http://mirror/f", 1.0)
+
+
+def start_both(s) -> None:
+    start_sim(s, "wired")
+    start_sim(s, "wireless")
 
 
 # ---------------------------------------------------------------------------
@@ -551,3 +601,149 @@ def test_connect_ensures_policy_routes_for_existing(monkeypatch):
     assert s.state_snapshot()["connected"] is True
     assert s.manager.policy_route_calls == 1
     assert s.wired_manager.policy_route_calls == 1
+
+
+# ---------------------------------------------------------------------------
+# Independent wired/wireless simulation sessions (Task 3)
+# ---------------------------------------------------------------------------
+
+
+def test_sessions_have_independent_state_and_pid_paths(monkeypatch):
+    s = make_connected(monkeypatch)
+    assert set(s.simulations) == {"wired", "wireless"}
+    assert s.simulation is s.wired_simulation is s.simulations["wired"]
+    assert s.wireless_simulation is s.simulations["wireless"]
+    assert s.wired_simulation._client_type == "wired"
+    assert s.wireless_simulation._client_type == "wireless"
+    # Spec §5.1: never share /tmp state or PID files between the types.
+    assert s.wired_simulation._status_path == "/tmp/bpi-sim-wired-status"
+    assert s.wired_simulation._pid_path == "/tmp/bpi-sim-wired-pids"
+    assert s.wireless_simulation._status_path == "/tmp/bpi-sim-wireless-status"
+    assert s.wireless_simulation._pid_path == "/tmp/bpi-sim-wireless-pids"
+    paths = {
+        s.wired_simulation._status_path,
+        s.wired_simulation._pid_path,
+        s.wireless_simulation._status_path,
+        s.wireless_simulation._pid_path,
+    }
+    assert len(paths) == 4  # every path distinct
+
+
+def test_delete_vifs_stops_wireless_sim_only(monkeypatch):
+    fake_ssh(monkeypatch)
+    s = make_connected(monkeypatch)
+    start_both(s)
+    s.delete_vifs([0])
+    job = wait_job(_last(s))
+    assert job.state == "done"
+    assert s.wireless_simulation.running is False
+    assert s.wired_simulation.running is True
+
+
+def test_reconnect_vifs_stops_wireless_sim_only(monkeypatch, no_sleep):
+    fake_ssh(monkeypatch)
+    s = make_connected(monkeypatch)
+    manager = s.manager
+    manager.residuals = {"radio0": [0]}
+    manager.associated = {0: True}
+    manager.iface_statuses = {"vif0_net": {"up": True, "ip": ""}}
+    start_both(s)
+    s.reconnect_vifs([0])
+    job = wait_job(_last(s))
+    assert job.state == "done"
+    assert s.wireless_simulation.running is False
+    assert s.wired_simulation.running is True
+
+
+def test_create_vifs_stops_wireless_sim_only(monkeypatch, no_sleep):
+    fake_ssh(monkeypatch)
+    s = make_connected(monkeypatch)
+    start_both(s)
+    s.create_vifs("radio0", "ssid", "aa", "psk2", "k", 1)
+    job = wait_job(_last(s))
+    assert job.state == "done"
+    assert s.wireless_simulation.running is False
+    assert s.wired_simulation.running is True
+
+
+def test_delete_all_vifs_stops_wireless_sim_only(monkeypatch):
+    fake_ssh(monkeypatch)
+    s = make_connected(monkeypatch)
+    s.vif_indices = {"radio0": [0]}
+    start_both(s)
+    s.delete_all_vifs()
+    job = wait_job(_last(s))
+    assert job.state == "done"
+    assert s.wireless_simulation.running is False
+    assert s.wired_simulation.running is True
+
+
+def test_delete_wired_stops_wired_sim_only(monkeypatch):
+    fake_ssh(monkeypatch)
+    s = make_connected(monkeypatch)
+    start_both(s)
+    s.delete_wired([0])
+    job = wait_job(_last(s))
+    assert job.state == "done"
+    assert s.wired_simulation.running is False
+    assert s.wireless_simulation.running is True
+
+
+def test_create_wired_stops_wired_sim_only(monkeypatch, no_sleep):
+    fake_ssh(monkeypatch)
+    s = make_connected(monkeypatch)
+    start_both(s)
+    s.create_wired(1, "")
+    job = wait_job(_last(s))
+    assert job.state == "done"
+    assert s.wired_simulation.running is False
+    assert s.wireless_simulation.running is True
+
+
+def test_delete_all_wired_stops_wired_sim_only(monkeypatch):
+    fake_ssh(monkeypatch)
+    s = make_connected(monkeypatch)
+    s.wired_manager.residuals = {0: {"macaddr": "02:00:00:00:00:01", "vlan_id": None}}
+    start_both(s)
+    s.delete_all_wired()
+    job = wait_job(_last(s))
+    assert job.state == "done"
+    assert s.wired_simulation.running is False
+    assert s.wireless_simulation.running is True
+
+
+def test_disconnect_stops_both_simulations(monkeypatch):
+    fake_ssh(monkeypatch)
+    s = make_connected(monkeypatch)
+    start_both(s)
+    wired, wireless = s.wired_simulation, s.wireless_simulation
+    s.disconnect()
+    assert wired.running is False
+    assert wireless.running is False
+    assert s.simulations == {}
+    assert s.simulation is None  # compat alias: absent when not connected
+
+
+def test_shutdown_stops_both_simulations(monkeypatch):
+    fake_ssh(monkeypatch)
+    s = make_connected(monkeypatch)
+    start_both(s)
+    s.shutdown()
+    assert s.wired_simulation.running is False
+    assert s.wireless_simulation.running is False
+
+
+def test_apply_lan_ip_refused_while_wired_sim_running(monkeypatch):
+    fake_ssh(monkeypatch)
+    s = make_connected(monkeypatch)
+    start_sim(s, "wired")
+    with pytest.raises(session_mod.SessionError, match="Stop capture"):
+        s.apply_lan_ip("10.9.9.9")
+
+
+def test_apply_lan_ip_refused_while_wireless_sim_running(monkeypatch):
+    fake_ssh(monkeypatch)
+    s = make_connected(monkeypatch)
+    start_sim(s, "wireless")
+    with pytest.raises(session_mod.SessionError, match="Stop capture"):
+        s.apply_lan_ip("10.9.9.9")

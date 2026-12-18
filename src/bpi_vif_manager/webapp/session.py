@@ -124,7 +124,7 @@ class DeviceSession:
         self._wired_poller: _WiredPoller | None = None
 
         self.captures: dict[str, ops.CaptureRun] = {}
-        self.simulation: SimulationSession | None = None
+        self.simulations: dict[str, SimulationSession] = {}
         self._vif_statuses: list[dict] = []
         self._wired_statuses: list[dict] = []
         self._shutdown_done = False
@@ -132,6 +132,37 @@ class DeviceSession:
     # ------------------------------------------------------------------
     # Helpers
     # ------------------------------------------------------------------
+
+    @property
+    def simulation(self) -> SimulationSession | None:
+        """Compatibility alias: the wired session (pre-split callers/tests)."""
+        return self.simulations.get("wired")
+
+    @property
+    def wired_simulation(self) -> SimulationSession | None:
+        return self.simulations.get("wired")
+
+    @property
+    def wireless_simulation(self) -> SimulationSession | None:
+        return self.simulations.get("wireless")
+
+    def _stop_simulation(self, client_type: str) -> None:
+        """Stop one type's simulation when it runs (spec §5.6 lifecycle).
+
+        A disruptive operation must only stop the affected client type's
+        simulation; the other type keeps downloading.
+        """
+        sim = self.simulations.get(client_type)
+        if sim is None or not sim.running:
+            return
+        try:
+            sim.stop()
+        except Exception:  # noqa: BLE001 - a kill failure must not block the op
+            pass
+
+    def _stop_all_simulations(self) -> None:
+        for client_type in ("wired", "wireless"):
+            self._stop_simulation(client_type)
 
     def tr(self, key: str, **params: Any) -> str:
         return i18n.tr(key, self.language, **params)
@@ -360,11 +391,7 @@ class DeviceSession:
         # against the old address must be stopped before its session object
         # is replaced, or its poll thread + device downloads become
         # unstoppable and it keeps publishing phantom progress.
-        if self.simulation is not None:
-            try:
-                self.simulation.stop()
-            except Exception:  # noqa: BLE001
-                pass
+        self._stop_all_simulations()
         with self._lock:
             self.manager = manager
             self.radios = radios
@@ -420,7 +447,28 @@ class DeviceSession:
         else:
             self.publish_wired_statuses([])
 
-        self.simulation = SimulationSession(self.host, self.username, self.events, log=self.log)
+        # Independent sessions per client type (spec §5.1): separate /tmp
+        # state and PID files, queues and concurrency caps — never shared.
+        self.simulations = {
+            "wired": SimulationSession(
+                self.host,
+                self.username,
+                self.events,
+                log=self.log,
+                status_path="/tmp/bpi-sim-wired-status",
+                pid_path="/tmp/bpi-sim-wired-pids",
+                client_type="wired",
+            ),
+            "wireless": SimulationSession(
+                self.host,
+                self.username,
+                self.events,
+                log=self.log,
+                status_path="/tmp/bpi-sim-wireless-status",
+                pid_path="/tmp/bpi-sim-wireless-pids",
+                client_type="wireless",
+            ),
+        }
         self._start_polling()
         self.publish_state()
 
@@ -431,12 +479,8 @@ class DeviceSession:
         so a running simulation is stopped here (its downloads cannot outlive
         the connection that drives them).
         """
-        if self.simulation is not None:
-            try:
-                self.simulation.stop()
-            except Exception:  # noqa: BLE001
-                pass
-            self.simulation = None
+        self._stop_all_simulations()
+        self.simulations.clear()
         self._stop_polling()
         self._stop_wired_polling()
         with self._lock:
@@ -525,6 +569,10 @@ class DeviceSession:
                 raise SessionError(msg)
             self.vif_op_in_progress = True
 
+        # Creating VIFs restarts wireless/network: stop only the wireless
+        # simulation (spec §5.6); a wired run keeps going.
+        self._stop_simulation("wireless")
+
         configs: list[VifConfig] = []
         new_indices: list[int] = []
         for _ in range(count):
@@ -586,6 +634,9 @@ class DeviceSession:
                 self.log("WARN", "vif_op_in_progress")
                 raise SessionError(self.tr("vif_op_in_progress"))
             self.vif_op_in_progress = True
+        # Deleting VIFs tears down wireless interfaces: stop only the
+        # wireless simulation (spec §5.6); a wired run keeps going.
+        self._stop_simulation("wireless")
         self.log("INFO", "deleting_vifs", indices=", ".join(str(i) for i in indices))
         self.publish_state()
         try:
@@ -617,6 +668,7 @@ class DeviceSession:
                 self.log("WARN", "vif_op_in_progress")
                 raise SessionError(self.tr("vif_op_in_progress"))
             self.vif_op_in_progress = True
+        self._stop_simulation("wireless")
         self.log("INFO", "deleting_all_vifs")
         self.publish_state()
         try:
@@ -647,6 +699,9 @@ class DeviceSession:
                 self.log("WARN", "vif_op_in_progress")
                 raise SessionError(self.tr("vif_op_in_progress"))
             self.vif_op_in_progress = True
+        # Reconnect bounces wireless interfaces (restart/ifdown-ifup): stop
+        # only the wireless simulation (spec §5.6).
+        self._stop_simulation("wireless")
         self.log("INFO", "reconnecting_vifs", indices=", ".join(str(i) for i in indices))
         self.publish_state()
         try:
@@ -708,6 +763,9 @@ class DeviceSession:
             vlan_id = parsed
         with self._lock:
             self.wired_op_in_progress = True
+        # Creating wired clients reloads wired networking: stop only the
+        # wired simulation (spec §5.6); a wireless run keeps going.
+        self._stop_simulation("wired")
         self.publish_state()
         try:
             ok, total = ops.run_create_wired(self.wired_manager, count, vlan_id, self.log)
@@ -737,6 +795,7 @@ class DeviceSession:
             raise SessionError(self.tr("lan_change_busy_op"))
         with self._lock:
             self.wired_op_in_progress = True
+        self._stop_simulation("wired")
         self.publish_state()
         try:
             ops.run_delete_wired(self.wired_manager, indices, self.log)
@@ -760,6 +819,7 @@ class DeviceSession:
         if self._lan_ip_active:
             self.log("WARN", "lan_change_busy_op")
             raise SessionError(self.tr("lan_change_busy_op"))
+        self._stop_simulation("wired")
         try:
             indices = sorted(self.wired_manager.discover_existing())
         except Exception:  # noqa: BLE001
@@ -905,7 +965,7 @@ class DeviceSession:
             self.captures
             or self.vif_op_in_progress
             or self.wired_op_in_progress
-            or (self.simulation is not None and self.simulation.running)
+            or any(sim.running for sim in self.simulations.values())
         ):
             self.log("WARN", "lan_ip_busy")
             raise SessionError(self.tr("lan_ip_busy"))
@@ -1099,11 +1159,7 @@ class DeviceSession:
         for run in self.captures.values():
             run.cancel()
         self.captures.clear()
-        if self.simulation is not None:
-            try:
-                self.simulation.stop()
-            except Exception:  # noqa: BLE001
-                pass
+        self._stop_all_simulations()
         # Exit cleanup covers both kinds of residuals: wireless VIFs and wired
         # clients. A failing wired probe must never abort shutdown.
         try:

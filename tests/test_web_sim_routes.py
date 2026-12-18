@@ -23,12 +23,13 @@ _sessions: list = []
 def _stop_simulations_after_test():
     yield
     for s in _sessions:
-        sim = s.simulation
-        if sim is not None and sim.running:
-            sim._running = False  # bypass ssh: deterministic thread death
-            sim._wake.set()
-            if sim._thread is not None:
-                sim._thread.join(timeout=5)
+        # Both sessions: wired via the compat alias, wireless when present.
+        for sim in (s.simulation, getattr(s, "wireless_simulation", None)):
+            if sim is not None and sim.running:
+                sim._running = False  # bypass ssh: deterministic thread death
+                sim._wake.set()
+                if sim._thread is not None:
+                    sim._thread.join(timeout=5)
     _sessions.clear()
 
 
@@ -59,7 +60,23 @@ def give_wired_clients(client, specs):
     ]
 
 
+def give_wireless_clients(client, specs):
+    """Associate wireless clients: specs = [(index, ip)] with resolvable netdevs."""
+    s = client.session_under_test
+    s.vif_indices = {"radio0": [i for i, _ in specs]}
+    wm = s.manager
+    wm.associated = {i: True for i, _ in specs}
+    wm.iface_statuses = {f"vif{i}_net": {"up": True, "ip": ip} for i, ip in specs}
+    wm.get_vif_netdevs = lambda: {i: f"phy1-sta{i}" for i, _ in specs}  # type: ignore[method-assign]
+
+
 SIM_URL = "http://mirror/f"
+
+
+def sim_start(client, **extra):
+    payload = {"type": "download", "url": SIM_URL, "rate_limit_mbps": 1, "indices": "all"}
+    payload.update(extra)
+    return client.post("/api/simulation/start", json=payload).json()
 
 
 def test_start_all_resolves_targets(monkeypatch):
@@ -261,7 +278,9 @@ def test_simulation_start_ensures_policy_routes(monkeypatch):
         json={"type": "download", "url": SIM_URL, "rate_limit_mbps": 1, "indices": "all"},
     ).json()
     assert body["ok"]
-    assert client.session_under_test.wired_manager.policy_route_calls == 1
+    s = client.session_under_test
+    assert s.wired_manager.policy_route_calls == 1  # wired pre-flight ran
+    assert s.manager.policy_route_calls == 0  # wireless pre-flight untouched
 
 
 def test_simulation_start_survives_policy_route_error(monkeypatch):
@@ -390,3 +409,196 @@ def test_sim_targets_wireless_requires_connection(monkeypatch):
     client = make_client(monkeypatch)
     with pytest.raises(SessionError, match="Not connected"):
         client.session_under_test.sim_targets("wireless", "all")
+
+
+# ---------------------------------------------------------------------------
+# Task 3: independent wired/wireless sessions + client_type-scoped API
+# ---------------------------------------------------------------------------
+
+
+def test_start_defaults_to_wired_session(monkeypatch):
+    """An old payload without client_type drives the wired session only."""
+    client = make_client(monkeypatch)
+    connect(client)
+    use_fake_ssh(monkeypatch)
+    give_wired_clients(client, [(0, "10.0.0.2")])
+    give_wireless_clients(client, [(0, "10.0.1.2")])
+    body = sim_start(client)
+    assert body["ok"] and body["data"]["started"] == 1
+    s = client.session_under_test
+    assert s.wired_simulation.running is True
+    assert s.wireless_simulation.running is False
+
+
+def test_start_wireless_dispatches_to_wireless_session(monkeypatch):
+    client = make_client(monkeypatch)
+    connect(client)
+    use_fake_ssh(monkeypatch)
+    give_wireless_clients(client, [(0, "10.0.1.2")])
+    body = sim_start(client, client_type="wireless")
+    assert body["ok"] and body["data"]["started"] == 1
+    s = client.session_under_test
+    assert s.wireless_simulation.running is True
+    assert s.wired_simulation.running is False
+
+
+def test_stop_is_scoped_to_one_client_type(monkeypatch):
+    client = make_client(monkeypatch)
+    connect(client)
+    use_fake_ssh(monkeypatch)
+    give_wired_clients(client, [(0, "10.0.0.2")])
+    give_wireless_clients(client, [(0, "10.0.1.2")])
+    assert sim_start(client, client_type="wired")["ok"]
+    assert sim_start(client, client_type="wireless")["ok"]
+    s = client.session_under_test
+    assert s.wired_simulation.running and s.wireless_simulation.running
+
+    body = client.post("/api/simulation/stop", json={"client_type": "wired"}).json()
+    assert body["ok"] and body["data"]["stopped"] == 1
+    assert s.wired_simulation.running is False
+    assert s.wireless_simulation.running is True  # untouched
+
+    body = client.post("/api/simulation/stop", json={"client_type": "wireless"}).json()
+    assert body["ok"] and body["data"]["stopped"] == 1
+    assert s.wireless_simulation.running is False
+
+
+def test_stop_without_body_stops_wired_only(monkeypatch):
+    """Old clients post /api/simulation/stop with no body: default = wired."""
+    client = make_client(monkeypatch)
+    connect(client)
+    use_fake_ssh(monkeypatch)
+    give_wired_clients(client, [(0, "10.0.0.2")])
+    give_wireless_clients(client, [(0, "10.0.1.2")])
+    assert sim_start(client, client_type="wired")["ok"]
+    assert sim_start(client, client_type="wireless")["ok"]
+    s = client.session_under_test
+    body = client.post("/api/simulation/stop").json()
+    assert body["ok"] and body["data"]["stopped"] == 1
+    assert s.wired_simulation.running is False
+    assert s.wireless_simulation.running is True
+
+
+def test_status_scoped_by_client_type(monkeypatch):
+    client = make_client(monkeypatch)
+    connect(client)
+    use_fake_ssh(monkeypatch)
+    give_wired_clients(client, [(0, "10.0.0.2")])
+    give_wireless_clients(client, [(0, "10.0.1.2")])
+    assert sim_start(client, client_type="wired")["ok"]
+    assert sim_start(client, client_type="wireless")["ok"]
+
+    wireless = client.get("/api/simulation/status", params={"client_type": "wireless"}).json()[
+        "data"
+    ]
+    assert wireless["running"] is True
+    assert {r["iface"] for r in wireless["rows"]} == {"phy1-sta0"}
+
+    wired = client.get("/api/simulation/status").json()["data"]  # default = wired
+    assert wired["running"] is True
+    assert {r["iface"] for r in wired["rows"]} == {"wcl0"}
+
+
+def test_row_delete_scoped_by_client_type(monkeypatch):
+    client = make_client(monkeypatch)
+    connect(client)
+    fake = use_fake_ssh(monkeypatch)
+    give_wired_clients(client, [(0, "10.0.0.2")])
+    give_wireless_clients(client, [(0, "10.0.1.2")])
+    assert sim_start(client, client_type="wired")["ok"]
+    assert sim_start(client, client_type="wireless")["ok"]
+    s = client.session_under_test
+    fake.poll_output = poll_output({"wcl0": 10, "phy1-sta0": 10}, {0: 0})
+    s.wired_simulation._tick(now=100.0)  # both runs reach success
+    s.wireless_simulation._tick(now=100.0)
+
+    body = client.post(
+        "/api/simulation/row/delete", json={"index": 0, "client_type": "wired"}
+    ).json()
+    assert body["ok"] and body["data"]["deleted"] is True
+
+    wired = client.get("/api/simulation/status", params={"client_type": "wired"}).json()["data"]
+    assert wired["rows"] == []
+    wireless = client.get("/api/simulation/status", params={"client_type": "wireless"}).json()[
+        "data"
+    ]
+    assert [r["iface"] for r in wireless["rows"]] == ["phy1-sta0"]  # untouched
+
+
+def test_wireless_start_ensures_wireless_policy_routes(monkeypatch):
+    """Wireless starts pre-flight the WirelessManager routes (table 2000+N),
+    never the wired manager's."""
+    client = make_client(monkeypatch)
+    connect(client)
+    use_fake_ssh(monkeypatch)
+    give_wireless_clients(client, [(0, "10.0.1.2")])
+    body = sim_start(client, client_type="wireless")
+    assert body["ok"] and body["data"]["started"] == 1
+    s = client.session_under_test
+    assert s.manager.policy_route_calls == 1
+    assert s.wired_manager.policy_route_calls == 0
+
+
+def test_wireless_start_survives_policy_route_error(monkeypatch):
+    """A failing pre-flight only warns: it must never block the start."""
+    client = make_client(monkeypatch)
+    connect(client)
+    use_fake_ssh(monkeypatch)
+    wm = client.session_under_test.manager
+    wm.policy_route_error = RuntimeError("boom")
+    give_wireless_clients(client, [(0, "10.0.1.2")])
+    body = sim_start(client, client_type="wireless")
+    assert body["ok"] and body["data"]["started"] == 1
+    assert wm.policy_route_calls == 1
+
+
+def test_sim_progress_events_carry_client_type(monkeypatch):
+    """Both sessions publish sim-progress on the shared bus, each event
+    tagged with its own client_type (SSE panels filter on it)."""
+    client = make_client(monkeypatch)
+    connect(client)
+    use_fake_ssh(monkeypatch)
+    give_wired_clients(client, [(0, "10.0.0.2")])
+    give_wireless_clients(client, [(0, "10.0.1.2")])
+    s = client.session_under_test
+    # History replays log events only; sim-progress reaches SSE subscribers
+    # through publish — observe exactly what the stream would deliver.
+    published: list[dict] = []
+    original = s.events.publish
+
+    def spy(event):
+        published.append(event)
+        return original(event)
+
+    s.events.publish = spy  # type: ignore[method-assign]
+    assert sim_start(client, client_type="wired")["ok"]
+    assert sim_start(client, client_type="wireless")["ok"]
+    progress = [e for e in published if e.get("type") == "sim-progress"]
+    assert progress, "both sessions publish progress on the shared event bus"
+    wired_events = [e for e in progress if e["client_type"] == "wired"]
+    wireless_events = [e for e in progress if e["client_type"] == "wireless"]
+    assert wired_events and wireless_events
+    assert wired_events[-1]["running"] is True
+    assert wireless_events[-1]["running"] is True
+
+
+def test_reconnect_stops_both_simulations(monkeypatch):
+    """A second _on_connected (LAN-IP-change success path) must stop BOTH
+    old sessions before replacing them — no orphaned poll thread or
+    phantom progress from either client type."""
+    client = make_client(monkeypatch)
+    connect(client)
+    use_fake_ssh(monkeypatch)
+    give_wired_clients(client, [(0, "10.0.0.2")])
+    give_wireless_clients(client, [(0, "10.0.1.2")])
+    assert sim_start(client, client_type="wired")["ok"]
+    assert sim_start(client, client_type="wireless")["ok"]
+    s = client.session_under_test
+    old_wired, old_wireless = s.wired_simulation, s.wireless_simulation
+    assert old_wired.running and old_wireless.running
+    m2 = FakeWirelessManager()
+    s._on_connected(m2, m2.get_radios(), "h2", "root", "pw")
+    assert old_wired.running is False
+    assert old_wireless.running is False
+    assert s.wired_simulation is not old_wired
+    assert s.wireless_simulation is not old_wireless

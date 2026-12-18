@@ -861,7 +861,8 @@ class DeviceSession:
         source). Wireless works the same way (spec §5.2): ineligible
         clients (unassociated, no netdev, no valid IPv4) are passed
         through with an empty ``ip`` so the runner counts them as skipped
-        and never launches them; non-existent clients are dropped.
+        and never launches them; a client that passes those checks but has
+        vanished from the config (no status) is dropped instead.
         """
         if client_type not in ("wired", "wireless"):
             raise SessionError(self.tr("sim_unknown_type", type=client_type))

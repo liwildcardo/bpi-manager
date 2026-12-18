@@ -25,13 +25,20 @@ const STATE_TONE: Record<string, 'ok' | 'warn' | 'bad'> = {
   disconnect: 'bad',
 };
 
-export default function ClientTable() {
+export default function ClientTable({
+  selected,
+  onSelectedChange,
+  onRowsChange,
+}: {
+  selected: number[];
+  onSelectedChange: (v: number[]) => void;
+  onRowsChange: (rows: VifStatus[]) => void;
+}) {
   const { t } = useI18n();
   const { appState, connected, refreshState } = useAppContext();
   const { message } = AntdApp.useApp();
 
   const [rows, setRows] = useState<VifStatus[]>([]);
-  const [selected, setSelected] = useState<number[]>([]);
   const [busyOp, setBusyOp] = useState<'delete' | 'deleteAll' | 'reconnect' | null>(null);
   const [refreshing, setRefreshing] = useState(false);
   const [intervalSec, setIntervalSec] = useState<number>(10);
@@ -64,9 +71,19 @@ export default function ClientTable() {
     if (typeof v === 'number' && v > 0) setIntervalSec(v);
   }, [appState?.poll?.vif_interval]);
 
-  // Selection is keyed by VIF index and survives refreshes.
+  // Selection is keyed by VIF index and survives refreshes: drop indices whose
+  // row vanished. `rows` is the only trigger on purpose — depending on
+  // `selected` would notify the parent on every selection change and loop.
   useEffect(() => {
-    setSelected((prev) => prev.filter((idx) => rows.some((r) => r.index === idx)));
+    const pruned = selected.filter((idx) => rows.some((r) => r.index === idx));
+    if (pruned.length !== selected.length) onSelectedChange(pruned);
+  }, [rows]);
+
+  // Publish the row list upward so WirelessTab can hand SimPanel the full
+  // index set for "run all". The callback is deliberately not a dependency:
+  // an unstable parent callback would re-notify on every parent render.
+  useEffect(() => {
+    onRowsChange(rows);
   }, [rows]);
 
   const errText = (e: unknown) => (e instanceof ApiError ? e.message : String(e));
@@ -76,7 +93,7 @@ export default function ClientTable() {
     try {
       await apiDeleteVifs({ indices: selected });
       message.success(t('vifs_deleted', { indices: selected.join(', ') }));
-      setSelected([]);
+      onSelectedChange([]);
     } catch (e) {
       message.error(t('delete_vif_failed', { error: errText(e) }));
     } finally {
@@ -90,7 +107,7 @@ export default function ClientTable() {
     try {
       await apiDeleteVifs({ all: true });
       message.success(t('all_vifs_deleted'));
-      setSelected([]);
+      onSelectedChange([]);
     } catch (e) {
       message.error(t('delete_vif_failed', { error: errText(e) }));
     } finally {
@@ -197,7 +214,7 @@ export default function ClientTable() {
         locale={{ emptyText: t('empty_clients') }}
         rowSelection={{
           selectedRowKeys: selected,
-          onChange: (keys) => setSelected(keys as number[]),
+          onChange: (keys) => onSelectedChange(keys as number[]),
           preserveSelectedRowKeys: true,
         }}
       />

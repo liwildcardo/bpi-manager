@@ -1,8 +1,10 @@
 /**
- * Business simulation card (virtual wired clients): rate-limited large-file
- * download. Each client downloads one file to /dev/null on the BPi; finishing
- * the file marks it success. Selected clients run in parallel up to the
- * server's concurrency cap, the rest queue and fill free slots.
+ * Business simulation card (virtual wired and wireless clients): rate-limited
+ * large-file download. Each client downloads one file to /dev/null on the BPi;
+ * finishing the file marks it success. Selected clients run in parallel up to
+ * the server's concurrency cap, the rest queue and fill free slots. Mounted
+ * once per client type; `kind` scopes API calls, SSE events and lock checks,
+ * so the two instances keep fully independent state.
  */
 import {
   App as AntdApp,
@@ -22,6 +24,7 @@ import {
   apiGetSimulationStatus,
   apiStartSimulation,
   apiStopSimulation,
+  type SimClientType,
   type SimRow,
   type SimState,
 } from '../api';
@@ -59,9 +62,11 @@ function formatSpeed(bps: number): string {
 }
 
 export default function SimPanel({
+  kind,
   selected,
   allIndices,
 }: {
+  kind: SimClientType;
   selected: number[];
   allIndices: number[];
 }) {
@@ -69,7 +74,8 @@ export default function SimPanel({
   const { message } = AntdApp.useApp();
   const { appState, connected } = useAppContext();
   const locks = appState?.locks;
-  const locked = Boolean(locks?.wired || locks?.lan_ip) || !connected;
+  const kindLock = kind === 'wired' ? locks?.wired : locks?.vif;
+  const locked = Boolean(kindLock || locks?.lan_ip) || !connected;
 
   const [url, setUrl] = useState(DEFAULT_URL);
   const [rate, setRate] = useState<number>(1);
@@ -78,23 +84,24 @@ export default function SimPanel({
   const [busy, setBusy] = useState<'start' | 'stop' | null>(null);
 
   useEffect(() => {
-    void apiGetSimulationStatus()
+    void apiGetSimulationStatus(kind)
       .then((s) => {
         setRunning(s.running);
         setRows(s.rows);
       })
       .catch(() => undefined);
     return on('sim-progress', (ev) => {
+      if (ev.client_type !== kind) return;
       setRunning(ev.running);
       setRows(ev.rows);
     });
-  }, []);
+  }, [kind]);
 
   const start = useCallback(
     async (indices: number[] | 'all') => {
       setBusy('start');
       try {
-        const r = await apiStartSimulation({ type: 'download', url, rate_limit_mbps: rate, indices });
+        const r = await apiStartSimulation({ type: 'download', url, rate_limit_mbps: rate, indices, client_type: kind });
         if (r.started + r.queued > 0) setRunning(true);
       } catch (e) {
         message.error(e instanceof ApiError ? e.message : String(e), 6);
@@ -102,31 +109,31 @@ export default function SimPanel({
         setBusy(null);
       }
     },
-    [message, rate, url]
+    [kind, message, rate, url]
   );
 
   const stop = useCallback(async () => {
     setBusy('stop');
     try {
-      await apiStopSimulation();
+      await apiStopSimulation(kind);
       setRunning(false);
     } catch (e) {
       message.error(e instanceof ApiError ? e.message : String(e), 6);
     } finally {
       setBusy(null);
     }
-  }, [message]);
+  }, [kind, message]);
 
   const deleteRow = useCallback(
     async (index: number) => {
       try {
-        const r = await apiDeleteSimulationRow(index);
+        const r = await apiDeleteSimulationRow(index, kind);
         if (!r.deleted) message.warning(t('sim_delete_row_failed'));
       } catch (e) {
         message.error(e instanceof ApiError ? e.message : String(e), 6);
       }
     },
-    [message, t]
+    [kind, message, t]
   );
 
   const columns: ColumnsType<SimRow> = [

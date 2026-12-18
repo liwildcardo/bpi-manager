@@ -424,6 +424,8 @@ export function apiGoodbye(): void {
 
 // ────────────────────────────── Business simulation ──
 
+export type SimClientType = 'wired' | 'wireless';
+
 export type SimState = 'queued' | 'running' | 'success' | 'failed' | 'stopped';
 
 export interface SimRow {
@@ -446,20 +448,21 @@ export function apiStartSimulation(payload: {
   url: string;
   rate_limit_mbps: number;
   indices: number[] | 'all';
+  client_type: SimClientType;
 }): Promise<{ started: number; queued: number; skipped: number }> {
   return post('/api/simulation/start', payload);
 }
 
-export function apiStopSimulation(): Promise<{ stopped: number }> {
-  return post('/api/simulation/stop');
+export function apiStopSimulation(clientType: SimClientType): Promise<{ stopped: number }> {
+  return post('/api/simulation/stop', { client_type: clientType });
 }
 
-export function apiGetSimulationStatus(): Promise<SimStatus> {
-  return request<SimStatus>('/api/simulation/status');
+export function apiGetSimulationStatus(clientType: SimClientType): Promise<SimStatus> {
+  return request<SimStatus>(`/api/simulation/status?client_type=${encodeURIComponent(clientType)}`);
 }
 
-export function apiDeleteSimulationRow(index: number): Promise<{ deleted: boolean }> {
-  return post('/api/simulation/row/delete', { index });
+export function apiDeleteSimulationRow(index: number, clientType: SimClientType): Promise<{ deleted: boolean }> {
+  return post('/api/simulation/row/delete', { index, client_type: clientType });
 }
 
 // ────────────────────────────── Local filesystem browsing ──

@@ -9,10 +9,10 @@
  *   {type:"wired", items: WiredClientStatus[]}
  *   {type:"capture-stats", iface, state, packets, size_bytes}
  *   {type:"scan", radio, aps: ApInfo[]}
- *   {type:"sim-progress", running, rows: SimRow[]}
+ *   {type:"sim-progress", client_type, running, rows: SimRow[]}
  */
 
-import { notifyJobEvent, type AppState, type ApInfo, type CaptureState, type JobInfo, type SimRow, type VifStatus, type WiredClientStatus } from './api';
+import { notifyJobEvent, type AppState, type ApInfo, type CaptureState, type JobInfo, type SimClientType, type SimRow, type VifStatus, type WiredClientStatus } from './api';
 
 export interface LogEvent {
   type: 'log';
@@ -64,6 +64,7 @@ export interface ScanEvent {
 
 export interface SimProgressEvent {
   type: 'sim-progress';
+  client_type: SimClientType;
   running: boolean;
   rows: SimRow[];
 }

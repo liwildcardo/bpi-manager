@@ -266,7 +266,7 @@ export default function WiredTab() {
         />
       </Space>
       </Panel>
-      <SimPanel selected={selected} allIndices={rows.map((r) => r.index)} />
+      <SimPanel kind="wired" selected={selected} allIndices={rows.map((r) => r.index)} />
     </div>
   );
 }

@@ -94,9 +94,10 @@ class _WiredPoller(threading.Thread):
 
 
 class DeviceSession:
-    def __init__(self, events: EventBus, jobs: JobManager) -> None:
+    def __init__(self, events: EventBus, jobs: JobManager, device_id: str = "") -> None:
         self.events = events
         self.jobs = jobs
+        self.device_id = device_id
         self._lock = threading.RLock()
         self.language = i18n.load_language()
         self.last_host = i18n.load_last_host()
@@ -175,6 +176,7 @@ class DeviceSession:
                 "ts": time.time(),
                 "level": level,
                 "text": self.tr(key, **params),
+                "device_id": self.device_id,
             }
         )
 
@@ -190,6 +192,7 @@ class DeviceSession:
     def state_snapshot(self) -> dict:
         with self._lock:
             return {
+                "device_id": self.device_id,
                 "connected": self.manager is not None,
                 "host": self.host,
                 "last_host": self.last_host,
@@ -359,7 +362,9 @@ class DeviceSession:
             self.last_host = host
             i18n.save_last_host(host)
         return self.jobs.submit(
-            "connect", lambda job: self._job_connect(job, host, username, password)
+            "connect",
+            lambda job: self._job_connect(job, host, username, password),
+            device_id=self.device_id,
         )
 
     def _job_connect(self, _job: Job, host: str, username: str, password: str) -> dict:
@@ -502,7 +507,9 @@ class DeviceSession:
     # ------------------------------------------------------------------
 
     def scan(self, radio_name: str) -> Job:
-        return self.jobs.submit("scan", lambda job: self._job_scan(job, radio_name))
+        return self.jobs.submit(
+            "scan", lambda job: self._job_scan(job, radio_name), device_id=self.device_id
+        )
 
     def _job_scan(self, _job: Job, radio_name: str) -> dict:
         if self._lan_ip_change_in_progress():
@@ -533,6 +540,7 @@ class DeviceSession:
         return self.jobs.submit(
             "create_vifs",
             lambda job: self._job_create_vifs(job, radio_name, ssid, bssid, encryption, key, count),
+            device_id=self.device_id,
         )
 
     def _job_create_vifs(
@@ -621,7 +629,11 @@ class DeviceSession:
             self._poller.wake()
 
     def delete_vifs(self, indices: list[int]) -> Job:
-        return self.jobs.submit("delete_vifs", lambda job: self._job_delete_vifs(job, indices))
+        return self.jobs.submit(
+            "delete_vifs",
+            lambda job: self._job_delete_vifs(job, indices),
+            device_id=self.device_id,
+        )
 
     def _job_delete_vifs(self, _job: Job, indices: list[int]) -> dict:
         if self._lan_ip_change_in_progress():
@@ -655,7 +667,9 @@ class DeviceSession:
         return {"deleted": indices}
 
     def delete_all_vifs(self) -> Job:
-        return self.jobs.submit("delete_all_vifs", self._job_delete_all_vifs)
+        return self.jobs.submit(
+            "delete_all_vifs", self._job_delete_all_vifs, device_id=self.device_id
+        )
 
     def _job_delete_all_vifs(self, _job: Job) -> dict:
         if self._lan_ip_change_in_progress():
@@ -685,7 +699,9 @@ class DeviceSession:
 
     def reconnect_vifs(self, indices: list[int]) -> Job:
         return self.jobs.submit(
-            "reconnect_vifs", lambda job: self._job_reconnect_vifs(job, indices)
+            "reconnect_vifs",
+            lambda job: self._job_reconnect_vifs(job, indices),
+            device_id=self.device_id,
         )
 
     def _job_reconnect_vifs(self, job: Job, indices: list[int]) -> dict:
@@ -741,7 +757,9 @@ class DeviceSession:
 
     def create_wired(self, count: int, vlan_text: str) -> Job:
         return self.jobs.submit(
-            "create_wired", lambda job: self._job_create_wired(job, count, vlan_text)
+            "create_wired",
+            lambda job: self._job_create_wired(job, count, vlan_text),
+            device_id=self.device_id,
         )
 
     def _job_create_wired(self, _job: Job, count: int, vlan_text: str) -> dict:
@@ -785,7 +803,11 @@ class DeviceSession:
         return {"ok": ok, "total": total}
 
     def delete_wired(self, indices: list[int]) -> Job:
-        return self.jobs.submit("delete_wired", lambda job: self._job_delete_wired(job, indices))
+        return self.jobs.submit(
+            "delete_wired",
+            lambda job: self._job_delete_wired(job, indices),
+            device_id=self.device_id,
+        )
 
     def _job_delete_wired(self, _job: Job, indices: list[int]) -> dict:
         if not self.manager or not self.wired_manager:
@@ -811,7 +833,9 @@ class DeviceSession:
         return {"deleted": indices}
 
     def delete_all_wired(self) -> Job:
-        return self.jobs.submit("delete_all_wired", self._job_delete_all_wired)
+        return self.jobs.submit(
+            "delete_all_wired", self._job_delete_all_wired, device_id=self.device_id
+        )
 
     def _job_delete_all_wired(self, _job: Job) -> dict:
         if not self.manager or not self.wired_manager:
@@ -988,7 +1012,9 @@ class DeviceSession:
         self._stop_wired_polling()
         self._lan_ip_active = True
         self.publish_state()
-        job = self.jobs.submit("lan_ip", lambda j: self._job_lan_ip(j, validated))
+        job = self.jobs.submit(
+            "lan_ip", lambda j: self._job_lan_ip(j, validated), device_id=self.device_id
+        )
         self._lan_ip_job = job
         return job
 
@@ -1022,7 +1048,9 @@ class DeviceSession:
 
     def install_packages(self, apk_paths: list[Path]) -> Job:
         return self.jobs.submit(
-            "install_packages", lambda job: self._job_install_packages(job, apk_paths)
+            "install_packages",
+            lambda job: self._job_install_packages(job, apk_paths),
+            device_id=self.device_id,
         )
 
     def _job_install_packages(self, _job: Job, apk_paths: list[Path]) -> dict:
@@ -1189,6 +1217,44 @@ class DeviceSession:
                     pass
         elif needs_cleanup:
             self.log("WARN", "cleanup_skipped_lan_change")
+
+    def cleanup_for_removal(self) -> None:
+        """Clean the device before its fleet inventory record is deleted.
+
+        Stops local workers first (poller threads, simulations, captures), then
+        runs the same device cleanup as exit. Unlike :meth:`shutdown`, failures
+        are surfaced as :class:`SessionError` (and a missing connection raises
+        ``not_connected``) so the caller can keep the inventory record when the
+        device could not be cleaned.
+        """
+        self._stop_polling()
+        self._stop_wired_polling()
+        for run in list(self.captures.values()):
+            try:
+                run.cancel()
+            except Exception:  # noqa: BLE001 - a stuck capture must not block cleanup
+                pass
+        self.captures.clear()
+        self._stop_all_simulations()
+        manager = self.manager
+        if manager is None:
+            raise SessionError(self.tr("not_connected"))
+        self.log("INFO", "cleanup_vifs")
+        try:
+            manager.cleanup_all_vifs()
+        except SessionError:
+            raise
+        except Exception as e:  # noqa: BLE001 - removal must report the failure
+            raise SessionError(self.tr("cleanup_failed", error=e)) from e
+        wired = self.wired_manager
+        if wired is not None:
+            self.log("INFO", "cleanup_wired")
+            try:
+                wired.cleanup_all()
+            except SessionError:
+                raise
+            except Exception as e:  # noqa: BLE001 - removal must report the failure
+                raise SessionError(self.tr("cleanup_failed", error=e)) from e
 
 
 def _dc(obj: Any) -> dict:

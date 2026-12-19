@@ -210,6 +210,7 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "zh": "策略路由补齐失败：{error}",
     },
     "cleanup_wired": {"en": "Cleaning up wired clients...", "zh": "正在清理虚拟有线客户端..."},
+    "cleanup_failed": {"en": "Cleanup failed: {error}", "zh": "清理失败：{error}"},
     # Tabs
     "tab_scan_create": {"en": "Virtual Wireless Clients", "zh": "虚拟无线客户端"},
     "tab_clients": {"en": "Clients", "zh": "客户端"},

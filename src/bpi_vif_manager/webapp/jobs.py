@@ -27,9 +27,10 @@ class UserError(Exception):
 
 
 class Job:
-    def __init__(self, kind: str) -> None:
+    def __init__(self, kind: str, device_id: str = "") -> None:
         self.id = uuid.uuid4().hex[:12]
         self.kind = kind
+        self.device_id = device_id
         self.state = "queued"  # queued | running | done | error
         self.result: Any = None
         self.error: dict | None = None
@@ -47,6 +48,7 @@ class Job:
         return {
             "id": self.id,
             "kind": self.kind,
+            "device_id": self.device_id,
             "state": self.state,
             "result": self.result,
             "error": self.error,
@@ -59,8 +61,8 @@ class JobManager:
         self._lock = threading.Lock()
         self._jobs: dict[str, Job] = {}
 
-    def submit(self, kind: str, fn: Callable[[Job], Any]) -> Job:
-        job = Job(kind)
+    def submit(self, kind: str, fn: Callable[[Job], Any], device_id: str = "") -> Job:
+        job = Job(kind, device_id=device_id)
         with self._lock:
             self._jobs[job.id] = job
         self._emit(job)
@@ -98,6 +100,7 @@ class JobManager:
                 "type": "job",
                 "job_id": job.id,
                 "kind": job.kind,
+                "device_id": job.device_id,
                 "state": job.state,
                 "result": job.result,
                 "error": job.error,

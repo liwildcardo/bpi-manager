@@ -1,0 +1,456 @@
+"""FleetManager — multi-router registry: sessions, scope, bounded fan-out, lifeline.
+
+Each managed router gets one lazily-created :class:`DeviceSession`; this module
+bridges the persistent inventory (:class:`DeviceStore`), mirrors the global
+scope, runs bounded-concurrency fan-out jobs and drives the reconnect lifeline
+(spec §5.4). Passwords are read from the store only when a connect job is
+started and never reach logs, events, URLs or snapshots.
+"""
+
+from __future__ import annotations
+
+import socket
+import threading
+import time
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
+from typing import Any
+
+from bpi_vif_manager.ubus_client import UbusClient
+from bpi_vif_manager.webapp import i18n
+from bpi_vif_manager.webapp.devices import DeviceRecord, DeviceStore
+from bpi_vif_manager.webapp.events import EventBus
+from bpi_vif_manager.webapp.jobs import Job, JobManager, UserError
+from bpi_vif_manager.webapp.session import DeviceSession, SessionError
+from bpi_vif_manager.wireless_manager import WirelessManager
+
+ONLINE_TTL_S = 10.0
+FANOUT_MAX_WORKERS = 4
+PROBE_MAX_WORKERS = 4
+LIFELINE_INTERVAL_S = 10.0
+MAX_RECONNECT_ATTEMPTS = 5
+RECONNECT_BACKOFF_S = (5.0, 10.0, 20.0, 40.0, 60.0)
+
+
+class FleetError(UserError):
+    """Expected, user-facing fleet failure."""
+
+
+class DeviceNotFound(FleetError):  # noqa: N818 - interface name fixed by the fleet plan
+    """The requested device id is not in the persistent inventory."""
+
+
+def _default_probe(host: str) -> bool:
+    """Cheap liveness check: TCP port 22 accepts a connection within one second."""
+    try:
+        with socket.create_connection((host, 22), timeout=1.0):
+            return True
+    except OSError:
+        return False
+
+
+class FleetManager:
+    def __init__(
+        self,
+        events: EventBus,
+        jobs: JobManager,
+        store: DeviceStore,
+        *,
+        probe: Callable[[str], bool] | None = None,
+        session_factory: Callable[[str, EventBus, JobManager], DeviceSession] | None = None,
+    ) -> None:
+        self.events = events
+        self.jobs = jobs
+        self.store = store
+        self.language: str = i18n.load_language()
+        self._probe = probe or _default_probe
+        self._session_factory = session_factory
+        self._clock: Callable[[], float] = time.time
+        self._lock = threading.RLock()
+        self._sessions: dict[str, DeviceSession] = {}
+        # Global scope mirror: defaults to every known device id, in list order.
+        self._scope: list[str] = [rec.id for rec in store.list()]
+        self._online_cache: dict[str, tuple[float, bool]] = {}
+        self._ever_online: set[str] = set()
+        self._ever_connected: set[str] = set()
+        # Per-device reconnect state for the lifeline.
+        self._reconnect_attempts: dict[str, int] = {}
+        self._next_retry_at: dict[str, float] = {}
+        self._connect_jobs: dict[str, Job] = {}
+        self._lifeline_stop = threading.Event()
+        self._lifeline_thread: threading.Thread | None = None
+
+    # ------------------------------------------------------------------
+    # Registry
+    # ------------------------------------------------------------------
+
+    def records(self) -> list[DeviceRecord]:
+        return self.store.list()
+
+    def get(self, device_id: str) -> DeviceRecord:
+        rec = self.store.get(device_id)
+        if rec is None:
+            raise DeviceNotFound(f"unknown device: {device_id}")
+        return rec
+
+    def session(self, device_id: str) -> DeviceSession:
+        """Return the device's session, creating it lazily on first use."""
+        self.get(device_id)  # unknown ids fail before anything is created
+        with self._lock:
+            existing = self._sessions.get(device_id)
+            if existing is not None:
+                return existing
+            if self._session_factory is not None:
+                session = self._session_factory(device_id, self.events, self.jobs)
+            else:
+                session = DeviceSession(self.events, self.jobs, device_id=device_id)
+            self._sessions[device_id] = session
+        # A session created after a language switch follows the fleet language.
+        if hasattr(session, "set_language") and getattr(session, "language", None) != (
+            self.language
+        ):
+            session.set_language(self.language)
+        return session
+
+    def _forget_device(self, device_id: str) -> None:
+        """Drop every in-memory trace of a removed device (caller holds the lock)."""
+        self._sessions.pop(device_id, None)
+        self._online_cache.pop(device_id, None)
+        self._ever_online.discard(device_id)
+        self._ever_connected.discard(device_id)
+        self._reconnect_attempts.pop(device_id, None)
+        self._next_retry_at.pop(device_id, None)
+        self._connect_jobs.pop(device_id, None)
+        if device_id in self._scope:
+            self._scope.remove(device_id)
+
+    # ------------------------------------------------------------------
+    # Online probe (10 s cache)
+    # ------------------------------------------------------------------
+
+    def online(self, device_id: str) -> bool:
+        rec = self.get(device_id)
+        with self._lock:
+            cached = self._online_cache.get(device_id)
+        if cached is not None and self._clock() - cached[0] < ONLINE_TTL_S:
+            return cached[1]
+        try:
+            ok = bool(self._probe(rec.host))
+        except Exception:  # noqa: BLE001 - a probe failure means "offline", never a crash
+            ok = False
+        with self._lock:
+            self._online_cache[device_id] = (self._clock(), ok)
+            if ok:
+                self._ever_online.add(device_id)
+        return ok
+
+    def refresh_online(self) -> None:
+        """Probe every record with bounded concurrency (at most four sockets)."""
+        records = self.records()
+        if not records:
+            return
+
+        def check(rec: DeviceRecord) -> tuple[str, bool]:
+            try:
+                return rec.id, bool(self._probe(rec.host))
+            except Exception:  # noqa: BLE001 - one bad probe must not fail the refresh
+                return rec.id, False
+
+        with ThreadPoolExecutor(max_workers=PROBE_MAX_WORKERS) as pool:
+            results = list(pool.map(check, records))
+        now = self._clock()
+        with self._lock:
+            for device_id, ok in results:
+                self._online_cache[device_id] = (now, ok)
+                if ok:
+                    self._ever_online.add(device_id)
+
+    # ------------------------------------------------------------------
+    # Snapshot / scope / language
+    # ------------------------------------------------------------------
+
+    def state_snapshot(self) -> dict:
+        devices: list[dict] = []
+        for rec in self.records():
+            try:
+                session = self.session(rec.id)
+                online = self.online(rec.id)
+            except DeviceNotFound:
+                # Removed between records() and this row: drop it from the view.
+                continue
+            devices.append(
+                {
+                    **session.state_snapshot(),
+                    "id": rec.id,
+                    "name": rec.name,
+                    "host": rec.host,
+                    "online": online,
+                }
+            )
+        return {"devices": devices, "scope": self.scope(), "language": self.language}
+
+    def set_scope(self, ids: list[str]) -> list[str]:
+        valid = {rec.id for rec in self.records()}
+        clean: list[str] = []
+        for device_id in ids:
+            if device_id in valid and device_id not in clean:
+                clean.append(device_id)
+        with self._lock:
+            self._scope = clean
+        self.events.publish({"type": "scope", "ids": list(clean)})
+        return list(clean)
+
+    def scope(self) -> list[str]:
+        with self._lock:
+            return list(self._scope)
+
+    def set_language(self, lang: str) -> None:
+        if lang not in ("en", "zh"):
+            return
+        self.language = lang
+        i18n.save_language(lang)
+        with self._lock:
+            sessions = list(self._sessions.values())
+        for session in sessions:
+            session.set_language(lang)
+
+    # ------------------------------------------------------------------
+    # Device inventory actions
+    # ------------------------------------------------------------------
+
+    def add_device(self, host: str, username: str, password: str, name: str = "") -> DeviceRecord:
+        rec = self.store.add(host, username, password, name)
+        with self._lock:
+            if rec.id not in self._scope:
+                self._scope.append(rec.id)
+        self.events.publish({"type": "fleet"})
+        return rec
+
+    def update_device(self, device_id: str, **changes: Any) -> DeviceRecord:
+        self.get(device_id)  # unknown ids raise DeviceNotFound
+        rec = self.store.update(device_id, **changes)
+        with self._lock:
+            # The host may have changed: the cached liveness result is stale.
+            self._online_cache.pop(device_id, None)
+        self.events.publish({"type": "fleet"})
+        return rec
+
+    # ------------------------------------------------------------------
+    # Connection jobs
+    # ------------------------------------------------------------------
+
+    def test_connection(self, host: str, username: str, password: str) -> Job:
+        """Probe SSH login + radios for a candidate device (not yet in the store)."""
+        target = host.strip()
+
+        def _run(_job: Job) -> dict:
+            try:
+                client = UbusClient(host=target)
+                if not client.login(username, password):
+                    raise SessionError(i18n.tr("auth_failed", self.language))
+                radios = WirelessManager(client, username).get_radios()
+            except SessionError:
+                raise
+            except Exception as e:  # noqa: BLE001 - transport/login failure: same old text
+                raise SessionError(
+                    i18n.tr("connection_failed", self.language, error=e)
+                ) from e
+            return {"radios": len(radios)}
+
+        return self.jobs.submit("test_connection", _run)
+
+    def connect_device(self, device_id: str) -> Job:
+        rec = self.get(device_id)
+        session = self.session(device_id)
+        password = self.store.password_of(rec)
+        job = session.connect(rec.host, rec.username, password)
+        with self._lock:
+            # Track every connect (manual or automatic) so the lifeline never
+            # stacks a second attempt on an in-flight connect and can tell that
+            # a finished job succeeded even if the device dropped again.
+            self._connect_jobs[device_id] = job
+        if session.manager is not None:
+            # Synchronous test fakes (and a fast connect) already succeeded.
+            self._note_connected(device_id)
+        return job
+
+    def remove_device(self, device_id: str) -> Job:
+        """Clean the device first, then delete its record (cleanup failure keeps it)."""
+        self.get(device_id)
+
+        def _run(_job: Job) -> dict:
+            session = self.session(device_id)
+            session.cleanup_for_removal()
+            self.store.remove(device_id)
+            with self._lock:
+                self._forget_device(device_id)
+                scope = list(self._scope)
+            self.events.publish({"type": "scope", "ids": scope})
+            self.events.publish({"type": "fleet"})
+            return {"removed": device_id}
+
+        return self.jobs.submit("remove_device", _run, device_id=device_id)
+
+    # ------------------------------------------------------------------
+    # Bounded fan-out
+    # ------------------------------------------------------------------
+
+    def fanout(
+        self,
+        kind: str,
+        fn: Callable[[DeviceSession], Any],
+        device_ids: list[str] | None = None,
+    ) -> Job:
+        """Run ``fn(session)`` for each target, at most four devices at a time.
+
+        One device raising only marks that device's entry as ``error``; the job
+        itself still finishes as ``done`` with ``done == total``.
+        """
+        if device_ids is None:
+            ids = self.scope()
+        else:
+            ids = list(device_ids)
+            for device_id in ids:
+                self.get(device_id)  # explicit unknown ids are rejected up front
+        ids = list(dict.fromkeys(ids))
+
+        def _run(_job: Job) -> dict:
+            def run_one(device_id: str) -> tuple[str, dict]:
+                started_at = time.time()
+                try:
+                    result = fn(self.session(device_id))
+                except Exception as e:  # noqa: BLE001 - partial failure is per device
+                    return device_id, {
+                        "state": "error",
+                        "result": None,
+                        "error": str(e) or e.__class__.__name__,
+                        "started_at": started_at,
+                    }
+                return device_id, {
+                    "state": "done",
+                    "result": result,
+                    "error": None,
+                    "started_at": started_at,
+                }
+
+            per_device: dict[str, dict] = {}
+            with ThreadPoolExecutor(
+                max_workers=FANOUT_MAX_WORKERS, thread_name_prefix="fleet-fanout"
+            ) as pool:
+                for device_id, entry in pool.map(run_one, ids):
+                    per_device[device_id] = entry
+            return {"done": len(per_device), "total": len(ids), "per_device": per_device}
+
+        return self.jobs.submit(kind, _run)
+
+    # ------------------------------------------------------------------
+    # Lifeline (spec §5.4): reconnect dropped devices with exponential backoff
+    # ------------------------------------------------------------------
+
+    def _note_connected(self, device_id: str) -> None:
+        with self._lock:
+            self._ever_connected.add(device_id)
+            self._ever_online.add(device_id)
+            self._reconnect_attempts.pop(device_id, None)
+            self._next_retry_at.pop(device_id, None)
+
+    def lifeline_tick(self, now: float | None = None) -> None:
+        """One lifeline cycle: refresh online state, then reconnect dropped devices.
+
+        A device is eligible when its session was online/connected before, its
+        manager is currently ``None`` and the probe says it is reachable. After
+        a failure the next attempt waits 5 → 10 → 20 → 40 → 60 s; five
+        consecutive failures stop automatic retries (manual connect still
+        works). Manual/automatic success resets the counter and backoff.
+        """
+        now = self._clock() if now is None else float(now)
+        self.refresh_online()
+        if self._lifeline_stop.is_set():
+            return  # shutting down: never start new connections
+        for rec in self.records():
+            device_id = rec.id
+            with self._lock:
+                session = self._sessions.get(device_id)
+                last_job = self._connect_jobs.get(device_id)
+            if session is None:
+                continue  # sessions are lazy: only devices already in use reconnect
+            if session.manager is not None:
+                self._note_connected(device_id)
+                continue
+            if last_job is not None:
+                if last_job.state in ("queued", "running"):
+                    continue  # connect still in flight: never stack attempts
+                if last_job.state == "done":
+                    # The last connect succeeded at some point and the device
+                    # dropped again since: a success resets the failure count.
+                    self._note_connected(device_id)
+            if not self.online(device_id):
+                continue
+            with self._lock:
+                attempts = self._reconnect_attempts.get(device_id, 0)
+                due_at = self._next_retry_at.get(device_id, 0.0)
+                eligible = (
+                    device_id in self._ever_connected or device_id in self._ever_online
+                )
+            if not eligible or attempts >= MAX_RECONNECT_ATTEMPTS or now < due_at:
+                continue
+            if self._lifeline_stop.is_set():
+                return
+            try:
+                self.connect_device(device_id)
+            except Exception:  # noqa: BLE001 - e.g. password decrypt failed: count and back off
+                with self._lock:
+                    # Don't let an older "done" job look like a fresh success.
+                    self._connect_jobs.pop(device_id, None)
+            if session.manager is not None:
+                continue  # connect_device already reset the counter via _note_connected
+            with self._lock:
+                attempts = self._reconnect_attempts.get(device_id, 0) + 1
+                self._reconnect_attempts[device_id] = attempts
+                index = min(attempts - 1, len(RECONNECT_BACKOFF_S) - 1)
+                self._next_retry_at[device_id] = now + RECONNECT_BACKOFF_S[index]
+
+    def start_lifeline(self) -> None:
+        """Start the daemon thread that calls ``lifeline_tick`` every 10 s."""
+        with self._lock:
+            thread = self._lifeline_thread
+            if thread is not None and thread.is_alive():
+                return
+            self._lifeline_stop.clear()
+            thread = threading.Thread(
+                target=self._lifeline_loop, name="fleet-lifeline", daemon=True
+            )
+            self._lifeline_thread = thread
+            thread.start()
+
+    def stop_lifeline(self) -> None:
+        self._lifeline_stop.set()
+        with self._lock:
+            thread = self._lifeline_thread
+            self._lifeline_thread = None
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=2.0)
+
+    def _lifeline_loop(self) -> None:
+        while not self._lifeline_stop.is_set():
+            try:
+                self.lifeline_tick()
+            except Exception:  # noqa: BLE001 - a lifeline tick must never kill the thread
+                pass
+            if self._lifeline_stop.wait(LIFELINE_INTERVAL_S):
+                break
+
+    # ------------------------------------------------------------------
+    # Shutdown
+    # ------------------------------------------------------------------
+
+    def shutdown_all(self) -> None:
+        """Stop the lifeline and run exit cleanup on every existing session."""
+        self.stop_lifeline()
+        with self._lock:
+            sessions = list(self._sessions.values())
+        for session in sessions:
+            try:
+                session.shutdown()
+            except Exception:  # noqa: BLE001 - best-effort: one device must not block exit
+                pass

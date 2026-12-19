@@ -638,4 +638,138 @@ export const translations: Translations = {
     en: '{ok} device(s) succeeded, {failed} failed — see the summary at the top.',
     zh: '成功 {ok} 台，失败 {failed} 台——详见页面顶部汇总。',
   },
+
+  // ── Fleet refactor: simulation & capture pages (Task 11) ──
+  // Shared scope metadata
+  scope_devices_meta: { en: '{devices} device(s) in scope', zh: '作用域内 {devices} 台设备' },
+  // Simulation page
+  sim_config_panel: { en: 'Fleet Simulation Config', zh: '全群仿真配置' },
+  sim_client_type: { en: 'Client type:', zh: '客户端类型:' },
+  sim_client_type_wired: { en: 'Wired', zh: '有线' },
+  sim_client_type_wireless: { en: 'Wireless', zh: '无线' },
+  sim_url_placeholder: { en: 'Direct download URL', zh: '下载直链地址' },
+  sim_start_fleet: { en: '▶ Start Fleet Simulation', zh: '▶ 开始全群仿真' },
+  sim_stop_fleet: { en: 'Stop Fleet Simulation', zh: '停止全群仿真' },
+  sim_stop_hint: {
+    en: 'Stop the selected client type on every device in scope',
+    zh: '在作用域内每台设备上停止所选客户端类型的仿真',
+  },
+  sim_target_hint: {
+    en: 'Targets all {type} clients on every device in scope.',
+    zh: '目标为作用域内每台设备上的全部{type}客户端。',
+  },
+  sim_running_hint: {
+    en: 'This client type is already simulating on scoped devices — stop it before starting again.',
+    zh: '所选客户端类型正在作用域内设备上仿真，请先停止后再开始。',
+  },
+  sim_url_required: { en: 'Enter a download URL first.', zh: '请先填写下载链接。' },
+  sim_rate_invalid: {
+    en: 'Per-client rate must be at least 0.1 Mbps.',
+    zh: '单客户端限速至少为 0.1 Mbps。',
+  },
+  sim_started_ok: {
+    en: 'Fleet simulation started on {devices} device(s).',
+    zh: '已在 {devices} 台设备上启动全群仿真。',
+  },
+  sim_start_failed: {
+    en: 'Fleet simulation start failed: {error}',
+    zh: '全群仿真启动失败: {error}',
+  },
+  sim_stopped_ok: {
+    en: 'Fleet simulation stopped on {devices} device(s).',
+    zh: '已在 {devices} 台设备上停止全群仿真。',
+  },
+  sim_stop_failed: {
+    en: 'Fleet simulation stop failed: {error}',
+    zh: '停止全群仿真失败: {error}',
+  },
+  sim_progress_panel: { en: 'Fleet Simulation Progress', zh: '全群仿真进度' },
+  sim_progress_meta: {
+    en: '{devices} device(s) · {clients} client(s) · {running} running',
+    zh: '{devices} 台设备 · {clients} 个客户端 · {running} 个运行中',
+  },
+  sim_col_clients: { en: 'Clients', zh: '客户端数' },
+  sim_col_status: { en: 'Status', zh: '状态' },
+  sim_col_rate_total: { en: 'Speed total', zh: '速率合计' },
+  sim_col_started_at: { en: 'Start time', zh: '起跑时间' },
+  sim_col_iface: { en: 'Interface', zh: '接口' },
+  sim_col_action: { en: 'Action', zh: '操作' },
+  sim_device_idle: { en: 'Not started', zh: '未启动' },
+  sim_device_started: { en: 'Started', zh: '已启动' },
+  sim_device_error: { en: 'Start failed', zh: '启动失败' },
+  sim_device_partial: { en: 'Partially failed', zh: '部分失败' },
+  sim_count_started: { en: '{count} started', zh: '启动 {count}' },
+  sim_count_queued: { en: '{count} queued', zh: '排队 {count}' },
+  sim_count_skipped: { en: '{count} skipped', zh: '跳过 {count}' },
+  sim_no_rows: { en: 'No simulation has been started yet.', zh: '尚未启动仿真。' },
+  sim_rows_empty: {
+    en: 'No client progress rows have arrived yet.',
+    zh: '尚未收到客户端进度行。',
+  },
+  // Top bar aggregation (fleet sim buttons)
+  top_sim_starting: { en: 'Starting simulation…', zh: '正在启动仿真…' },
+  top_sim_stopping: { en: 'Stopping simulation…', zh: '正在停止仿真…' },
+  top_sim_agg: {
+    en: '{ok}/{total} done · {failed} failed',
+    zh: '{ok}/{total} 完成 · {failed} 台失败',
+  },
+  top_sim_agg_ok: { en: '{ok}/{total} done', zh: '{ok}/{total} 完成' },
+  top_sim_agg_label: { en: 'Fleet simulation aggregate progress', zh: '全群仿真聚合进度' },
+  top_sim_start_done: {
+    en: 'Fleet simulation started: {ok}/{total} device(s) succeeded, {failed} failed.',
+    zh: '全群仿真已启动：成功 {ok}/{total} 台，失败 {failed} 台。',
+  },
+  top_sim_start_done_ok: {
+    en: 'Fleet simulation started on {ok} device(s).',
+    zh: '全群仿真已在 {ok} 台设备上启动。',
+  },
+  top_sim_no_scope: {
+    en: 'No devices are in scope — nothing was started.',
+    zh: '作用域内没有设备，未启动任何仿真。',
+  },
+  top_sim_start_failed: {
+    en: 'Fleet simulation start failed: {error}',
+    zh: '全群仿真启动失败: {error}',
+  },
+  top_sim_stop_failed: {
+    en: 'Fleet simulation stop failed: {error}',
+    zh: '全群仿真停止失败: {error}',
+  },
+  top_sim_stopped_ok: { en: 'Fleet simulation stopped.', zh: '全群仿真已停止。' },
+  top_start_last_hint: {
+    en: 'Start the last fleet simulation config ({type} clients) on the current scope',
+    zh: '用上次配置（{type}客户端）在当前作用域上启动全群仿真',
+  },
+  top_stop_last_hint: {
+    en: 'Stop the last fleet simulation ({type} clients)',
+    zh: '停止上一次全群仿真（{type}客户端）',
+  },
+  // Capture page (scope-aware)
+  cap_scope_hint: {
+    en: 'Runs on every device in scope; the save folder is a shared path on this PC.',
+    zh: '在作用域内每台设备上执行；保存目录为本机共用路径。',
+  },
+  cap_col_action: { en: 'Action', zh: '操作' },
+  cap_row_stop: { en: 'Stop', zh: '停止' },
+  cap_row_stop_title: {
+    en: 'Stop this capture on this device',
+    zh: '停止该设备上的此抓包',
+  },
+  cap_need_band: {
+    en: 'Select at least one band (2.4G or 5G) first.',
+    zh: '请至少选择一个频段（2.4G 或 5G）。',
+  },
+  cap_started_across: {
+    en: 'Capture started on {devices} device(s).',
+    zh: '已在 {devices} 台设备上开始抓包。',
+  },
+  cap_stopped_across: {
+    en: 'Capture stopped on {devices} device(s).',
+    zh: '已在 {devices} 台设备上停止抓包。',
+  },
+  cap_status_meta: {
+    en: '{capturing} capturing · {devices} device(s) in scope',
+    zh: '{capturing} 个接口抓包中 · 作用域内 {devices} 台设备',
+  },
+  cap_no_rows: { en: 'No capture interfaces to show.', zh: '暂无抓包接口。' },
 };

@@ -34,6 +34,8 @@ import {
   apiGetFleetState,
   apiSetScope,
   type DeviceState,
+  type FanoutDeviceResult,
+  type FleetSimDeviceResult,
   type FleetState,
   type LogEntry,
   type SimClientType,
@@ -70,6 +72,17 @@ export interface SimConfig {
   indices?: number[] | 'all';
 }
 
+/**
+ * Per-device start results of the most recent fleet simulation, one map per
+ * client type. Shared so a run started from the top bar still fills the
+ * simulation page's start timestamps / per-device failure summary, and so the
+ * last result survives leaving and reopening the page (in-memory, session
+ * only — `started_at` is not persisted across reloads).
+ */
+export type SimOutcomes = Partial<
+  Record<SimClientType, Record<string, FanoutDeviceResult<FleetSimDeviceResult>>>
+>;
+
 export interface FleetContextValue {
   /** Inventory + live state; `fleet.scope` always mirrors `scope.ids`. */
   fleet: FleetState;
@@ -86,6 +99,12 @@ export interface FleetContextValue {
   refresh: () => Promise<void>;
   lastSimConfig: SimConfig | null;
   setLastSimConfig: (cfg: SimConfig | null) => void;
+  /** Latest per-device start result for wired / wireless simulation. */
+  simOutcomes: SimOutcomes;
+  setSimOutcomes: (
+    clientType: SimClientType,
+    perDevice: Record<string, FanoutDeviceResult<FleetSimDeviceResult>>
+  ) => void;
   // ── add-ons shared with later pages ──
   /** Device-tagged log buffer (newest last, capped). */
   logs: FleetLogItem[];
@@ -170,6 +189,7 @@ export function FleetProvider({ children }: { children: ReactNode }): JSX.Elemen
   const [error, setError] = useState<string | null>(null);
   const [logs, setLogs] = useState<FleetLogItem[]>([]);
   const [lastSimConfig, setLastSimConfigState] = useState<SimConfig | null>(loadLastSimConfig);
+  const [simOutcomes, setSimOutcomesState] = useState<SimOutcomes>({});
   const [simByDevice, setSimByDevice] = useState<
     Record<string, { wired?: boolean; wireless?: boolean }>
   >({});
@@ -459,6 +479,13 @@ export function FleetProvider({ children }: { children: ReactNode }): JSX.Elemen
     }
   }, []);
 
+  const setSimOutcomes = useCallback(
+    (clientType: SimClientType, perDevice: Record<string, FanoutDeviceResult<FleetSimDeviceResult>>) => {
+      setSimOutcomesState((prev) => ({ ...prev, [clientType]: perDevice }));
+    },
+    []
+  );
+
   const clearLogs = useCallback(() => setLogs([]), []);
 
   // ── derived views ──
@@ -519,6 +546,8 @@ export function FleetProvider({ children }: { children: ReactNode }): JSX.Elemen
       refresh,
       lastSimConfig,
       setLastSimConfig,
+      simOutcomes,
+      setSimOutcomes,
       logs,
       clearLogs,
       simRunning,
@@ -540,6 +569,8 @@ export function FleetProvider({ children }: { children: ReactNode }): JSX.Elemen
       refresh,
       lastSimConfig,
       setLastSimConfig,
+      simOutcomes,
+      setSimOutcomes,
       logs,
       clearLogs,
       simRunning,

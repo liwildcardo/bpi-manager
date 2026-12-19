@@ -2868,3 +2868,215 @@ body {
     width: 100%;
   }
 }
+
+/* ═══════════════════════════════════════════════════════════════════════
+   Task 11 — fleet simulation page (config + per-device progress with start
+   timestamps / expandable client rows) and the scope-aware capture page.
+   Reuses `.page`, `.panel`, `.clients__table`, `.runsum`, `.devtag` and the
+   K1 tokens; only page-specific layout / cell bits live here.
+   ═══════════════════════════════════════════════════════════════════════ */
+
+/* ── Top bar: aggregate simulation readout ── */
+
+.topbar__actions {
+  flex-wrap: wrap;
+}
+
+.topbar__agg {
+  display: inline-flex;
+  align-items: center;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  color: var(--dim);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.3;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.topbar__agg--live {
+  color: var(--amber);
+}
+
+.topbar__agg--bad {
+  color: var(--red);
+}
+
+/* ── Simulation: config form ── */
+
+.sim__form {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 10px;
+  margin-bottom: 10px;
+}
+
+.sim__form .ant-input-number {
+  width: 130px;
+}
+
+.sim__form .ant-input-number-input-wrap {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.sim__type {
+  width: 150px;
+}
+
+.sim__biz {
+  width: 180px;
+}
+
+.sim__preset {
+  flex: 0 1 420px;
+  min-width: 220px;
+  max-width: 440px;
+}
+
+.sim__url {
+  flex: 1 1 320px;
+  min-width: 220px;
+  max-width: 620px;
+  font-family: var(--font-mono);
+  font-size: 12px;
+}
+
+.sim__actions,
+.cap__actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 10px;
+  margin-top: 4px;
+}
+
+.sim__actions .ant-btn,
+.cap__actions .ant-btn {
+  height: 30px;
+}
+
+.sim__hint,
+.cap__hint {
+  font-size: 11.5px;
+  color: var(--dim);
+}
+
+.sim__empty-hint {
+  margin: 0 0 10px;
+  font-size: 12px;
+  color: var(--dim);
+}
+
+/* ── Simulation: per-device progress cells ── */
+
+.sim__cell {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  min-width: 0;
+  line-height: 1.35;
+}
+
+.sim__value {
+  font-size: 13px;
+  color: var(--text);
+}
+
+.sim__counts {
+  font-size: 11px;
+  color: var(--dim);
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+
+.sim__error {
+  max-width: 100%;
+  font-size: 11.5px;
+  color: var(--red);
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+
+.sim__muted,
+.cap__muted {
+  color: var(--dim);
+}
+
+/* Expandable per-client detail rows sit on the recessed console surface. */
+.sim__table.ant-table-wrapper .ant-table-tbody > tr.ant-table-expanded-row > .ant-table-cell,
+.sim__table.ant-table-wrapper .ant-table-tbody > tr.ant-table-expanded-row:hover > .ant-table-cell {
+  padding: 0;
+  background: var(--bg-console);
+  border-bottom: 1px solid var(--line);
+}
+
+.sim__expand {
+  padding: 10px 12px 12px 54px;
+  min-width: 0;
+}
+
+.sim__expand-empty {
+  margin: 0;
+  font-size: 12px;
+  color: var(--dim);
+}
+
+.sim__client-table.ant-table-wrapper .ant-table {
+  background: transparent;
+}
+
+/* ── Capture: band config + shared save folder ── */
+
+.cap__form {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+
+.cap__band {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 10px;
+  min-width: 0;
+}
+
+.cap__save {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 10px;
+  margin-bottom: 10px;
+}
+
+.cap__save-input {
+  flex: 0 1 480px;
+  min-width: 220px;
+  max-width: 480px;
+  font-family: var(--font-mono);
+  font-size: 12px;
+}
+
+.cap__actions .ant-btn {
+  min-width: 112px;
+}
+
+@media (max-width: 620px) {
+  .sim__preset,
+  .sim__url,
+  .cap__save-input {
+    flex-basis: 100%;
+    max-width: 100%;
+  }
+
+  .sim__expand {
+    padding-left: 12px;
+  }
+}

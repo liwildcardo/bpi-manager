@@ -28,6 +28,7 @@ from bpi_vif_manager.webapp.events import EventBus
 from bpi_vif_manager.webapp.fleet import FleetManager
 from bpi_vif_manager.webapp.jobs import JobManager
 from bpi_vif_manager.webapp.localfs import tool_folder
+from bpi_vif_manager.webapp.monitor import MonitorSampler, MonitorStore
 from bpi_vif_manager.webapp.single_instance import (
     find_running_instance,
     sweep_stale_mei_dirs,
@@ -142,12 +143,21 @@ def main(argv: list[str] | None = None) -> None:
     store = DeviceStore()
     fleet = FleetManager(events, jobs, store)
 
+    # Monitor: SQLite sample history + the background sampler. Attach before
+    # serving so the monitor routes always see both; attach_monitor() applies
+    # the persisted monitor config (if any) to the sampler.
+    monitor_store = MonitorStore()
+    sampler = MonitorSampler(fleet, monitor_store)
+    fleet.attach_monitor(monitor_store, sampler)
+
     app = create_app(fleet)
 
-    # Start the reconnect lifeline and warm the online-probe cache off the
-    # startup path: state_snapshot() and GET /api/devices only read that cache
-    # (online stays false until the first refresh finishes).
+    # Start the reconnect lifeline, the monitor sampler and warm the
+    # online-probe cache off the startup path: state_snapshot() and
+    # GET /api/devices only read that cache (online stays false until the first
+    # refresh finishes).
     fleet.start_lifeline()
+    sampler.start()
     threading.Thread(
         target=fleet.refresh_online, name="fleet-online-warm", daemon=True
     ).start()
@@ -168,6 +178,10 @@ def main(argv: list[str] | None = None) -> None:
 
     def _cleanup_at_exit() -> None:
         # Covers console close / interpreter exit paths that skip /api/shutdown.
+        try:
+            sampler.stop()
+        except Exception:  # noqa: BLE001
+            pass
         try:
             fleet.shutdown_all()
         except Exception:  # noqa: BLE001

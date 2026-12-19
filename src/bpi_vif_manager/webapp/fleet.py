@@ -9,20 +9,26 @@ started and never reach logs, events, URLs or snapshots.
 
 from __future__ import annotations
 
+import json
+import math
 import socket
 import threading
 import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from bpi_vif_manager.ubus_client import UbusClient
 from bpi_vif_manager.webapp import i18n
 from bpi_vif_manager.webapp.devices import DeviceRecord, DeviceStore
 from bpi_vif_manager.webapp.events import EventBus
 from bpi_vif_manager.webapp.jobs import Job, JobManager, UserError
+from bpi_vif_manager.webapp.probes import ProbeTargets
 from bpi_vif_manager.webapp.session import DeviceSession, SessionError
 from bpi_vif_manager.wireless_manager import WirelessManager
+
+if TYPE_CHECKING:
+    from bpi_vif_manager.webapp.monitor import MonitorSampler, MonitorStore
 
 ONLINE_TTL_S = 10.0
 FANOUT_MAX_WORKERS = 4
@@ -33,6 +39,58 @@ RECONNECT_BACKOFF_S = (5.0, 10.0, 20.0, 40.0, 60.0)
 # How long a removal waits for an in-flight connect job to settle before it
 # refuses (record kept) rather than risk a late connect creating an orphan.
 CONNECT_SETTLE_TIMEOUT_S = 15.0
+
+MONITOR_CONFIG_KEY = "monitor_config"
+DEFAULT_MONITOR_INTERVAL_S = 5.0
+MIN_MONITOR_INTERVAL_S = 1.0
+
+
+def _targets_dict(targets: ProbeTargets) -> dict[str, str]:
+    return {
+        "dut": targets.dut,
+        "wan": targets.wan,
+        "dns": targets.dns,
+        "http_url": targets.http_url,
+    }
+
+
+def _normalize_targets(data: Any) -> dict[str, str]:
+    """Return a complete ``ProbeTargets`` dict, falling back per field."""
+    defaults = _targets_dict(ProbeTargets())
+    if not isinstance(data, dict):
+        return defaults
+    out: dict[str, str] = {}
+    for key, default in defaults.items():
+        value = data.get(key, default)
+        out[key] = value.strip() if isinstance(value, str) else default
+    return out
+
+
+def _coerce_interval(value: Any) -> float:
+    """Best-effort interval normalization for persisted config (never raises)."""
+    try:
+        interval = float(value)
+    except (TypeError, ValueError):
+        return DEFAULT_MONITOR_INTERVAL_S
+    if not math.isfinite(interval):
+        return DEFAULT_MONITOR_INTERVAL_S
+    return max(MIN_MONITOR_INTERVAL_S, interval)
+
+
+def _parse_monitor_config(raw: str) -> dict | None:
+    """Normalize a persisted ``monitor_config`` JSON blob; None when unusable."""
+    if not raw:
+        return None
+    try:
+        data = json.loads(raw)
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    return {
+        "interval_s": _coerce_interval(data.get("interval_s")),
+        "targets": _normalize_targets(data.get("targets")),
+    }
 
 
 class FleetError(UserError):
@@ -84,6 +142,8 @@ class FleetManager:
         self._connect_jobs: dict[str, Job] = {}
         self._lifeline_stop = threading.Event()
         self._lifeline_thread: threading.Thread | None = None
+        self._monitor_store: MonitorStore | None = None
+        self._sampler: MonitorSampler | None = None
 
     # ------------------------------------------------------------------
     # Registry
@@ -562,11 +622,99 @@ class FleetManager:
                 break
 
     # ------------------------------------------------------------------
+    # Monitor: store/sampler wiring and persisted config
+    # ------------------------------------------------------------------
+
+    @property
+    def monitor_store(self) -> MonitorStore | None:
+        """The attached monitor SQLite store, or None for a bare fleet."""
+        return self._monitor_store
+
+    @property
+    def sampler(self) -> MonitorSampler | None:
+        """The attached background sampler, or None for a bare fleet."""
+        return self._sampler
+
+    def attach_monitor(self, store: MonitorStore, sampler: MonitorSampler) -> None:
+        """Attach the monitor components and apply the persisted config to the sampler."""
+        with self._lock:
+            self._monitor_store = store
+            self._sampler = sampler
+        if store is None or sampler is None:
+            return
+        try:
+            raw = store.get_meta(MONITOR_CONFIG_KEY, "")
+        except Exception:  # noqa: BLE001 - a broken meta read must not block startup
+            raw = ""
+        config = _parse_monitor_config(raw)
+        if config is None:
+            return  # no (usable) saved config: keep the sampler's current settings
+        sampler.interval_s = config["interval_s"]
+        sampler.targets = ProbeTargets(**config["targets"])
+
+    @property
+    def monitor_config(self) -> dict:
+        """Current monitor config: live sampler state, else persisted meta, else defaults."""
+        sampler = self._sampler
+        if sampler is not None:
+            targets = getattr(sampler, "targets", None)
+            if not isinstance(targets, ProbeTargets):
+                targets = ProbeTargets()
+            interval = _coerce_interval(getattr(sampler, "interval_s", DEFAULT_MONITOR_INTERVAL_S))
+            return {"interval_s": interval, "targets": _targets_dict(targets)}
+        store = self._monitor_store
+        if store is not None:
+            try:
+                raw = store.get_meta(MONITOR_CONFIG_KEY, "")
+            except Exception:  # noqa: BLE001 - a broken meta read falls back to defaults
+                raw = ""
+            config = _parse_monitor_config(raw)
+            if config is not None:
+                return config
+        return {"interval_s": DEFAULT_MONITOR_INTERVAL_S, "targets": _targets_dict(ProbeTargets())}
+
+    def set_monitor_config(self, interval_s: float, targets: ProbeTargets) -> dict:
+        """Validate, persist and apply the monitor config.
+
+        ``interval_s`` is clamped to at least 1 s. The JSON blob is written to
+        the store meta key ``monitor_config``, the sampler attributes are
+        updated and its run loop is woken so the new settings apply now.
+        """
+        try:
+            interval = float(interval_s)
+        except (TypeError, ValueError) as e:
+            raise FleetError("interval_s must be a number") from e
+        if not math.isfinite(interval):
+            raise FleetError("interval_s must be a finite number")
+        interval = max(MIN_MONITOR_INTERVAL_S, interval)
+        target_dict = _normalize_targets(_targets_dict(targets))
+        config = {"interval_s": interval, "targets": target_dict}
+        with self._lock:
+            store = self._monitor_store
+            sampler = self._sampler
+        if store is None:
+            raise FleetError("monitor is not available")
+        store.set_meta(MONITOR_CONFIG_KEY, json.dumps(config, ensure_ascii=False))
+        if sampler is not None:
+            sampler.interval_s = interval
+            sampler.targets = ProbeTargets(**target_dict)
+            wake = getattr(sampler, "wake", None)
+            if callable(wake):
+                wake()
+        return config
+
+    # ------------------------------------------------------------------
     # Shutdown
     # ------------------------------------------------------------------
 
     def shutdown_all(self) -> None:
-        """Stop the lifeline and run exit cleanup on every existing session."""
+        """Stop monitor sampling + the lifeline, then clean up every existing session."""
+        sampler = self._sampler
+        if sampler is not None:
+            try:
+                sampler.stop()
+            except Exception:  # noqa: BLE001 - best-effort: one failure must not block exit
+                pass
         self.stop_lifeline()
         with self._lock:
             sessions = list(self._sessions.values())

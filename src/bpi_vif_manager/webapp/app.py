@@ -10,22 +10,32 @@ return ``{"job_id": ...}`` and report through ``/api/events``.
 from __future__ import annotations
 
 import asyncio
+import math
 import threading
+import time
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Query
 from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from bpi_vif_manager.webapp import localfs
 from bpi_vif_manager.webapp.device_api import build_device_router, err, ok
 from bpi_vif_manager.webapp.devices import DeviceRecord
-from bpi_vif_manager.webapp.fleet import DeviceNotFound, FleetManager
+from bpi_vif_manager.webapp.fleet import (
+    DEFAULT_MONITOR_INTERVAL_S,
+    DeviceNotFound,
+    FleetManager,
+)
+from bpi_vif_manager.webapp.probes import ProbeTargets
 from bpi_vif_manager.webapp.session import SessionError
 from bpi_vif_manager.webapp.shutdown_guard import ShutdownGuard
 from bpi_vif_manager.webapp.single_instance import APP_ID
+
+MONITOR_DEFAULT_WINDOW_S = 300.0
+MONITOR_DEFAULT_BUCKET_S = 5.0
 
 # ---------------------------------------------------------------------------
 # Request bodies (fleet-level routes)
@@ -58,6 +68,27 @@ class DeviceTestBody(BaseModel):
     host: str
     username: str = "root"
     password: str = ""
+
+
+_PROBE_TARGET_DEFAULTS = ProbeTargets()
+
+
+class MonitorTargetsBody(BaseModel):
+    """Probe targets; defaults mirror probes.ProbeTargets() exactly.
+
+    ``dns`` is a domain name resolved through the router's default resolver,
+    not a DNS server address.
+    """
+
+    dut: str = _PROBE_TARGET_DEFAULTS.dut
+    wan: str = _PROBE_TARGET_DEFAULTS.wan
+    dns: str = _PROBE_TARGET_DEFAULTS.dns
+    http_url: str = _PROBE_TARGET_DEFAULTS.http_url
+
+
+class MonitorConfigBody(BaseModel):
+    interval_s: float = DEFAULT_MONITOR_INTERVAL_S
+    targets: MonitorTargetsBody = Field(default_factory=MonitorTargetsBody)
 
 
 # ---------------------------------------------------------------------------
@@ -179,6 +210,63 @@ def create_app(fleet: FleetManager) -> FastAPI:
     app.include_router(build_device_router(fleet))
 
     # ------------------------------------------------------------------
+    # Fleet-level monitor: config + historical samples
+    # ------------------------------------------------------------------
+
+    def _monitor_unavailable() -> JSONResponse:
+        return err("monitor is not available", code="monitor_unavailable")
+
+    @app.get("/api/monitor/config")
+    def get_monitor_config() -> JSONResponse:
+        return guarded(lambda: fleet.monitor_config)
+
+    @app.post("/api/monitor/config")
+    def post_monitor_config(body: MonitorConfigBody) -> JSONResponse:
+        if fleet.monitor_store is None or fleet.sampler is None:
+            return _monitor_unavailable()
+        if not math.isfinite(body.interval_s):
+            return err("interval_s must be a finite number", code="invalid_config")
+        targets = ProbeTargets(
+            dut=body.targets.dut.strip(),
+            wan=body.targets.wan.strip(),
+            dns=body.targets.dns.strip(),
+            http_url=body.targets.http_url.strip(),
+        )
+        # fleet clamps interval_s to >= 1 s, persists it and applies it live.
+        return guarded(fleet.set_monitor_config, body.interval_s, targets)
+
+    @app.get("/api/monitor/samples")
+    def monitor_samples(
+        devices: str = "",
+        from_: float | None = Query(default=None, alias="from"),
+        to: float | None = None,
+        bucket: float = MONITOR_DEFAULT_BUCKET_S,
+    ) -> JSONResponse:
+        store = fleet.monitor_store
+        if store is None:
+            return _monitor_unavailable()
+        known_ids = {rec.id for rec in fleet.records()}
+        requested: list[str] = []
+        for raw in devices.split(","):
+            device_id = raw.strip()
+            if device_id and device_id in known_ids and device_id not in requested:
+                requested.append(device_id)
+        if not requested:
+            # Never fall back to "all devices": an explicit, known device list
+            # is required so one request can never read every sample point.
+            return ok([])
+        now = time.time()
+        start = now - MONITOR_DEFAULT_WINDOW_S if from_ is None else from_
+        end = now if to is None else to
+        if not (math.isfinite(start) and math.isfinite(end) and math.isfinite(bucket)):
+            return err("from, to and bucket must be finite numbers", code="invalid_query")
+        try:
+            rows = store.query(requested, start, end, bucket)
+        except Exception as e:  # noqa: BLE001
+            return err(str(e) or e.__class__.__name__)
+        return ok(rows)
+
+    # ------------------------------------------------------------------
     # Local filesystem browsing (global)
     # ------------------------------------------------------------------
 
@@ -201,6 +289,12 @@ def create_app(fleet: FleetManager) -> FastAPI:
         # background thread). Mark stopping first: a double-click probing
         # /api/ping during cleanup must not reuse this dying instance.
         app.state.shutdown_guard.begin_stopping()
+        sampler = fleet.sampler
+        if sampler is not None:
+            try:
+                sampler.stop()
+            except Exception:  # noqa: BLE001 - cleanup must continue
+                pass
         try:
             fleet.shutdown_all()
         finally:

@@ -8,6 +8,7 @@ from bpi_vif_manager.webapp import i18n as web_i18n
 from bpi_vif_manager.webapp import launcher
 from bpi_vif_manager.webapp.devices import DeviceStore
 from bpi_vif_manager.webapp.fleet import FleetManager
+from bpi_vif_manager.webapp.monitor import MonitorStore
 
 
 def test_reuse_opens_browser_and_skips_server(monkeypatch):
@@ -68,6 +69,8 @@ def test_no_instance_starts_server(monkeypatch, tmp_path):
     created = []
     fleet_probe_hosts: list[str] = []
     stores: list[DeviceStore] = []
+    monitor_stores: list[MonitorStore] = []
+    monitor_samplers: list = []
 
     def _probe(host):
         probe_calls.append(host)
@@ -92,6 +95,27 @@ def test_no_instance_starts_server(monkeypatch, tmp_path):
     def _tmp_fleet(events, jobs, store):
         return FleetManager(events, jobs, store, probe=_offline_probe)
 
+    def _tmp_monitor_store():
+        # Isolate monitor SQLite too: never open the user's real
+        # ~/.bpi-fleet/monitor.sqlite from this unit test.
+        store = MonitorStore(tmp_path / "monitor.sqlite")
+        monitor_stores.append(store)
+        return store
+
+    class _FakeSampler:
+        def __init__(self, fleet, store):
+            self.fleet = fleet
+            self.store = store
+            self.started = False
+            self.stopped = False
+            monitor_samplers.append(self)
+
+        def start(self):
+            self.started = True
+
+        def stop(self):
+            self.stopped = True
+
     class FakeServer:
         def __init__(self, config):
             created.append(config)
@@ -102,6 +126,8 @@ def test_no_instance_starts_server(monkeypatch, tmp_path):
     monkeypatch.setattr(web_i18n, "config_path", lambda: tmp_path / "bpi-vif-manager.json")
     monkeypatch.setattr(launcher, "DeviceStore", _tmp_store)
     monkeypatch.setattr(launcher, "FleetManager", _tmp_fleet)
+    monkeypatch.setattr(launcher, "MonitorStore", _tmp_monitor_store)
+    monkeypatch.setattr(launcher, "MonitorSampler", _FakeSampler)
     monkeypatch.setattr(launcher, "find_running_instance", _probe)
     monkeypatch.setattr(launcher.uvicorn, "Server", FakeServer)
     monkeypatch.setattr(launcher, "find_free_port", lambda host, start, tries=20: start)
@@ -115,3 +141,9 @@ def test_no_instance_starts_server(monkeypatch, tmp_path):
     assert len(stores) == 1
     assert stores[0].path == tmp_path / "devices.json"
     assert fleet_probe_hosts == []
+    assert len(monitor_stores) == 1
+    assert monitor_stores[0].path == tmp_path / "monitor.sqlite"
+    assert len(monitor_samplers) == 1
+    assert monitor_samplers[0].started is True
+    assert monitor_samplers[0].stopped is True
+    monitor_stores[0].close()

@@ -21,6 +21,9 @@ Design notes
   cached client ``state`` (online/offline/disconnect) is copied verbatim.
 * A single SQLite connection guarded by an RLock is shared by the sampler
   thread and API request threads (WAL mode, ``check_same_thread=False``).
+* ``MonitorSampler.run`` prunes retention at startup and then at most once per
+  hour (``prune_interval_s``), so the 7/30-day retention is enforced without a
+  separate scheduler thread.
 """
 
 from __future__ import annotations
@@ -70,6 +73,10 @@ RAW_RETENTION_S = 7 * 86400.0
 ROLLUP_RETENTION_S = 30 * 86400.0
 ROLLUP_BUCKET_S = 60.0
 DEFAULT_BUCKET_S = 5.0
+DEFAULT_PRUNE_INTERVAL_S = 3600.0
+# Upper bound for one Event.wait() slice: long intervals are waited in chunks
+# because Event.wait() raises OverflowError past the platform time limit.
+_WAIT_SLICE_S = 3600.0
 
 _COLUMN_DEFS = (
     ("ts", "REAL NOT NULL"),
@@ -397,7 +404,9 @@ class MonitorSampler(threading.Thread):
     Only sessions inside ``fleet.scope()`` that are currently connected
     (``session.manager is not None``) are sampled. ``targets`` and
     ``interval_s`` are mutable attributes: the config route (Task 5) writes
-    them and the run loop reads them on every wake.
+    them and the run loop reads them on every wake. The run loop also prunes
+    retention at startup and then at most once per ``prune_interval_s``
+    (default 1 h); ``wake()`` interrupts the wait early when config changes.
     """
 
     def __init__(
@@ -415,6 +424,9 @@ class MonitorSampler(threading.Thread):
         self._probe_fn = probes.probe_device if probe_fn is None else probe_fn
         self._wake = threading.Event()
         self._stopped = threading.Event()
+        # Retention cleanup: once at startup, then at most once per interval.
+        self.prune_interval_s = DEFAULT_PRUNE_INTERVAL_S
+        self._last_prune_at: float | None = None
         # Last successful byte counters per (device_id, client_type, index) so
         # rx_bps/tx_bps can be derived without persisting sampler state.
         self._prev_bytes: dict[tuple[str, str, int], tuple[float, int, int]] = {}
@@ -427,16 +439,67 @@ class MonitorSampler(threading.Thread):
         self._stopped.set()
         self._wake.set()
 
+    def wake(self) -> None:
+        """Wake the run loop early (e.g. after the monitor config changed)."""
+        self._wake.set()
+
+    def maybe_prune(self, now: float | None = None) -> bool:
+        """Prune the store at startup and then at most once per ``prune_interval_s``.
+
+        ``now`` defaults to the monotonic clock and exists for tests. Returns
+        True when a prune was attempted. A failing prune is swallowed (it must
+        never kill the sampler) and still consumes the interval so a broken
+        database is not retried on every sampling tick.
+        """
+        current = time.monotonic() if now is None else float(now)
+        try:
+            interval = max(0.0, float(self.prune_interval_s))
+        except (TypeError, ValueError):
+            interval = DEFAULT_PRUNE_INTERVAL_S
+        if self._last_prune_at is not None and current < self._last_prune_at + interval:
+            return False
+        self._last_prune_at = current
+        try:
+            self.store.prune()
+        except Exception:  # noqa: BLE001 - housekeeping must never kill the sampler
+            pass
+        return True
+
     def run(self) -> None:
         while not self._stopped.is_set():
+            try:
+                self.maybe_prune()
+            except Exception:  # noqa: BLE001 - housekeeping must never kill the sampler
+                pass
             try:
                 self.sample_once()
             except Exception:  # noqa: BLE001 - a bad round must never kill the sampler
                 pass
             if self._stopped.is_set():
                 break
-            self._wake.wait(self.interval_s)
+            self._wait_next_round()
             self._wake.clear()
+
+    def _wait_next_round(self) -> None:
+        """Wait for the next round, a wake()/stop(), or one bounded slice.
+
+        The config API accepts any finite ``interval_s``, while
+        ``threading.Event.wait`` raises ``OverflowError`` for timeouts past the
+        platform limit; waiting in slices honours the full interval safely.
+        """
+        try:
+            interval = float(self.interval_s)
+        except (TypeError, ValueError):
+            interval = 5.0
+        if not math.isfinite(interval) or interval < 0:
+            interval = 5.0
+        deadline = time.monotonic() + interval
+        while not self._stopped.is_set():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return
+            if self._wake.wait(min(remaining, _WAIT_SLICE_S)):
+                return
 
     # ------------------------------------------------------------------
     # One sampling round

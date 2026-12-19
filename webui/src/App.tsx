@@ -7,9 +7,9 @@
  *
  * The channel strip is rendered exactly once here (above every function
  * page); the active page is local state mirrored to the URL hash. The
- * overview, devices, wireless, wired, simulation and capture pages are real
- * components (Tasks 9–11); the remaining pages (monitor, logs) render a
- * `data-placeholder="<page>"` placeholder until Tasks 12–13 replace them via
+ * overview, devices, wireless, wired, simulation, monitor and capture pages
+ * are real components (Tasks 9–12); the remaining `logs` page renders a
+ * `data-placeholder="logs"` placeholder until Task 13 replaces it via
  * `renderPage`.
  *
  * The old single-device components (SideRail, SystemTab, …) are intentionally
@@ -37,6 +37,7 @@ import WirelessTab from './components/WirelessTab';
 import WiredTab from './components/WiredTab';
 import SimulationTab from './components/SimulationTab';
 import CaptureTab from './components/CaptureTab';
+import MonitorTab from './components/MonitorTab';
 import { buildTheme, type ThemeMode } from './theme';
 
 /** Kept for the untouched legacy LogPanel (`import type { LogItem } from '../App'`). */
@@ -144,13 +145,14 @@ function PagePlaceholder({ page, onNavigate }: PagePlaceholderProps): JSX.Elemen
   );
 }
 
-/** Route the active page to its component (Tasks 9–11; monitor/logs are placeholders). */
+/** Route the active page to its component (Tasks 9–12; logs is a placeholder). */
 function renderPage(page: PageKey, onNavigate: (page: PageKey) => void): JSX.Element {
   if (page === 'overview') return <OverviewTab onNavigate={onNavigate} />;
   if (page === 'devices') return <DevicesTab />;
   if (page === 'wireless') return <WirelessTab onNavigate={onNavigate} />;
   if (page === 'wired') return <WiredTab onNavigate={onNavigate} />;
   if (page === 'simulation') return <SimulationTab onNavigate={onNavigate} />;
+  if (page === 'monitor') return <MonitorTab onNavigate={onNavigate} />;
   if (page === 'capture') return <CaptureTab onNavigate={onNavigate} />;
   return <PagePlaceholder page={page} onNavigate={onNavigate} />;
 }

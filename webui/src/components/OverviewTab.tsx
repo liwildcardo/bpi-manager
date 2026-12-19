@@ -6,8 +6,8 @@
  *   - recent events: the newest lines of the shared log buffer (`useFleet()
  *     .logs`, the same data the bottom console shows), device-tagged;
  *   - quick actions: jump to the Devices page or the Monitor page;
- *   - a reserved K3 trace-band slot at the top (filled by Task 12 with the
- *     live client traces; today it renders a quiet placeholder).
+ *   - the K3 fleet trace band at the top (`K3Band`): live client traces per
+ *     device with clickable brackets that toggle the global scope.
  *
  * Empty / loading / error states mirror the shell placeholder so the page
  * never shows fake zeros while the first fleet-state fetch is still running.
@@ -18,6 +18,7 @@ import { ArrowRightOutlined, HddOutlined, LineChartOutlined } from '@ant-design/
 import { useFleet } from '../fleet-context';
 import { useI18n } from '../i18n';
 import { formatLogTime } from '../format';
+import K3Band from './K3Band';
 import Panel from './Panel';
 import type { PageKey } from './NavRail';
 
@@ -73,16 +74,7 @@ export default function OverviewTab({ onNavigate }: OverviewTabProps): JSX.Eleme
         </div>
       ) : (
         <>
-          {/* Task 12 replaces this placeholder with the K3 fleet trace band. */}
-          <section
-            className="ov-band"
-            data-k3-band="placeholder"
-            aria-label={t('ov_band_title')}
-          >
-            <span className="ov-band__title">{t('ov_band_title')}</span>
-            <span className="ov-band__rule" aria-hidden="true" />
-            <span className="ov-band__hint">{t('ov_band_placeholder')}</span>
-          </section>
+          <K3Band />
 
           <section className="ov-stats" aria-label={t('nav_overview')}>
             <article

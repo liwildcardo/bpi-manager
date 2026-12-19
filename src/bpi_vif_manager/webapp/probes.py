@@ -2,10 +2,11 @@
 
 The sampler turns a device's clients into one SSH batch: for every client
 interface it dumps the wireless station info, pings the DUT/AP and the WAN
-target, optionally runs a DNS lookup and an HTTP request, and finally dumps
-``/proc/net/dev`` for the byte counters. Everything is parsed from plain text
-so a failed probe is data (``None`` fields / ``loss == 1.0``), never an
-exception reaching the sampler.
+target, optionally resolves the configured DNS domain (through the router's
+default resolver) and runs an HTTP request, and finally dumps ``/proc/net/dev``
+for the byte counters. Everything is parsed from plain text so a failed probe
+is data (``None`` fields / ``loss == 1.0``), never an exception reaching the
+sampler.
 
 Wire format (all on stdout, one SSH call per device)::
 
@@ -51,7 +52,7 @@ class ProbeTargets:
 
     dut: str = ""  # "" -> wireless: client bssid (DUT/AP); wired: device host
     wan: str = "223.5.5.5"
-    dns: str = "223.5.5.5"
+    dns: str = "www.baidu.com"  # domain name to resolve with the default resolver
     http_url: str = ""
 
 
@@ -132,7 +133,9 @@ def build_batch_command(targets: ProbeTargets, clients: list[tuple[str, str]]) -
 
         if targets.dns:
             lines.append(f"echo {shlex.quote('#DNS')}")
-            # Time nslookup with /proc/uptime centiseconds (no date %N needed).
+            # targets.dns is a domain name resolved through the router's default
+            # resolver: ``nslookup <domain>`` with no explicit server argument.
+            # Time it with /proc/uptime centiseconds (no date %N needed).
             lines.append("_dns_t0=$(cut -d' ' -f1 /proc/uptime | tr -d '.')")
             lines.append(f"nslookup {shlex.quote(targets.dns)} >/dev/null 2>&1")
             lines.append("_dns_rc=$?")

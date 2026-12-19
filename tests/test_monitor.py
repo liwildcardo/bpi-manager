@@ -312,7 +312,7 @@ def test_parse_station_dump():
 
 def test_build_batch_command_contains_probes_and_quotes_values():
     targets = ProbeTargets(
-        dut="", wan="8.8.8.8", dns="1.1.1.1", http_url="http://example.com/health"
+        dut="", wan="8.8.8.8", dns="example.com", http_url="http://example.com/health"
     )
     clients = [("phy1-sta0", "aa:bb:cc:dd:ee:ff"), ("wcl0", "192.168.1.100")]
     cmd = build_batch_command(targets, clients)
@@ -331,7 +331,9 @@ def test_build_batch_command_contains_probes_and_quotes_values():
     assert "ping -I phy1-sta0 -c 1 -W 1 aa:bb:cc:dd:ee:ff 2>/dev/null" in lines
     assert "ping -I phy1-sta0 -c 1 -W 1 8.8.8.8 2>/dev/null" in lines
     assert "ping -I wcl0 -c 1 -W 1 192.168.1.100 2>/dev/null" in lines
-    assert any(line.startswith("nslookup 1.1.1.1 ") for line in lines)
+    # One DNS lookup per client iface, the domain resolved by the default resolver.
+    dns_lines = [line for line in lines if line.startswith("nslookup ")]
+    assert dns_lines == ["nslookup example.com >/dev/null 2>&1"] * 2
 
     # One HTTP probe per client interface, bound to that interface.
     curl_lines = [line for line in lines if line.startswith("curl ")]
@@ -346,7 +348,7 @@ def test_build_batch_command_contains_probes_and_quotes_values():
 def test_build_batch_command_quotes_shell_metacharacters():
     hostile_iface = "phy1;touch /tmp/pwn"
     hostile_addr = "1.1.1.1; touch /tmp/pwn"
-    targets = ProbeTargets(dns="dns; id", http_url="http://x/'; id '")
+    targets = ProbeTargets(dns="dns.example; id", http_url="http://x/'; id '")
     cmd = build_batch_command(targets, [(hostile_iface, hostile_addr)])
     q_iface = shlex.quote(hostile_iface)
     q_addr = shlex.quote(hostile_addr)
@@ -354,12 +356,12 @@ def test_build_batch_command_quotes_shell_metacharacters():
     assert f"echo {shlex.quote('@@' + hostile_iface)}" in cmd
     assert f"iw dev {q_iface} station dump" in cmd
     assert f"ping -I {q_iface} -c 1 -W 1 {q_addr}" in cmd
-    assert f"nslookup {shlex.quote('dns; id')}" in cmd
+    assert f"nslookup {shlex.quote('dns.example; id')}" in cmd
     assert f"--interface {q_iface}" in cmd
     assert shlex.quote("http://x/'; id '") in cmd
     # The dangerous fragments only ever appear inside their shell quotes.
     assert "ping -I phy1;" not in cmd
-    assert "nslookup dns;" not in cmd
+    assert "nslookup dns.example;" not in cmd
 
 
 def test_build_batch_command_omits_optional_dns_and_http():
@@ -371,6 +373,21 @@ def test_build_batch_command_omits_optional_dns_and_http():
     assert "echo '#HTTP'" not in cmd
     assert "ping -I wcl0 -c 1 -W 1 10.0.0.1" in cmd
     assert "cat /proc/net/dev" in cmd
+
+
+def test_probe_targets_default_dns_is_domain_resolved_without_server_arg():
+    targets = ProbeTargets()
+    # dns is the domain name to resolve, not a DNS server address.
+    assert targets.dns == "www.baidu.com"
+    assert not targets.dns.replace(".", "").isdigit()
+    assert targets.dut == "" and targets.wan == "223.5.5.5" and targets.http_url == ""
+
+    cmd = build_batch_command(targets, [("wcl0", "10.0.0.1")])
+    dns_lines = [line for line in cmd.splitlines() if line.startswith("nslookup ")]
+    assert len(dns_lines) == 1
+    # Exactly one operand (the domain): no second host/DNS-server argument.
+    args = [tok for tok in shlex.split(dns_lines[0]) if not tok.startswith((">", "2>"))]
+    assert args == ["nslookup", "www.baidu.com"]
 
 
 def test_parse_batch_output_attributes_each_layer():
@@ -987,6 +1004,8 @@ def test_sampler_default_probe_uses_ssh_batch(store, monkeypatch):
     row = rows[0]
     assert captured["host"] == "192.168.1.1" and captured["username"] == "root"
     assert "-I phy1-sta0 -c 1 -W 1 aa:bb:cc:dd:ee:ff" in captured["cmd"]
+    # The default config resolves a real domain through the router's resolver.
+    assert "nslookup www.baidu.com >/dev/null 2>&1" in captured["cmd"].splitlines()
     assert row["ping_dut_rtt"] == pytest.approx(2.345)
     assert row["ping_wan_loss"] == 1.0
     assert row["rssi"] == -52 and row["tx_rate"] == pytest.approx(866.7)

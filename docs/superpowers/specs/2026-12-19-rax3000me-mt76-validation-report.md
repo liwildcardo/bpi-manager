@@ -11,7 +11,7 @@
 
 ## 1. 执行摘要
 
-**结论：多 STA 模拟有效性成立。** 迁移（方案 A 直接 sysupgrade）一次成功，固件/驱动层完整达成了 mtwifi 时代无法企及的能力；实际链路上限受测试用 AP（TP-Link 消费级路由）容量制约，而非路由器本身。
+**结论：多 STA 模拟有效性成立（驱动级 + 5G 实测口径；2.4G 关联计数与判定点③ 双频并发未测——spec §10 的"三判点全过"口径未满，其中判定点③ 已由用户指令豁免，见 §7）。** 迁移（方案 A 直接 sysupgrade）一次成功，固件/驱动层完整达成了 mtwifi 时代无法企及的能力；实际链路上限受测试用 AP（TP-Link 消费级路由）容量制约，而非路由器本身。
 
 | 层级 | 实测结果 |
 |------|----------|
@@ -125,11 +125,35 @@ valid interface combinations:
      * #{ IBSS } <= 1, #{ AP, mesh point } <= 16, #{ managed } <= 19,
        total <= 19, #channels <= 1, STA/AP BI must match, ...
 
+# 双 radio 就位（iw dev，判定点①的另一半）
+phy#1
+	Interface phy1-ap0
+		addr c0:2d:2e:53:c0:13
+		ssid ImmortalWrt
+		type AP
+		channel 36 (5180 MHz), width: 80 MHz, center1: 5210 MHz
+phy#0
+	Interface phy0-ap0
+		addr c0:2d:2e:53:c0:12
+		ssid ImmortalWrt
+		type AP
+		channel 1 (2412 MHz), width: 20 MHz, center1: 2412 MHz
+
 # 模块
 cfg80211 692224 4 mt7915e,mt76_connac_lib,mt76,mac80211
 mac80211 921600  3 mt7915e,mt76_connac_lib,mt76
 mt76      94208   2 mt7915e,mt76_connac_lib
 （无 mt_wifi / conninfra）
+
+# 官方固件"无线重启"路径实测（25.12.2，本机）
+$ ls /etc/init.d/wireless
+ls: /etc/init.d/wireless: No such file or directory
+$ ubus call rc init '{"name":"wireless","action":"restart"}'
+Command failed: ubus call rc init {"name":"wireless","action":"restart"} (Not found)
+
+# 包管理实测（本机）
+$ apk --version        → apk-tools 3.0.5, compiled for aarch64.
+$ which tcpdump        → (空)  ← tcpdump 当前未安装（-n 后清空），需重装
 
 # 并行-2（10dBm）
 [75s] SUMMARY assoc=19 ip=0 total=19   ← 300s 内保持 19/19
@@ -175,7 +199,7 @@ netifd: staT1_6_net: udhcpc: received SIGTERM   ← 接口抖动杀死 DHCP
 | 2. `_get_phy_name` radioN→phyN | ✅ 恢复正确（`radio0/1` → `phy0/1`，标准命名） |
 | 3. `channel='auto'` 崩溃 | ✅ 消失（官方默认数值信道 `1`/`36`） |
 | 4. `iw list` 不可用 / max_stas 正则 | ✅ `iw list` 可用；输出含 `#{ managed } <= 19`，工具正则 `#\{\s*managed\s*\}\s*<=\s*(\d+)` 可直接命中 |
-| 5. opkg vs apk | ✅ 25.12 = apk，`firmware/*.apk`（同代同架构 aarch64_cortex-a53）可直接装；tcpdump 需重装（`-n` 后清空） |
+| 5. opkg vs apk | ✅ apk 命令存在（实测 `apk-tools 3.0.5`）；tcpdump 当前未安装（实测，`-n` 后清空）→ 需重装；⚠️ 捆绑 `firmware/*.apk` 兼容可装为**推断**（同代同架构，未实测） |
 | 6. 风扇面板误显示 | ⚠️ **未复测**（本机预期仍无 hwmon 风扇；`has_fan_hardware()` 忽略退出码的代码 bug 仍在） |
 | 7. SSH 密钥 | ✅ **本机已装 PC 公钥**（`BatchMode=yes` 实测 KEY_OK）；工具侧密码登录支持仍可选 |
 | 8. i18n 硬编码 phy0/phy1 | ✅ 恰好正确 |

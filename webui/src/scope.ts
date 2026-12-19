@@ -9,6 +9,10 @@
  * Rules (design spec §5.2):
  *   - `toggleDevice`: a lit channel is removed ("关闭"); a closed channel is
  *     added back (selected). Relative order is preserved; additions append.
+ *     A toggle changes the scope explicitly, so it clears any solo `restore`
+ *     point: a remembered pre-solo scope must never turn a later plain
+ *     toggle into a false "solo" state (e.g. solo d1 from [d1,d2], close d1,
+ *     enable d2 → d2 must NOT look soloed / restore [d1,d2]).
  *   - `soloDevice`: narrow to exactly one device and remember the previous
  *     scope in `restore`. Calling it again while that device is the only one
  *     in scope restores the remembered scope. `restore === null` means "not
@@ -48,13 +52,17 @@ function sameIds(a: readonly string[], b: readonly string[]): boolean {
   return true;
 }
 
-/** Remove a device from scope; add it back when it is currently closed. */
+/**
+ * Remove a device from scope; add it back when it is currently closed.
+ * Any remembered solo scope is dropped: after an explicit toggle the current
+ * scope is user-chosen state, not a solo that should be "restored".
+ */
 export function toggleDevice(s: ScopeState, id: string): ScopeState {
   if (!id) return s;
   if (s.ids.includes(id)) {
-    return { ids: s.ids.filter((x) => x !== id), restore: s.restore };
+    return { ids: s.ids.filter((x) => x !== id), restore: null };
   }
-  return { ids: [...s.ids, id], restore: s.restore };
+  return { ids: [...s.ids, id], restore: null };
 }
 
 /**

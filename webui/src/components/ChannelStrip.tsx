@@ -6,12 +6,24 @@
  *   lamp (grey offline / amber simulating / green online) + monospace IP,
  *   a 10-segment client-load meter, two readout lines (clients, state) and
  *   the 独奏 / 关闭 buttons. Closed channels are dashed grey; channels hidden
- *   by a solo are dimmed but not extinguished. Offline channels cannot be
- *   soloed and show 重试连接 in the readout area. Hovering a channel shows its
- *   name, client count, last state and — once fetched lazily on hover — the
- *   model / system version / CPU temperature.
+ *   by a solo are dimmed but not extinguished.
  *
- * The master controls (全部 / 仅在线) and ＋添加 sit at the right edge.
+ * Connection states in the readout area:
+ *   - offline (`online=false`, not connected): grey lamp, solo disabled, the
+ *     readout shows 离线 + 重试连接 (POST /devices/{id}/connect);
+ *   - online but disconnected (e.g. after the user pressed 断开): green lamp,
+ *     readout shows 未连接 + 连接 — never "Connecting…" unless a connect job is
+ *     actually in flight; no 重试连接 button;
+ *   - a connect job in flight (queue/running, from the SSE `job` event or a
+ *     just-clicked connect button): readout shows 连接中…;
+ *   - connected: clients count + 在线 · 未启动 / 在线 · 仿真中 / 在线 · 抓包中.
+ *
+ * The fixed right-end control cluster (全部 / 仅在线 / ＋添加) lives outside the
+ * horizontally scrolling channel track, so with an unbounded number of
+ * devices the add shortcut never scrolls out of sight (design §5.2).
+ *
+ * Hovering a channel shows its name, client count, last state and — once
+ * fetched lazily on hover — the model / system version / CPU temperature.
  * Scope mutations all go through `useFleet()` (POST /api/fleet/scope).
  */
 
@@ -40,11 +52,12 @@ interface ChannelProps {
   isSolo: boolean;
   simRunning: boolean;
   info?: SystemInfoData;
-  retrying: boolean;
+  /** A connect job is actually in flight for this device (SSE job or click). */
+  connecting: boolean;
   onLoadInfo: (device: DeviceState) => void;
   onToggle: (id: string) => void;
   onSolo: (id: string) => void;
-  onRetry: (id: string) => void;
+  onConnect: (id: string) => void;
 }
 
 function Channel({
@@ -55,26 +68,43 @@ function Channel({
   isSolo,
   simRunning,
   info,
-  retrying,
+  connecting,
   onLoadInfo,
   onToggle,
   onSolo,
-  onRetry,
+  onConnect,
 }: ChannelProps): JSX.Element {
   const { t } = useI18n();
   const connected = Boolean(d.connected);
   const offline = !(d.online || connected);
   const capturing = (d.captures ?? []).length > 0;
+  // A running simulation implies a live session; ignore stale sim flags.
+  const simActive = simRunning && connected;
 
-  // State text doubles as the text/shape redundancy for the lamp.
+  // State text doubles as the text/shape redundancy for the lamp. "Connecting…"
+  // is reserved for an actual in-flight connect; online-but-disconnected is an
+  // idle state of its own (green lamp, 未连接 + 连接).
   let statusText: string;
-  if (offline) statusText = t('ch_offline');
-  else if (simRunning) statusText = t('ch_sim_running');
-  else if (capturing) statusText = t('ch_capturing');
-  else if (connected) statusText = t('ch_idle');
-  else statusText = t('ch_connecting');
+  if (connected) {
+    if (simActive) statusText = t('ch_sim_running');
+    else if (capturing) statusText = t('ch_capturing');
+    else statusText = t('ch_idle');
+  } else if (connecting) {
+    statusText = t('ch_connecting');
+  } else if (offline) {
+    statusText = t('ch_offline');
+  } else {
+    statusText = t('ch_disconnected');
+  }
 
-  const lampState = offline ? 'off' : simRunning ? 'sim' : 'on';
+  const connState = connected
+    ? 'connected'
+    : connecting
+      ? 'connecting'
+      : offline
+        ? 'offline'
+        : 'disconnected';
+  const lampState = offline ? 'off' : simActive ? 'sim' : 'on';
 
   // Client load relative to the device's virtual-client capacity (max_stas
   // per radio × radios); at least one segment lights for any client.
@@ -106,7 +136,9 @@ function Channel({
   else if (soloDimmed) classes.push('channel--dim');
   else classes.push('channel--closed');
   if (offline) classes.push('channel--offline');
-  if (simRunning && !offline) classes.push('channel--sim');
+  if (!connected && !offline) classes.push('channel--disconnected');
+  if (connecting) classes.push('channel--connecting');
+  if (simActive) classes.push('channel--sim');
   if (isSolo) classes.push('channel--solo');
   if (capturing) classes.push('channel--capture');
 
@@ -118,6 +150,7 @@ function Channel({
       data-channel={d.id}
       data-scope={inScope ? 'on' : 'off'}
       data-lamp={lampState}
+      data-conn={connState}
       aria-label={`${label}, ${statusText}, ${t('ch_clients_label')} ${count}`}
       title={title}
       onMouseEnter={() => onLoadInfo(d)}
@@ -164,15 +197,29 @@ function Channel({
             <span className={offline ? 'channel__status channel__status--off' : 'channel__status'}>
               {statusText}
             </span>
-            <button
-              type="button"
-              className="channel__retry"
-              onClick={() => onRetry(d.id)}
-              disabled={retrying}
-              aria-busy={retrying || undefined}
-            >
-              {t('ch_retry')}
-            </button>
+            {offline ? (
+              // Offline channels are the only ones that offer 重试连接.
+              <button
+                type="button"
+                className="channel__retry"
+                onClick={() => onConnect(d.id)}
+                disabled={connecting}
+                aria-busy={connecting || undefined}
+              >
+                {t('ch_retry')}
+              </button>
+            ) : connecting ? null : (
+              // Online but disconnected (e.g. after 断开): idle state with an
+              // explicit Connect action — not "Connecting…" and not 重试连接.
+              <button
+                type="button"
+                className="channel__retry channel__connect"
+                onClick={() => onConnect(d.id)}
+                title={t('ch_connect_hint')}
+              >
+                {t('ch_connect')}
+              </button>
+            )}
           </>
         )}
       </div>
@@ -210,12 +257,27 @@ function sameIdSet(a: readonly string[], b: readonly string[]): boolean {
 
 export default function ChannelStrip({ onNavigate }: ChannelStripProps): JSX.Element {
   const { t } = useI18n();
-  const { fleet, scope, toggle, solo, selectAll, selectOnline, simRunning, clientCounts } = useFleet();
+  const {
+    fleet,
+    scope,
+    toggle,
+    solo,
+    selectAll,
+    selectOnline,
+    simRunning,
+    clientCounts,
+    connecting: deviceConnecting,
+    loading,
+    error,
+  } = useFleet();
   const { message } = AntdApp.useApp();
 
   const [infos, setInfos] = useState<Record<string, SystemInfoData>>({});
   const infoRef = useRef<Record<string, SystemInfoData>>({});
   const loadingInfoRef = useRef<Set<string>>(new Set());
+  // Local "button just clicked, awaiting the job" flag. The provider's
+  // `connecting` map (from SSE `job` events) covers automatic/lifeline
+  // connects too; the two are OR-ed for the channel display.
   const [retrying, setRetrying] = useState<Record<string, boolean>>({});
   const retryingRef = useRef<Set<string>>(new Set());
 
@@ -241,7 +303,7 @@ export default function ChannelStrip({ onNavigate }: ChannelStripProps): JSX.Ele
       });
   }, []);
 
-  const retryConnect = useCallback(
+  const connectDevice = useCallback(
     async (id: string) => {
       if (retryingRef.current.has(id)) return;
       retryingRef.current.add(id);
@@ -258,15 +320,21 @@ export default function ChannelStrip({ onNavigate }: ChannelStripProps): JSX.Ele
     [message]
   );
 
+  let emptyText: string;
+  if (loading) emptyText = t('shell_loading');
+  else if (error) emptyText = t('shell_load_failed_short');
+  else emptyText = t('ch_empty');
+
   return (
     <section className="chstrip" aria-label={t('ch_strip_label')}>
       <div className="chstrip__scroll">
-        {devices.length === 0 ? <p className="chstrip__empty">{t('ch_empty')}</p> : null}
+        {devices.length === 0 ? <p className="chstrip__empty">{emptyText}</p> : null}
         {devices.map((d) => {
           const inScope = scope.ids.includes(d.id);
           // "Soloed" means there is a remembered scope to restore on the
           // second click; a plain single-device scope (e.g. 仅在线 with one
-          // online device) is not a solo.
+          // online device) is not a solo. Toggles clear the restore point, so
+          // this can never latch onto an unrelated single-device scope.
           const isSolo =
             scope.restore !== null && scope.ids.length === 1 && scope.ids[0] === d.id;
           const soloDimmed =
@@ -284,23 +352,17 @@ export default function ChannelStrip({ onNavigate }: ChannelStripProps): JSX.Ele
               isSolo={isSolo}
               simRunning={Boolean(simRunning[d.id])}
               info={infos[d.id]}
-              retrying={Boolean(retrying[d.id])}
+              connecting={Boolean(deviceConnecting[d.id] || retrying[d.id])}
               onLoadInfo={loadInfo}
               onToggle={toggle}
               onSolo={solo}
-              onRetry={(id) => void retryConnect(id)}
+              onConnect={(id) => void connectDevice(id)}
             />
           );
         })}
-        <button
-          type="button"
-          className="chstrip__add"
-          onClick={() => onNavigate('devices')}
-          title={t('ch_add_device_hint')}
-        >
-          {t('ch_add')}
-        </button>
       </div>
+      {/* Fixed right-end cluster: outside the scroll track, so 全部 / 仅在线 /
+          ＋添加 stay visible no matter how many devices are in the fleet. */}
       <div className="chstrip__master" role="group" aria-label={t('ch_master_label')}>
         <button
           type="button"
@@ -321,6 +383,14 @@ export default function ChannelStrip({ onNavigate }: ChannelStripProps): JSX.Ele
           title={t('scope_online_hint')}
         >
           {t('scope_online')}
+        </button>
+        <button
+          type="button"
+          className="chstrip__add"
+          onClick={() => onNavigate('devices')}
+          title={t('ch_add_device_hint')}
+        >
+          {t('ch_add')}
         </button>
       </div>
     </section>

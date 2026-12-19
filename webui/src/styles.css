@@ -1060,8 +1060,8 @@ body {
 
 .chstrip__add {
   flex: none;
-  align-self: center;
-  height: 36px;
+  height: 28px;
+  min-width: 84px;
   padding: 0 12px;
   border: 1px dashed var(--line-strong);
   border-radius: 6px;
@@ -1366,6 +1366,14 @@ body {
   color: var(--cyan);
 }
 
+.channel--connecting .channel__status {
+  color: var(--amber);
+}
+
+.channel__connect {
+  border-style: solid;
+}
+
 .channel__retry {
   align-self: flex-start;
   margin-top: 1px;
@@ -1488,6 +1496,14 @@ body {
   margin: 0;
   font-size: 13px;
   color: var(--dim);
+}
+
+.page-empty--error {
+  border-color: var(--red);
+}
+
+.page-empty--error .page-empty__text {
+  color: var(--text);
 }
 
 .btn-amber {

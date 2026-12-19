@@ -83,8 +83,45 @@ interface PagePlaceholderProps {
  */
 function PagePlaceholder({ page, onNavigate }: PagePlaceholderProps): JSX.Element {
   const { t } = useI18n();
-  const { fleet } = useFleet();
+  const { fleet, loading, error, refresh } = useFleet();
   const noDevices = fleet.devices.length === 0 && page !== 'devices';
+
+  let body: JSX.Element;
+  if (loading) {
+    // Don't claim "no routers yet" while the first fleet-state fetch is still
+    // in flight (context exposes `loading` for exactly this).
+    body = (
+      <div className="page-empty page-empty--loading" role="status" aria-live="polite">
+        <p className="page-empty__text">{t('shell_loading')}</p>
+      </div>
+    );
+  } else if (error) {
+    // First load failed: surface the error and offer a refresh instead of the
+    // misleading "no routers" empty state.
+    body = (
+      <div className="page-empty page-empty--error" role="alert">
+        <p className="page-empty__text">{t('shell_load_failed', { error })}</p>
+        <button type="button" className="btn-amber" onClick={() => void refresh()}>
+          {t('refresh')}
+        </button>
+      </div>
+    );
+  } else if (noDevices) {
+    body = (
+      <div className="page-empty">
+        <p className="page-empty__text">{t('empty_no_devices')}</p>
+        <button
+          type="button"
+          className="btn-amber"
+          onClick={() => onNavigate('devices')}
+        >
+          {t('empty_go_devices')}
+        </button>
+      </div>
+    );
+  } else {
+    body = <p className="page-placeholder__hint">{t('page_placeholder')}</p>;
+  }
 
   return (
     <div className="page-placeholder" data-placeholder={page}>
@@ -92,20 +129,7 @@ function PagePlaceholder({ page, onNavigate }: PagePlaceholderProps): JSX.Elemen
         <h1 className="page-placeholder__title">{t(PAGE_LABELS[page])}</h1>
         <span className="page-placeholder__rule" aria-hidden="true" />
       </header>
-      {noDevices ? (
-        <div className="page-empty">
-          <p className="page-empty__text">{t('empty_no_devices')}</p>
-          <button
-            type="button"
-            className="btn-amber"
-            onClick={() => onNavigate('devices')}
-          >
-            {t('empty_go_devices')}
-          </button>
-        </div>
-      ) : (
-        <p className="page-placeholder__hint">{t('page_placeholder')}</p>
-      )}
+      {body}
     </div>
   );
 }

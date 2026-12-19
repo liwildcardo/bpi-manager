@@ -92,6 +92,8 @@ export interface FleetContextValue {
   clearLogs: () => void;
   /** Per-device "any simulation running" derived from SSE `sim-progress`. */
   simRunning: Record<string, boolean>;
+  /** Per-device "a connect job is actually in flight" (SSE `job` kind=connect). */
+  connecting: Record<string, boolean>;
   /** Per-device client count (wireless VIFs + wired clients) for the strip. */
   clientCounts: Record<string, number>;
   /** True until the first `GET /api/fleet/state` settles. */
@@ -171,6 +173,7 @@ export function FleetProvider({ children }: { children: ReactNode }): JSX.Elemen
   const [simByDevice, setSimByDevice] = useState<
     Record<string, { wired?: boolean; wireless?: boolean }>
   >({});
+  const [connecting, setConnecting] = useState<Record<string, boolean>>({});
   const [vifCounts, setVifCounts] = useState<Record<string, number>>({});
   const [wiredCounts, setWiredCounts] = useState<Record<string, number>>({});
 
@@ -186,6 +189,9 @@ export function FleetProvider({ children }: { children: ReactNode }): JSX.Elemen
   // Scope POSTs are chained so rapid scope changes reach the backend in the
   // same order the user made them (and their `scope` echoes come back in order).
   const scopeChainRef = useRef<Promise<void>>(Promise.resolve());
+  // Latest `loadFleet`, for reconciling after a failed scope POST (declared
+  // below; assigned right after its definition so closures can call it).
+  const loadFleetRef = useRef<(initial: boolean) => Promise<void>>(async () => undefined);
   const logIdRef = useRef(0);
   const refreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -224,7 +230,13 @@ export function FleetProvider({ children }: { children: ReactNode }): JSX.Elemen
           writeScope({ ids: cleanedIds, restore }, true);
         })
         .catch(() => {
-          /* Optimistic scope stays in effect; SSE `scope` / the next refresh reconciles. */
+          /* The POST was rejected or its response was lost: the optimistic
+             scope may no longer match the backend mirror. Re-fetch once this
+             request is no longer counted as pending so the server scope wins
+             (an SSE `scope` echo also reconciles if the write did land). */
+          setTimeout(() => {
+            if (pendingScopePostsRef.current === 0) void loadFleetRef.current(false);
+          }, 0);
         })
         .finally(() => {
           pendingScopePostsRef.current = Math.max(0, pendingScopePostsRef.current - 1);
@@ -267,9 +279,11 @@ export function FleetProvider({ children }: { children: ReactNode }): JSX.Elemen
         const prev = scopeRef.current;
         let next = pruneScope(prev, allIds);
         // Adopt the backend scope mirror unless a local scope change happened
-        // while this request was in flight, or local scope POSTs are still
-        // queued (the POST/SSE echo will win then).
-        if ((initial || epochRef.current === epochAtStart) && pendingScopePostsRef.current === 0) {
+        // while this request was in flight (epoch guard — this also covers the
+        // very first GET: a fast local toggle must not be clobbered when the
+        // initial response lands), or local scope POSTs are still queued (the
+        // POST/SSE echo will win then).
+        if (epochRef.current === epochAtStart && pendingScopePostsRef.current === 0) {
           const serverIds = dedupeIds(Array.isArray(data?.scope) ? data.scope : []).filter((id) =>
             allIds.includes(id)
           );
@@ -289,6 +303,8 @@ export function FleetProvider({ children }: { children: ReactNode }): JSX.Elemen
     },
     [syncDevices, writeScope]
   );
+  // Latest loader for the failed-POST reconciliation closure above.
+  loadFleetRef.current = loadFleet;
 
   const refresh = useCallback(async (): Promise<void> => {
     await loadFleet(false);
@@ -297,6 +313,16 @@ export function FleetProvider({ children }: { children: ReactNode }): JSX.Elemen
   // ── SSE subscription + initial seed (one aggregated stream) ──
   useEffect(() => {
     startEvents();
+
+    const setDeviceConnecting = (deviceId: string, active: boolean) => {
+      setConnecting((prev) => {
+        if (active) return prev[deviceId] ? prev : { ...prev, [deviceId]: true };
+        if (!(deviceId in prev)) return prev;
+        const next = { ...prev };
+        delete next[deviceId];
+        return next;
+      });
+    };
 
     const scheduleRefresh = () => {
       if (refreshTimerRef.current !== null) clearTimeout(refreshTimerRef.current);
@@ -329,6 +355,9 @@ export function FleetProvider({ children }: { children: ReactNode }): JSX.Elemen
             }
       );
       syncDevices(next);
+      // A state event saying "connected" proves any in-flight connect finished
+      // (also covers a missed `job` event).
+      if (event.connected) setDeviceConnecting(deviceId, false);
       // A connected→disconnected transition may be a link drop; re-fetch soon
       // so `online` reflects the lifeline probe. (Manual disconnect stays
       // online: the probe cache says reachable.)
@@ -347,6 +376,16 @@ export function FleetProvider({ children }: { children: ReactNode }): JSX.Elemen
 
     const offFleet = on('fleet', () => {
       void loadFleet(false);
+    });
+
+    // A connect job actually in flight (manual click, retry, or the automatic
+    // lifeline) — the only thing that may show 连接中… for an online channel.
+    const offJob = on('job', (event) => {
+      if (event.kind !== 'connect' || !event.device_id) return;
+      setDeviceConnecting(
+        event.device_id,
+        event.state === 'queued' || event.state === 'running'
+      );
     });
 
     const offLog = on('log', (event: LogEvent) => {
@@ -397,6 +436,7 @@ export function FleetProvider({ children }: { children: ReactNode }): JSX.Elemen
       offState();
       offScope();
       offFleet();
+      offJob();
       offLog();
       offSim();
       offVifs();
@@ -482,6 +522,7 @@ export function FleetProvider({ children }: { children: ReactNode }): JSX.Elemen
       logs,
       clearLogs,
       simRunning,
+      connecting,
       clientCounts,
       loading,
       error,
@@ -502,6 +543,7 @@ export function FleetProvider({ children }: { children: ReactNode }): JSX.Elemen
       logs,
       clearLogs,
       simRunning,
+      connecting,
       clientCounts,
       loading,
       error,

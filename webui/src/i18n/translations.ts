@@ -407,6 +407,9 @@ export const translations: Translations = {
   ch_retry: { en: 'Retry', zh: '重试连接' },
   ch_offline: { en: 'Offline', zh: '离线' },
   ch_connecting: { en: 'Connecting…', zh: '连接中…' },
+  ch_disconnected: { en: 'Disconnected', zh: '未连接' },
+  ch_connect: { en: 'Connect', zh: '连接' },
+  ch_connect_hint: { en: 'Open a session to this device', zh: '连接该设备' },
   ch_clients: { en: '{count} cli', zh: '{count} 客户端' },
   ch_clients_label: { en: 'Clients', zh: '客户端数' },
   ch_sim_running: { en: 'Online · Sim', zh: '在线 · 仿真中' },
@@ -429,6 +432,12 @@ export const translations: Translations = {
     zh: '当前过滤条件下暂无日志。',
   },
   // Page placeholders & empty state
+  shell_loading: { en: 'Loading fleet state…', zh: '正在加载设备状态…' },
+  shell_load_failed: {
+    en: 'Could not load fleet state: {error}',
+    zh: '加载设备状态失败：{error}',
+  },
+  shell_load_failed_short: { en: 'Fleet state unavailable', zh: '设备状态加载失败' },
   page_placeholder: {
     en: 'This page will be implemented in a later step.',
     zh: '该页面将在后续任务中实现。',

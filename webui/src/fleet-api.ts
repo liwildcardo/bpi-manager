@@ -26,7 +26,6 @@
 import {
   ApiError,
   jobErrorToApiError,
-  waitForJob,
   type AppState,
   type CaptureBandConfig,
   type CaptureStatus,
@@ -39,9 +38,9 @@ import {
   type VifStatus,
   type WiredClientStatus,
 } from './api';
-import { on } from './events';
+import { on, type JobEvent } from './events';
 
-export { ApiError, jobErrorToApiError, waitForJob };
+export { ApiError, jobErrorToApiError };
 export type {
   ApInfo,
   AppState,
@@ -152,6 +151,91 @@ interface JobRef {
   job_id: string;
 }
 
+function isTerminalJobState(state: JobInfo['state']): boolean {
+  return state === 'done' || state === 'error' || state === 'cancelled';
+}
+
+function jobFromEvent(event: JobEvent): JobInfo {
+  return {
+    id: event.job_id,
+    kind: event.kind,
+    state: event.state,
+    result: event.result,
+    error: event.error,
+    progress: event.progress,
+  };
+}
+
+// Terminal job events are cached for the page lifetime so a job that finished
+// before `waitForJob` started listening still resolves immediately.
+const finishedJobs = new Map<string, JobInfo>();
+on('job', (event) => {
+  if (isTerminalJobState(event.state)) finishedJobs.set(event.job_id, jobFromEvent(event));
+});
+
+/**
+ * Wait for a job to reach a terminal state via SSE `job` events, with polling
+ * of `GET /api/jobs/{id}` as a fallback. Resolves with the finished `JobInfo`
+ * on `done`, rejects with an `ApiError` otherwise.
+ *
+ * Only terminal events settle the promise: the backend also emits `queued`
+ * and `running` job events, which must never be mistaken for a failure (the
+ * legacy `api.ts` helper rejected on any event, so the fleet client keeps its
+ * own terminal-only waiter instead of importing that one).
+ */
+export function waitForJob(jobId: string, timeoutMs = 600_000): Promise<JobInfo> {
+  return new Promise<JobInfo>((resolve, reject) => {
+    let settled = false;
+    let off: (() => void) | null = null;
+    let poll: ReturnType<typeof setInterval> | null = null;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+
+    const cleanup = () => {
+      if (off) {
+        off();
+        off = null;
+      }
+      if (poll) {
+        clearInterval(poll);
+        poll = null;
+      }
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+    };
+    const finish = (job: JobInfo) => {
+      if (settled || !isTerminalJobState(job.state)) return;
+      settled = true;
+      cleanup();
+      if (job.state === 'done') resolve(job);
+      else reject(jobErrorToApiError(job));
+    };
+
+    const seen = finishedJobs.get(jobId);
+    if (seen) {
+      finish(seen);
+      return;
+    }
+    off = on('job', (event) => {
+      if (event.job_id === jobId) finish(jobFromEvent(event));
+    });
+    poll = setInterval(() => {
+      get<JobInfo>(`/api/jobs/${encodeURIComponent(jobId)}`)
+        .then((job) => finish(job))
+        .catch(() => {
+          /* transient polling failure – keep waiting for SSE/poll */
+        });
+    }, 1000);
+    timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(new FleetApiError('Job timed out'));
+    }, timeoutMs);
+  });
+}
+
 /**
  * Start a slow operation and wait for its job to finish. `onProgress` (when
  * given) receives the intermediate `job` SSE events — e.g. package upload
@@ -165,15 +249,7 @@ async function runJob(
   if (!onProgress) return waitForJob(ref.job_id);
   const off = on('job', (event) => {
     if (event.job_id !== ref.job_id) return;
-    const job: JobInfo = {
-      id: event.job_id,
-      kind: event.kind,
-      state: event.state,
-      result: event.result,
-      error: event.error,
-      progress: event.progress,
-    };
-    onProgress(job);
+    onProgress(jobFromEvent(event));
   });
   try {
     return await waitForJob(ref.job_id);

@@ -154,29 +154,39 @@ def _iter_export_rows(
 
     Raw 5 s samples only exist for the last ``RAW_RETENTION_S`` (7 days); older
     data lives in the 60 s ``samples_1m`` rollup up to 30 days. The recent part
-    is read raw to keep full 5 s resolution; the older part is read from the
-    rollup. The split point is the raw-retention floor, so a boundary minute is
-    never emitted twice with the same timestamp (rollup rows are kept only
-    below the floor, raw rows only at/above it).
+    is read raw to keep full 5 s resolution; older data is read from the
+    rollup. The split is aligned to whole minute buckets: the bucket containing
+    the retention floor is emitted from the rollup (it aggregates the whole
+    minute) and the raw part starts at the NEXT minute boundary, so no minute
+    is counted twice (even when the floor falls mid-minute).
     """
     current = time.time() if now is None else float(now)
     raw_floor = current - monitor.RAW_RETENTION_S
     filter_type = None if client_type == "all" else client_type
-    # Older part: 1-minute rollup (raw rows there have been pruned).
-    rollup_end = min(end, raw_floor)
-    if start < rollup_end:
-        for row in store.iter_query(
-            device_ids,
-            start,
-            rollup_end,
-            bucket_s=monitor.ROLLUP_BUCKET_S,
-            client_type=filter_type,
-            chunk_size=monitor.EXPORT_CHUNK_SIZE,
-        ):
-            if float(row.get("ts", 0.0)) < raw_floor:
-                yield row
+    if start < raw_floor:
+        # Older part: 1-minute rollup through the bucket containing the floor.
+        # If the range starts inside that boundary bucket, include the bucket
+        # (rollup granularity) rather than dropping its pre-start rows.
+        boundary = (
+            math.floor(raw_floor / monitor.ROLLUP_BUCKET_S) * monitor.ROLLUP_BUCKET_S
+        )
+        rollup_start = min(start, boundary)
+        rollup_end = min(end, boundary)
+        if rollup_start <= rollup_end:
+            yield from store.iter_query(
+                device_ids,
+                rollup_start,
+                rollup_end,
+                bucket_s=monitor.ROLLUP_BUCKET_S,
+                client_type=filter_type,
+                chunk_size=monitor.EXPORT_CHUNK_SIZE,
+            )
+        # Recent part starts at the next minute boundary (the boundary bucket
+        # already covers its raw rows).
+        raw_start = max(start, boundary + monitor.ROLLUP_BUCKET_S)
+    else:
+        raw_start = start
     # Recent part: raw 5 s samples for full resolution.
-    raw_start = max(start, raw_floor)
     if raw_start <= end:
         yield from store.iter_query(
             device_ids,

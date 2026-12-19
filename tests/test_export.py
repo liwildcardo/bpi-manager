@@ -21,7 +21,7 @@ from fastapi.testclient import TestClient
 
 from bpi_vif_manager.webapp import exporter, i18n
 from bpi_vif_manager.webapp import monitor as monitor_module
-from bpi_vif_manager.webapp.app import create_app
+from bpi_vif_manager.webapp.app import _iter_export_rows, create_app
 from bpi_vif_manager.webapp.devices import DeviceStore
 from bpi_vif_manager.webapp.events import EventBus
 from bpi_vif_manager.webapp.fleet import FleetManager
@@ -1085,3 +1085,68 @@ def test_export_streams_rows_in_chunks_and_accumulates_summary(api, monkeypatch)
     )
     assert summary[0]["samples"] == "11"
     assert float(summary[0]["avg_rx_bps"]) == pytest.approx(5.0)
+
+
+class _RecordingQueryStore:
+    """Minimal store stand-in recording each (start, end, bucket) chunk query."""
+
+    def __init__(self, rows: list[dict]) -> None:
+        self.rows = rows
+        self.calls: list[tuple[float, float, float]] = []
+
+    def iter_query(
+        self,
+        device_ids,
+        start,
+        end,
+        bucket_s=5.0,
+        *,
+        client_type=None,
+        chunk_size=None,
+    ):
+        self.calls.append((float(start), float(end), float(bucket_s)))
+        for row in self.rows:
+            if start <= row["ts"] <= end:
+                yield row
+
+
+def test_export_range_split_is_minute_aligned_without_boundary_overlap():
+    """The bucket containing the retention floor is read once, from the rollup."""
+    # raw_floor = now - 7d = 30.0, which falls inside the minute bucket [0, 60).
+    now = 7 * 86400.0 + 30.0
+    rows = [
+        _sample("dev-a", 0.0, rx_bps=10.0),
+        _sample("dev-a", 30.0, rx_bps=20.0),
+        _sample("dev-a", 35.0, rx_bps=30.0),
+        _sample("dev-a", 60.0, rx_bps=40.0),
+        _sample("dev-a", 65.0, rx_bps=50.0),
+    ]
+    store = _RecordingQueryStore(rows)
+
+    # 14-day-style range: rollup covers bucket 0, raw starts at minute 1 (60.0).
+    rows_out = list(_iter_export_rows(store, ["dev-a"], 0.0, 65.0, "all", now=now))
+    assert store.calls == [(0.0, 0.0, 60.0), (60.0, 65.0, 5.0)]
+    assert [row["ts"] for row in rows_out] == [0.0, 60.0, 65.0]
+    # The 30 s/35 s rows are represented by the whole-minute rollup row only.
+    assert 30.0 not in [row["ts"] for row in rows_out]
+
+    # A range that starts at/after the retention floor uses raw resolution
+    # only, even when it starts inside the boundary minute (30.0..65.0).
+    store.calls.clear()
+    raw_only = list(_iter_export_rows(store, ["dev-a"], 30.0, 65.0, "all", now=now))
+    assert store.calls == [(30.0, 65.0, 5.0)]
+    assert [row["ts"] for row in raw_only] == [30.0, 35.0, 60.0, 65.0]
+
+    # The client_type filter is forwarded to both parts of a straddling range.
+    store.calls.clear()
+    filters: list[str | None] = []
+
+    def spy_iter(device_ids, start, end, bucket_s=5.0, *, client_type=None, chunk_size=None):
+        filters.append(client_type)
+        return _RecordingQueryStore(rows).iter_query(
+            device_ids, start, end, bucket_s, client_type=client_type, chunk_size=chunk_size
+        )
+
+    store.iter_query = spy_iter  # type: ignore[method-assign]
+    list(_iter_export_rows(store, ["dev-a"], 0.0, 65.0, "wired", now=now))
+    assert filters == ["wired", "wired"]

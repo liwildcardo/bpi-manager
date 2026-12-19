@@ -1,0 +1,905 @@
+"""Unified export tests (Task 6): samples CSV + summary CSV + event-log CSV.
+
+Everything is real except the device network layer: the fleet, inventory store,
+monitor SQLite store and event bus all live on ``tmp_path`` and the export
+directory is redirected there, so no user file is read or written. HTTP tests
+drive the FastAPI app end to end (``POST /api/fleet/export`` -> job -> files).
+"""
+
+from __future__ import annotations
+
+import csv
+import io
+import re
+import time
+from datetime import datetime
+from pathlib import Path
+
+import pytest
+from fastapi.testclient import TestClient
+
+from bpi_vif_manager.webapp import exporter, i18n
+from bpi_vif_manager.webapp.app import create_app
+from bpi_vif_manager.webapp.devices import DeviceStore
+from bpi_vif_manager.webapp.events import EventBus
+from bpi_vif_manager.webapp.fleet import FleetManager
+from bpi_vif_manager.webapp.jobs import Job, JobManager
+from bpi_vif_manager.webapp.monitor import SAMPLE_COLUMNS, MonitorSampler, MonitorStore
+
+# The summary is "per (device_id, client_type, index)" plus the six metrics
+# named in the task brief.
+SUMMARY_HEADER = [
+    "device_id",
+    "client_type",
+    "index",
+    "samples",
+    "avg_rx_bps",
+    "avg_tx_bps",
+    "avg_rssi",
+    "disconnect_count",
+    "wan_ok_rate",
+]
+EVENT_HEADER = ["ts", "device_id", "level", "text"]
+
+
+# ---------------------------------------------------------------------------
+# Helpers / fixtures
+# ---------------------------------------------------------------------------
+
+
+def _header(content: str) -> list[str]:
+    return next(csv.reader(io.StringIO(content, newline="")))
+
+
+def _parse_csv(content: str) -> list[dict[str, str]]:
+    reader = csv.reader(io.StringIO(content, newline=""))
+    header = next(reader)
+    return [dict(zip(header, row, strict=True)) for row in reader]
+
+
+def _sample(device_id: str, ts: float, **overrides) -> dict:
+    """A monitor sample row as ``MonitorStore.query`` returns it (subset)."""
+    row = {
+        "ts": ts,
+        "device_id": device_id,
+        "device_host": "10.0.0.1",
+        "device_name": "router-a",
+        "client_type": "wireless",
+        "index": 0,
+        "iface": "phy1-sta0",
+        "mac": "02:00:00:00:00:01",
+        "state": "online",
+        "ip": "10.0.0.2",
+        "rx_bps": None,
+        "tx_bps": None,
+        "rssi": None,
+        "ping_wan_loss": None,
+    }
+    row.update(overrides)
+    return row
+
+
+def _log(device_id: str, ts: float, text: str, level: str = "INFO") -> dict:
+    return {
+        "type": "log",
+        "ts": ts,
+        "device_id": device_id,
+        "level": level,
+        "text": text,
+    }
+
+
+def _device_store(tmp_path) -> DeviceStore:
+    return DeviceStore(
+        path=tmp_path / "devices.json",
+        encrypt=lambda password: "enc:" + password.encode("utf-8").hex(),
+        decrypt=lambda cipher: bytes.fromhex(cipher.removeprefix("enc:")).decode("utf-8"),
+    )
+
+
+def _bare_fleet(tmp_path) -> FleetManager:
+    """A real fleet with no monitor attached and a probe that never dials out."""
+    events = EventBus()
+    return FleetManager(
+        events, JobManager(events), _device_store(tmp_path), probe=lambda host: False
+    )
+
+
+def _wait_job(client: TestClient, job_id: str, timeout: float = 5.0) -> dict:
+    deadline = time.time() + timeout
+    data: dict = {}
+    while time.time() < deadline:
+        body = client.get(f"/api/jobs/{job_id}").json()
+        assert body["ok"], body
+        data = body["data"]
+        if data["state"] in ("done", "error"):
+            return data
+        time.sleep(0.01)
+    raise AssertionError(f"job {job_id} stuck: {data}")
+
+
+class ExportApi:
+    """Bundle handed to tests: test client + real fleet + attached monitor store."""
+
+    def __init__(
+        self,
+        client: TestClient,
+        fleet: FleetManager,
+        monitor_store: MonitorStore,
+        device_a: str,
+        device_b: str,
+        export_dir: Path,
+    ) -> None:
+        self.client = client
+        self.fleet = fleet
+        self.monitor_store = monitor_store
+        self.device_a = device_a
+        self.device_b = device_b
+        self.export_dir = export_dir
+
+
+@pytest.fixture(autouse=True)
+def _isolated_export_env(tmp_path, monkeypatch):
+    """Never read/write the real user config or ``~/.bpi-fleet/exports``."""
+    monkeypatch.setattr(i18n, "config_path", lambda: tmp_path / "bpi-vif-manager.json")
+    monkeypatch.setattr(exporter, "EXPORT_DIR", tmp_path / "exports")
+
+
+@pytest.fixture
+def api(tmp_path) -> ExportApi:
+    events = EventBus()
+    fleet = FleetManager(
+        events,
+        JobManager(events),
+        _device_store(tmp_path),
+        probe=lambda host: False,
+    )
+    monitor_store = MonitorStore(tmp_path / "monitor.sqlite")
+    sampler = MonitorSampler(fleet, monitor_store)
+    fleet.attach_monitor(monitor_store, sampler)
+    client = TestClient(create_app(fleet))
+    created = client.post("/api/devices", json={"host": "10.0.0.1", "name": "router-a"}).json()
+    assert created["ok"] is True, created
+    device_a = created["data"]["id"]
+    created = client.post("/api/devices", json={"host": "10.0.0.2", "name": "router-b"}).json()
+    assert created["ok"] is True, created
+    device_b = created["data"]["id"]
+    try:
+        yield ExportApi(client, fleet, monitor_store, device_a, device_b, tmp_path / "exports")
+    finally:
+        sampler.stop()
+        monitor_store.close()
+
+
+def _export(
+    api: ExportApi,
+    *,
+    kind: str = "samples",
+    start: float,
+    end: float,
+    client_type: str = "all",
+) -> dict:
+    """POST /api/fleet/export and wait for the job; return the finished job."""
+    body = api.client.post(
+        "/api/fleet/export",
+        json={"kind": kind, "from": start, "to": end, "client_type": client_type},
+    ).json()
+    assert body["ok"] is True, body
+    assert set(body["data"]) == {"job_id"}
+    return _wait_job(api.client, body["data"]["job_id"])
+
+
+# ---------------------------------------------------------------------------
+# CSV builders (pure functions)
+# ---------------------------------------------------------------------------
+
+
+def test_sample_csv_header_is_stable():
+    # SAMPLE_COLUMNS already carries device_name once: the export header is
+    # exactly that tuple, never SAMPLE_COLUMNS + ("device_name",).
+    assert "device_name" in SAMPLE_COLUMNS
+
+    content = exporter.sample_csv(
+        [
+            _sample(
+                "dev-a",
+                1_700_000_000.0,
+                device_name="router-a",
+                rx_bps=12.5,
+                dns_ok=True,
+            )
+        ]
+    )
+    header = _header(content)
+    assert header == list(SAMPLE_COLUMNS)
+    assert header.count("device_name") == 1
+    assert len(set(header)) == len(header)
+    # BOM belongs to the file encoding, not to the returned CSV text.
+    assert not content.startswith("\ufeff")
+
+    rows = _parse_csv(content)
+    assert len(rows) == 1
+    assert len(rows[0]) == len(SAMPLE_COLUMNS)
+    assert rows[0]["ts"] == "1700000000.0"
+    assert rows[0]["device_id"] == "dev-a"
+    assert rows[0]["device_name"] == "router-a"
+    assert rows[0]["rx_bps"] == "12.5"
+    assert rows[0]["dns_ok"] == "True"
+
+    # No rows still yields the stable header (and nothing else).
+    empty = exporter.sample_csv([])
+    assert _header(empty) == list(SAMPLE_COLUMNS)
+    assert _parse_csv(empty) == []
+
+
+def test_sample_csv_escapes_commas():
+    content = exporter.sample_csv(
+        [_sample("dev-a", 1.0, device_name='lab, "north"', client_type="wireless")]
+    )
+    # RFC-4180: the field containing a comma is wrapped in quotes and its own
+    # quotes are doubled.
+    assert '"lab, ""north"""' in content
+    assert content.count("\r\n") == 2  # header + one row, no bare LFs/extra lines
+    rows = _parse_csv(content)
+    assert rows[0]["device_name"] == 'lab, "north"'
+    assert rows[0]["client_type"] == "wireless"
+
+
+def test_summary_groups_by_device_and_client():
+    rows = [
+        _sample(
+            "dev-a",
+            1.0,
+            client_type="wireless",
+            index=0,
+            rx_bps=100.0,
+            tx_bps=50.0,
+            rssi=-40,
+            state="online",
+            ping_wan_loss=0.0,
+        ),
+        _sample(
+            "dev-a",
+            2.0,
+            client_type="wireless",
+            index=0,
+            rx_bps=300.0,
+            tx_bps=150.0,
+            rssi=-60,
+            state="online",
+            ping_wan_loss=0.0,
+        ),
+        # No probe reading / no rates: excluded from the averages, not zero.
+        _sample("dev-a", 3.0, client_type="wireless", index=0, state="online"),
+        _sample(
+            "dev-a",
+            4.0,
+            client_type="wired",
+            index=1,
+            rx_bps=10.0,
+            state="online",
+            ping_wan_loss=0.0,
+        ),
+        _sample(
+            "dev-a",
+            5.0,
+            client_type="wired",
+            index=1,
+            rx_bps=30.0,
+            state="disconnect",
+            ping_wan_loss=1.0,
+        ),
+        _sample(
+            "dev-a",
+            6.0,
+            client_type="wireless",
+            index=1,
+            rx_bps=1.0,
+            tx_bps=2.0,
+            rssi=-70,
+            state="offline",
+            ping_wan_loss=1.0,
+        ),
+        _sample(
+            "dev-b",
+            7.0,
+            client_type="wireless",
+            index=0,
+            rssi=-70,
+            state="offline",
+            ping_wan_loss=1.0,
+        ),
+    ]
+    content = exporter.summary_csv(rows)
+    assert _header(content) == SUMMARY_HEADER
+    parsed = _parse_csv(content)
+    assert len(parsed) == 4
+    groups = {(row["device_id"], row["client_type"], row["index"]): row for row in parsed}
+    assert set(groups) == {
+        ("dev-a", "wireless", "0"),
+        ("dev-a", "wireless", "1"),
+        ("dev-a", "wired", "1"),
+        ("dev-b", "wireless", "0"),
+    }
+
+    # wireless/0: three samples; rates/rssi average only the non-null readings;
+    # WAN success rate is 2/2 over samples that actually have a WAN reading.
+    group = groups[("dev-a", "wireless", "0")]
+    assert group["samples"] == "3"
+    assert float(group["avg_rx_bps"]) == pytest.approx(200.0)
+    assert float(group["avg_tx_bps"]) == pytest.approx(100.0)
+    assert float(group["avg_rssi"]) == pytest.approx(-50.0)
+    assert group["disconnect_count"] == "0"
+    assert float(group["wan_ok_rate"]) == pytest.approx(1.0)
+
+    # wired/1: two samples, one disconnect, one WAN-ok of two readings.
+    group = groups[("dev-a", "wired", "1")]
+    assert group["samples"] == "2"
+    assert float(group["avg_rx_bps"]) == pytest.approx(20.0)
+    assert group["avg_tx_bps"] == ""
+    assert group["avg_rssi"] == ""
+    assert group["disconnect_count"] == "1"
+    assert float(group["wan_ok_rate"]) == pytest.approx(0.5)
+
+    # wireless/1 was never disconnected; dev-b/wireless/0 has no WAN ok reading.
+    assert groups[("dev-a", "wireless", "1")]["disconnect_count"] == "0"
+    group = groups[("dev-b", "wireless", "0")]
+    assert group["samples"] == "1"
+    assert group["avg_rx_bps"] == ""
+    assert group["avg_tx_bps"] == ""
+    assert float(group["avg_rssi"]) == pytest.approx(-70.0)
+    assert group["disconnect_count"] == "0"
+    assert float(group["wan_ok_rate"]) == pytest.approx(0.0)
+
+    empty = exporter.summary_csv([])
+    assert _header(empty) == SUMMARY_HEADER
+    assert _parse_csv(empty) == []
+
+
+def test_events_csv_formats_columns():
+    ts = 1_700_000_000.0
+    events = [
+        _log("dev-a", ts, 'hello, "world"', level="INFO"),
+        _log("dev-b", ts + 1.0, "line1\nline2", level="WARN"),
+    ]
+    content = exporter.events_csv(events)
+    assert _header(content) == EVENT_HEADER
+    parsed = _parse_csv(content)
+    assert len(parsed) == 2
+    assert parsed[0]["ts"] == datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M:%S")
+    assert parsed[0]["device_id"] == "dev-a"
+    assert parsed[0]["level"] == "INFO"
+    assert parsed[0]["text"] == 'hello, "world"'
+    assert parsed[1]["ts"] == datetime.fromtimestamp(ts + 1.0).strftime("%Y-%m-%d %H:%M:%S")
+    assert parsed[1]["device_id"] == "dev-b"
+    assert parsed[1]["level"] == "WARN"
+    assert parsed[1]["text"] == "line1\nline2"
+    # Comma/quote text is RFC-4180 quoted; embedded newline stays inside quotes.
+    assert '"hello, ""world"""' in content
+
+    empty = exporter.events_csv([])
+    assert _header(empty) == EVENT_HEADER
+    assert _parse_csv(empty) == []
+
+    # Missing attributes become empty cells; a non-numeric ts is passed through.
+    minimal = _parse_csv(
+        exporter.events_csv([{"type": "log", "ts": "2026-12-20T00:00:00", "device_id": "dev-a"}])
+    )
+    assert minimal == [
+        {"ts": "2026-12-20T00:00:00", "device_id": "dev-a", "level": "", "text": ""}
+    ]
+
+
+# ---------------------------------------------------------------------------
+# export_to_file
+# ---------------------------------------------------------------------------
+
+
+def test_export_to_file_writes_utf8_bom_and_unique_names(tmp_path, monkeypatch):
+    target = tmp_path / "nested" / "exports"
+    monkeypatch.setattr(exporter, "EXPORT_DIR", target)
+
+    content = "a,b\r\n1,2\r\n"
+    first = exporter.export_to_file("samples", content)
+    assert first.parent == target
+    assert first.is_file()
+    assert re.fullmatch(r"fleet-samples-\d{8}-\d{6}\.csv", first.name)
+    raw = first.read_bytes()
+    assert raw.startswith(b"\xef\xbb\xbf")  # UTF-8 BOM for Excel
+    assert raw.decode("utf-8-sig") == content
+    # CRLF came from the CSV builder and must not be doubled on Windows.
+    assert b"\r\r\n" not in raw
+    assert raw.endswith(b"1,2\r\n")
+
+    # A second export in the same second must not overwrite the first file.
+    second = exporter.export_to_file("samples", content)
+    assert second != first
+    assert second.is_file() and first.is_file()
+    assert re.fullmatch(r"fleet-samples-\d{8}-\d{6}(-\d+)?\.csv", second.name)
+    assert first.read_bytes() == second.read_bytes()
+
+    events = exporter.export_to_file("events", "x,y\r\n")
+    assert events.is_file()
+    assert re.fullmatch(r"fleet-events-\d{8}-\d{6}(-\d+)?\.csv", events.name)
+
+    # Kind is a filename component: reject anything path-like or empty.
+    before = sorted(p.name for p in target.iterdir())
+    for bad in ("../escape", "a/b", "a\\b", "", "samples.csv"):
+        with pytest.raises(ValueError):
+            exporter.export_to_file(bad, "x")
+    assert sorted(p.name for p in target.iterdir()) == before
+
+
+# ---------------------------------------------------------------------------
+# Export endpoint: samples
+# ---------------------------------------------------------------------------
+
+
+def test_export_endpoint_writes_file(api, tmp_path, monkeypatch):
+    t0 = 1_700_000_000.0
+    api.monitor_store.insert(
+        [
+            _sample(
+                api.device_a,
+                t0,
+                device_name="sampled-a",
+                rx_bps=100.0,
+                tx_bps=50.0,
+                rssi=-40,
+                state="online",
+                ping_wan_loss=0.0,
+            ),
+            _sample(
+                api.device_a,
+                t0 + 10.0,
+                device_name="sampled-a",
+                rx_bps=300.0,
+                tx_bps=150.0,
+                rssi=-60,
+                state="disconnect",
+                ping_wan_loss=0.0,
+            ),
+            _sample(
+                api.device_a,
+                t0 + 5.0,
+                device_name="sampled-a",
+                client_type="wired",
+                index=1,
+                iface="wcl1",
+                rx_bps=20.0,
+                state="offline",
+            ),
+            _sample(
+                api.device_b,
+                t0 + 1.0,
+                device_name="sampled-b",
+                rx_bps=200.0,
+                tx_bps=80.0,
+                rssi=-60,
+                state="online",
+                ping_wan_loss=0.0,
+            ),
+            # Outside [t0, t0 + 10]: never exported.
+            _sample(api.device_a, t0 - 0.001, device_name="sampled-a", rx_bps=9999.0),
+            _sample(api.device_b, t0 + 10.001, device_name="sampled-b", rx_bps=9999.0),
+        ]
+    )
+    calls: list[tuple] = []
+    real_query = api.monitor_store.query
+
+    def spy(device_ids, start, end, bucket_s=5.0):
+        calls.append((list(device_ids), start, end, bucket_s))
+        return real_query(device_ids, start, end, bucket_s)
+
+    monkeypatch.setattr(api.monitor_store, "query", spy)
+
+    # Request handled once: only the in-scope ids and the explicit range are
+    # handed to MonitorStore.query (default 5 s bucket).
+    job = _export(api, kind="samples", start=t0, end=t0 + 10.0, client_type="all")
+    assert calls == [([api.device_a, api.device_b], t0, t0 + 10.0, 5.0)]
+    assert job["state"] == "done", job
+    assert job["kind"] == "export"
+    assert job["device_id"] == ""
+    result = job["result"]
+    assert set(result) == {"path", "rows", "summary_path"}
+    assert result["rows"] == 4
+
+    detail = Path(result["path"])
+    summary = Path(result["summary_path"])
+    assert detail.is_file() and summary.is_file()
+    assert detail.parent == api.export_dir == tmp_path / "exports"
+    assert summary.parent == detail.parent
+    assert re.fullmatch(r"fleet-samples-\d{8}-\d{6}(-\d+)?\.csv", detail.name)
+    assert summary.name == f"{detail.stem}.summary.csv"
+
+    raw = detail.read_bytes()
+    assert raw.startswith(b"\xef\xbb\xbf")
+    text = raw.decode("utf-8-sig")
+    assert _header(text) == list(SAMPLE_COLUMNS)
+    rows = _parse_csv(text)
+    assert [row["ts"] for row in rows] == ["1700000000.0", "1700000001.0", "1700000005.0",
+                                           "1700000010.0"]
+    assert all(row["device_name"] == ("router-a" if row["device_id"] == api.device_a
+                                      else "router-b") for row in rows)
+    assert {row["device_id"] for row in rows} == {api.device_a, api.device_b}
+    assert float(rows[0]["rx_bps"]) == 100.0
+    assert rows[0]["state"] == "online"
+    assert rows[3]["state"] == "disconnect"
+    assert rows[2]["client_type"] == "wired" and rows[2]["iface"] == "wcl1"
+
+    summary_text = summary.read_bytes().decode("utf-8-sig")
+    assert summary.read_bytes().startswith(b"\xef\xbb\xbf")
+    assert _header(summary_text) == SUMMARY_HEADER
+    groups = {
+        (row["device_id"], row["client_type"], row["index"]): row
+        for row in _parse_csv(summary_text)
+    }
+    assert set(groups) == {
+        (api.device_a, "wireless", "0"),
+        (api.device_a, "wired", "1"),
+        (api.device_b, "wireless", "0"),
+    }
+    group = groups[(api.device_a, "wireless", "0")]
+    assert group["samples"] == "2"
+    assert float(group["avg_rx_bps"]) == pytest.approx(200.0)
+    assert float(group["avg_tx_bps"]) == pytest.approx(100.0)
+    assert float(group["avg_rssi"]) == pytest.approx(-50.0)
+    assert group["disconnect_count"] == "1"
+    assert float(group["wan_ok_rate"]) == pytest.approx(1.0)
+    group = groups[(api.device_a, "wired", "1")]
+    assert group["samples"] == "1"
+    assert group["avg_tx_bps"] == ""
+    assert group["avg_rssi"] == ""
+    assert group["wan_ok_rate"] == ""
+    group = groups[(api.device_b, "wireless", "0")]
+    assert group["samples"] == "1"
+    assert float(group["avg_rx_bps"]) == pytest.approx(200.0)
+    assert float(group["wan_ok_rate"]) == pytest.approx(1.0)
+
+
+def test_export_row_keeps_device_name_snapshot(api):
+    t0 = 1_700_000_100.0
+    api.monitor_store.insert(
+        [
+            _sample(api.device_a, t0, device_name="name-when-sampled", index=0),
+            _sample(
+                api.device_a,
+                t0 + 5.0,
+                device_name="name-when-sampled",
+                client_type="wired",
+                index=1,
+                iface="wcl1",
+            ),
+        ]
+    )
+    renamed = api.client.patch(
+        f"/api/devices/{api.device_a}", json={"name": "renamed-before-export"}
+    ).json()
+    assert renamed["ok"] is True, renamed
+    assert renamed["data"]["name"] == "renamed-before-export"
+
+    job = _export(api, kind="samples", start=t0 - 1.0, end=t0 + 10.0, client_type="all")
+    assert job["state"] == "done", job
+    assert job["result"]["rows"] == 2
+    rows = _parse_csv(Path(job["result"]["path"]).read_text(encoding="utf-8-sig"))
+    # Export-time snapshot: the current name wins over the sampled name, while
+    # device_id stays the stable identifier and row order/ts are untouched.
+    assert [row["index"] for row in rows] == ["0", "1"]
+    assert {row["device_name"] for row in rows} == {"renamed-before-export"}
+    assert {row["device_id"] for row in rows} == {api.device_a}
+    assert [row["ts"] for row in rows] == ["1700000100.0", "1700000105.0"]
+    # The export must not rewrite persisted samples.
+    stored = api.monitor_store.query([api.device_a], t0 - 1.0, t0 + 10.0)
+    assert {row["device_name"] for row in stored} == {"name-when-sampled"}
+
+
+def test_export_endpoint_filters_client_type(api):
+    t0 = 1_700_000_200.0
+    api.monitor_store.insert(
+        [
+            _sample(api.device_a, t0, client_type="wireless", index=0, rx_bps=100.0),
+            _sample(api.device_a, t0 + 5.0, client_type="wireless", index=0, rx_bps=300.0),
+            _sample(
+                api.device_a,
+                t0 + 1.0,
+                client_type="wired",
+                index=1,
+                iface="wcl1",
+                rx_bps=20.0,
+            ),
+            _sample(
+                api.device_b,
+                t0 + 2.0,
+                client_type="wireless",
+                index=0,
+                rx_bps=200.0,
+                device_name="sampled-b",
+            ),
+        ]
+    )
+
+    wired = _export(api, kind="samples", start=t0 - 1.0, end=t0 + 10.0, client_type="wired")
+    assert wired["state"] == "done", wired
+    wired_rows = _parse_csv(Path(wired["result"]["path"]).read_text(encoding="utf-8-sig"))
+    assert wired["result"]["rows"] == 1
+    assert [(row["client_type"], row["index"]) for row in wired_rows] == [("wired", "1")]
+    assert float(wired_rows[0]["rx_bps"]) == 20.0
+    wired_groups = _parse_csv(
+        Path(wired["result"]["summary_path"]).read_text(encoding="utf-8-sig")
+    )
+    assert {(row["device_id"], row["client_type"], row["index"]) for row in wired_groups} == {
+        (api.device_a, "wired", "1")
+    }
+
+    wireless = _export(
+        api, kind="samples", start=t0 - 1.0, end=t0 + 10.0, client_type="wireless"
+    )
+    assert wireless["state"] == "done", wireless
+    assert wireless["result"]["rows"] == 3
+    assert Path(wireless["result"]["path"]) != Path(wired["result"]["path"])
+    wireless_rows = _parse_csv(
+        Path(wireless["result"]["path"]).read_text(encoding="utf-8-sig")
+    )
+    assert {row["client_type"] for row in wireless_rows} == {"wireless"}
+    assert {row["device_id"] for row in wireless_rows} == {api.device_a, api.device_b}
+    wireless_groups = _parse_csv(
+        Path(wireless["result"]["summary_path"]).read_text(encoding="utf-8-sig")
+    )
+    assert {(row["device_id"], row["client_type"], row["index"]) for row in wireless_groups} == {
+        (api.device_a, "wireless", "0"),
+        (api.device_b, "wireless", "0"),
+    }
+    assert all(row["client_type"] == "wireless" for row in wireless_groups)
+
+
+def test_export_uses_scope_snapshot_and_tolerates_removal(api, monkeypatch):
+    t0 = 1_700_000_300.0
+    api.monitor_store.insert(
+        [
+            _sample(api.device_a, t0, device_name="sampled-a"),
+            _sample(api.device_b, t0 + 1.0, device_name="sampled-b", device_host="10.0.0.2"),
+        ]
+    )
+    pending: list[tuple[Job, object]] = []
+    real_submit = api.fleet.jobs.submit
+
+    def defer(kind, fn, device_id=""):
+        if kind != "export":
+            return real_submit(kind, fn, device_id)
+        job = Job(kind, device_id=device_id)
+        pending.append((job, fn))
+        return job
+
+    monkeypatch.setattr(api.fleet.jobs, "submit", defer)
+    body = api.client.post(
+        "/api/fleet/export",
+        json={"kind": "samples", "from": t0 - 1.0, "to": t0 + 10.0, "client_type": "all"},
+    ).json()
+    assert body["ok"] is True, body
+    assert len(pending) == 1
+    job, fn = pending[0]
+    assert job.id == body["data"]["job_id"]
+
+    # The scope narrows (and device A is removed) after the request was
+    # accepted but before the queued job runs.
+    removed = api.client.delete(f"/api/devices/{api.device_a}").json()
+    assert removed["ok"] is True, removed
+    removal = _wait_job(api.client, removed["data"]["job_id"])
+    assert removal["state"] == "done", removal
+    assert api.client.get("/api/fleet/state").json()["data"]["scope"] == [api.device_b]
+
+    result = fn(job)
+    assert result["rows"] == 2
+    rows = _parse_csv(Path(result["path"]).read_text(encoding="utf-8-sig"))
+    by_device = {row["device_id"]: row for row in rows}
+    assert set(by_device) == {api.device_a, api.device_b}
+    # A removed device keeps its stored sampled name; the live device gets its
+    # current export-time name.
+    assert by_device[api.device_a]["device_name"] == "sampled-a"
+    assert by_device[api.device_b]["device_name"] == "router-b"
+
+
+def test_export_empty_scope_writes_header_only(api):
+    t0 = 1_700_000_400.0
+    api.monitor_store.insert([_sample(api.device_a, t0)])
+    api.fleet.events.publish(_log(api.device_a, t0, "should-not-be-exported"))
+    assert api.client.post("/api/fleet/scope", json={"ids": []}).json() == {
+        "ok": True,
+        "data": [],
+    }
+
+    samples = _export(api, kind="samples", start=t0 - 5.0, end=t0 + 5.0)
+    assert samples["state"] == "done", samples
+    assert samples["result"]["rows"] == 0
+    detail = Path(samples["result"]["path"])
+    summary = Path(samples["result"]["summary_path"])
+    assert detail.is_file() and summary.is_file()
+    assert _header(detail.read_text(encoding="utf-8-sig")) == list(SAMPLE_COLUMNS)
+    assert _parse_csv(detail.read_text(encoding="utf-8-sig")) == []
+    assert _header(summary.read_text(encoding="utf-8-sig")) == SUMMARY_HEADER
+    assert _parse_csv(summary.read_text(encoding="utf-8-sig")) == []
+
+    events = _export(api, kind="events", start=t0 - 5.0, end=t0 + 5.0)
+    assert events["state"] == "done", events
+    assert events["result"]["rows"] == 0
+    assert events["result"]["summary_path"] is None
+    event_path = Path(events["result"]["path"])
+    assert _header(event_path.read_text(encoding="utf-8-sig")) == EVENT_HEADER
+    assert _parse_csv(event_path.read_text(encoding="utf-8-sig")) == []
+
+
+# ---------------------------------------------------------------------------
+# Export endpoint: events
+# ---------------------------------------------------------------------------
+
+
+def test_events_csv_filters_by_device(api, monkeypatch):
+    t0 = 1_700_000_500.0
+    mixed = [
+        _log(api.device_a, t0, "a-boundary-start", level="INFO"),
+        _log(api.device_b, t0 + 5.0, "b-not-in-scope", level="WARN"),
+        _log(api.device_a, t0 + 6.0, "a-mid", level="ERROR"),
+        _log(api.device_a, t0 + 10.0, "a-boundary-end", level="DEBUG"),
+        _log(api.device_a, t0 - 0.001, "a-too-early"),
+        _log(api.device_a, t0 + 10.001, "a-too-late"),
+        _log("ghost", t0 + 1.0, "ghost-out-of-scope"),
+        {"type": "monitor", "ts": t0 + 1.0, "device_id": api.device_a, "rows": []},
+        {"type": "job", "ts": t0 + 1.0, "device_id": api.device_a, "state": "done"},
+        {"type": "log", "ts": "not-a-number", "device_id": api.device_a, "text": "bad-ts"},
+    ]
+    monkeypatch.setattr(api.fleet.events, "history", lambda: mixed)
+    assert api.client.post("/api/fleet/scope", json={"ids": [api.device_a]}).json() == {
+        "ok": True,
+        "data": [api.device_a],
+    }
+
+    # client_type has no meaning for device-level event logs: it must not
+    # suppress the export when the UI sends e.g. "wireless".
+    job = _export(api, kind="events", start=t0, end=t0 + 10.0, client_type="wireless")
+    assert job["state"] == "done", job
+    result = job["result"]
+    assert set(result) == {"path", "rows", "summary_path"}
+    assert result["summary_path"] is None
+    assert result["rows"] == 3
+    path = Path(result["path"])
+    assert re.fullmatch(r"fleet-events-\d{8}-\d{6}(-\d+)?\.csv", path.name)
+    raw = path.read_bytes()
+    assert raw.startswith(b"\xef\xbb\xbf")
+    for excluded in (
+        b"b-not-in-scope",
+        b"a-too-early",
+        b"a-too-late",
+        b"ghost-out-of-scope",
+        b"bad-ts",
+    ):
+        assert excluded not in raw
+    rows = _parse_csv(raw.decode("utf-8-sig"))
+    assert [row["text"] for row in rows] == [
+        "a-boundary-start",
+        "a-mid",
+        "a-boundary-end",
+    ]
+    assert all(row["device_id"] == api.device_a for row in rows)
+    assert [row["level"] for row in rows] == ["INFO", "ERROR", "DEBUG"]
+    assert rows[0]["ts"] == datetime.fromtimestamp(t0).strftime("%Y-%m-%d %H:%M:%S")
+    assert rows[2]["ts"] == datetime.fromtimestamp(t0 + 10.0).strftime("%Y-%m-%d %H:%M:%S")
+    # Event exports never write a summary CSV.
+    assert list(api.export_dir.glob("*.summary.csv")) == []
+
+
+def test_export_events_uses_live_log_history(api):
+    t0 = 1_700_000_600.0
+    api.fleet.events.publish(_log(api.device_a, t0, "first", level="INFO"))
+    api.fleet.events.publish(_log(api.device_b, t0 + 1.0, "second", level="WARN"))
+    api.fleet.events.publish({"type": "scope", "ids": [api.device_a]})
+
+    job = _export(api, kind="events", start=t0 - 5.0, end=t0 + 5.0, client_type="all")
+    assert job["state"] == "done", job
+    assert job["result"]["rows"] == 2
+    path = Path(job["result"]["path"])
+    rows = _parse_csv(path.read_text(encoding="utf-8-sig"))
+    assert [(row["device_id"], row["text"]) for row in rows] == [
+        (api.device_a, "first"),
+        (api.device_b, "second"),
+    ]
+
+
+# ---------------------------------------------------------------------------
+# Error envelopes / constraints
+# ---------------------------------------------------------------------------
+
+
+def test_export_without_monitor(tmp_path):
+    fleet = _bare_fleet(tmp_path)
+    client = TestClient(create_app(fleet))
+    created = client.post("/api/devices", json={"host": "10.0.0.1", "name": "router-a"}).json()
+    assert created["ok"] is True, created
+    device_id = created["data"]["id"]
+    t0 = 1_700_000_700.0
+    fleet.events.publish(_log(device_id, t0, "hello-without-monitor"))
+
+    payload = {"kind": "samples", "from": t0 - 5.0, "to": t0 + 5.0, "client_type": "all"}
+    body = client.post("/api/fleet/export", json=payload).json()
+    assert body["ok"] is False
+    assert body["error"]["code"] == "monitor_unavailable"
+    assert body["error"]["message"]
+    assert fleet.jobs.active_jobs() == []
+
+    # Event logs do not depend on the monitor store.
+    events = client.post(
+        "/api/fleet/export",
+        json={"kind": "events", "from": t0 - 5.0, "to": t0 + 5.0, "client_type": "all"},
+    ).json()
+    assert events["ok"] is True, events
+    job = _wait_job(client, events["data"]["job_id"])
+    assert job["state"] == "done", job
+    assert job["result"]["rows"] == 1
+    assert job["result"]["summary_path"] is None
+    path = Path(job["result"]["path"])
+    assert path.is_file() and path.parent == tmp_path / "exports"
+    assert _parse_csv(path.read_text(encoding="utf-8-sig"))[0]["text"] == "hello-without-monitor"
+
+
+def test_export_rejects_invalid_kind_and_client_type(api):
+    for payload in (
+        {"kind": "summary", "from": 0.0, "to": 1.0, "client_type": "all"},
+        {"kind": "samples", "from": 0.0, "to": 1.0, "client_type": "bluetooth"},
+    ):
+        body = api.client.post("/api/fleet/export", json=payload).json()
+        assert body["ok"] is False, body
+        assert body["error"]["code"] == "invalid_export"
+        assert body["error"]["message"]
+    assert api.fleet.jobs.active_jobs() == []
+    assert not api.export_dir.exists() or not any(api.export_dir.iterdir())
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        '{"kind": "samples", "from": NaN, "to": 10, "client_type": "all"}',
+        '{"kind": "samples", "from": 0, "to": Infinity, "client_type": "all"}',
+        '{"kind": "samples", "from": 20, "to": 10, "client_type": "all"}',
+        '{"kind": "events", "from": 20, "to": 10, "client_type": "all"}',
+    ],
+)
+def test_export_rejects_invalid_range(api, raw):
+    response = api.client.post(
+        "/api/fleet/export", content=raw, headers={"content-type": "application/json"}
+    )
+    body = response.json()
+    assert body["ok"] is False, body
+    assert body["error"]["code"] == "invalid_export"
+    assert body["error"]["message"]
+    assert api.fleet.jobs.active_jobs() == []
+    assert not api.export_dir.exists() or not any(api.export_dir.iterdir())
+
+
+def test_export_never_contains_device_password(api):
+    secret = "s3cret-export-password"
+    created = api.client.post(
+        "/api/devices",
+        json={
+            "host": "10.0.0.99",
+            "username": "root",
+            "password": secret,
+            "name": "secret-router",
+        },
+    ).json()
+    assert created["ok"] is True, created
+    device_id = created["data"]["id"]
+    t0 = 1_700_000_800.0
+    api.monitor_store.insert([_sample(device_id, t0, device_name="secret-router", rx_bps=10.0)])
+    api.fleet.events.publish(_log(device_id, t0, "connect attempt"))
+
+    paths: list[Path] = []
+    for kind in ("samples", "events"):
+        job = _export(api, kind=kind, start=t0 - 5.0, end=t0 + 5.0, client_type="all")
+        assert job["state"] == "done", job
+        result = job["result"]
+        paths.append(Path(result["path"]))
+        if result["summary_path"] is not None:
+            paths.append(Path(result["summary_path"]))
+    assert len(paths) == 3
+    for path in paths:
+        assert path.is_file()
+        assert secret.encode("utf-8") not in path.read_bytes()

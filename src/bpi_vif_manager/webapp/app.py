@@ -21,7 +21,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from bpi_vif_manager.webapp import localfs
+from bpi_vif_manager.webapp import exporter, localfs
 from bpi_vif_manager.webapp.device_api import build_device_router, err, ok
 from bpi_vif_manager.webapp.devices import DeviceRecord
 from bpi_vif_manager.webapp.fleet import (
@@ -91,6 +91,15 @@ class MonitorConfigBody(BaseModel):
     targets: MonitorTargetsBody = Field(default_factory=MonitorTargetsBody)
 
 
+class FleetExportBody(BaseModel):
+    """Body of ``POST /api/fleet/export``: one scope-wide CSV export."""
+
+    kind: str
+    from_: float = Field(alias="from")
+    to: float
+    client_type: str = "all"
+
+
 # ---------------------------------------------------------------------------
 # Inventory views
 # ---------------------------------------------------------------------------
@@ -109,6 +118,61 @@ def _device_view(fleet: FleetManager, rec: DeviceRecord) -> dict:
         "name": rec.name,
         "online": fleet.online_cached(rec.id),
     }
+
+
+def _export_samples(
+    fleet: FleetManager,
+    store: Any,
+    device_ids: list[str],
+    start: float,
+    end: float,
+    client_type: str,
+) -> dict:
+    """Build the sample CSV + summary CSV for one export; return the job result."""
+    rows = store.query(device_ids, start, end)
+    if client_type != "all":
+        rows = [row for row in rows if row.get("client_type") == client_type]
+    # Export-time name snapshot: device_id stays the stable key, while the
+    # device_name column shows the device's CURRENT name rather than the name
+    # that was stored with the sample when it was recorded. Look each name up
+    # once per export so all rows of a device agree.
+    names: dict[str, str] = {}
+    for device_id in device_ids:
+        try:
+            names[device_id] = fleet.get(device_id).name
+        except DeviceNotFound:
+            continue  # removed since the request snapshot: keep the stored name
+    exported: list[dict] = []
+    for row in rows:
+        item = dict(row)
+        stored_name = item.get("device_name", "")
+        item["device_name"] = names.get(str(item.get("device_id", "")), stored_name)
+        exported.append(item)
+    path = exporter.export_to_file("samples", exporter.sample_csv(exported))
+    summary_path = exporter.export_summary(path, exporter.summary_csv(exported))
+    return {"path": str(path), "rows": len(exported), "summary_path": str(summary_path)}
+
+
+def _export_events(
+    fleet: FleetManager,
+    device_ids: list[str],
+    start: float,
+    end: float,
+) -> dict:
+    """Filter the log history to the export scope + range and write the events CSV."""
+    scope = set(device_ids)
+    selected: list[dict] = []
+    for event in fleet.events.history():
+        if event.get("type") != "log" or event.get("device_id") not in scope:
+            continue
+        try:
+            ts = float(event.get("ts"))
+        except (TypeError, ValueError):
+            continue
+        if start <= ts <= end:
+            selected.append(event)
+    path = exporter.export_to_file("events", exporter.events_csv(selected))
+    return {"path": str(path), "rows": len(selected), "summary_path": None}
 
 
 def create_app(fleet: FleetManager) -> FastAPI:
@@ -265,6 +329,50 @@ def create_app(fleet: FleetManager) -> FastAPI:
         except Exception as e:  # noqa: BLE001
             return err(str(e) or e.__class__.__name__)
         return ok(rows)
+
+    # ------------------------------------------------------------------
+    # Unified export (scope action): samples CSV + summary CSV, events CSV
+    # ------------------------------------------------------------------
+
+    @app.post("/api/fleet/export")
+    def fleet_export(body: FleetExportBody) -> JSONResponse:
+        if body.kind not in ("samples", "events"):
+            return err("kind must be 'samples' or 'events'", code="invalid_export")
+        if body.client_type not in ("all", "wired", "wireless"):
+            return err(
+                "client_type must be 'all', 'wired' or 'wireless'", code="invalid_export"
+            )
+        start = float(body.from_)
+        end = float(body.to)
+        if not (math.isfinite(start) and math.isfinite(end)):
+            return err("from and to must be finite numbers", code="invalid_export")
+        if start > end:
+            return err("from must not be greater than to", code="invalid_export")
+        # Scope is snapshotted once, while handling the request: a later scope
+        # change must not alter an export whose job was already accepted.
+        device_ids = fleet.scope()
+        kind = body.kind
+        client_type = body.client_type
+        store = fleet.monitor_store if kind == "samples" else None
+        if kind == "samples" and store is None:
+            return _monitor_unavailable()
+
+        def _submit_export() -> dict:
+            if kind == "samples":
+                job = fleet.jobs.submit(
+                    "export",
+                    lambda _job: _export_samples(
+                        fleet, store, device_ids, start, end, client_type
+                    ),
+                )
+            else:
+                job = fleet.jobs.submit(
+                    "export",
+                    lambda _job: _export_events(fleet, device_ids, start, end),
+                )
+            return {"job_id": job.id}
+
+        return guarded(_submit_export)
 
     # ------------------------------------------------------------------
     # Local filesystem browsing (global)

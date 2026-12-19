@@ -644,7 +644,15 @@ export interface MonitorSample {
   dns_ms: number | null;
   http_code: number | null;
   http_ms: number | null;
+  /**
+   * Throughput delta from `/proc/net/dev` byte counters in **bytes per second**
+   * (despite the `_bps` name): backend `monitor.py` computes
+   * `(bytes_now - bytes_prev) / elapsed` without converting to bits.
+   * The UI multiplies by 8 / 1,000,000 for every Mbps display
+   * (`monitor-data.ts` `throughputMbps` / `throughputSeries`).
+   */
   rx_bps: number | null;
+  /** Bytes per second (see `rx_bps`) — NOT bits per second. */
   tx_bps: number | null;
   rx_bytes: number | null;
   tx_bytes: number | null;

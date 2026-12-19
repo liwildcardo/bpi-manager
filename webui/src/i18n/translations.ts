@@ -832,6 +832,7 @@ export const translations: Translations = {
   mon_stat_dut_rtt: { en: 'DUT RTT', zh: 'DUT 时延' },
   mon_stat_wan_rtt: { en: 'WAN RTT', zh: '公网时延' },
   mon_stat_wan_loss: { en: 'WAN loss', zh: '公网丢包' },
+  mon_stat_throughput: { en: 'Current throughput', zh: '当前吞吐' },
   mon_detail_last: { en: 'Last sample {time}', zh: '最近采样 {time}' },
   mon_detail_rx_chart: { en: 'Throughput (Mbps)', zh: '吞吐速率 (Mbps)' },
   mon_detail_latency_chart: { en: 'Latency / loss', zh: '时延 / 丢包' },

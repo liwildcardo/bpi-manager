@@ -16,6 +16,7 @@ import { useMemo } from 'react';
 import { formatLogTime } from '../../format';
 import {
   areaPath,
+  axisTicks,
   downsamplePoints,
   formatTick,
   linePath,
@@ -146,12 +147,10 @@ export default function LineChart({
     for (let i = 0; i < xTickCount; i += 1) {
       xTicks.push(xMin + ((xMax - xMin) * i) / (xTickCount - 1));
     }
-    const leftTicks: number[] = [];
-    const rightTicks: number[] = [];
-    for (let i = 0; i <= Y_TICKS; i += 1) {
-      leftTicks.push(left[0] + ((left[1] - left[0]) * i) / Y_TICKS);
-      rightTicks.push(right[0] + ((right[1] - right[0]) * i) / Y_TICKS);
-    }
+    // Ticks sit on multiples of a nice step (0/5/10/15/20), never on
+    // span/4 fractions like 3.75 or 11.25 after a rounded upper bound.
+    const leftTicks = axisTicks(left[0], left[1], Y_TICKS);
+    const rightTicks = hasRight ? axisTicks(right[0], right[1], Y_TICKS) : [];
     const xOf = (x: number) => plotLeft + ((x - xMin) / (xMax - xMin)) * plotW;
     const yLeft = (y: number) => plotTop + (1 - (y - left[0]) / (left[1] - left[0])) * plotH;
     const yRight = (y: number) => plotTop + (1 - (y - right[0]) / (right[1] - right[0])) * plotH;

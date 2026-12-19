@@ -332,8 +332,18 @@ export function summarizeHealth(latest: Iterable<MonitorSample>): HealthSummary 
 
 // ────────────────────────────── throughput helpers ──
 
-/** rx_bps + tx_bps, or null when neither counter has a rate reading. */
-export function throughputBps(
+/**
+ * The backend's `rx_bps` / `tx_bps` fields are BYTES per second, not bits per
+ * second, despite the `_bps` name: `MonitorSampler._fill_rates` derives them
+ * from the `/proc/net/dev` byte counters as `(bytes_now - bytes_prev) / elapsed`
+ * (`monitor.py`), and the backend tests pin that (e.g. 1000 bytes over 5 s →
+ * 200.0). The server does not convert them; every user-facing Mbps value in
+ * this UI converts here (× 8 / 1,000,000).
+ */
+export const BYTES_PER_SEC_TO_MBPS = 8 / 1_000_000;
+
+/** Raw backend throughput in BYTES per second: rx_bps + tx_bps (null if neither). */
+export function throughputBytesPerSec(
   sample: Pick<MonitorSample, 'rx_bps' | 'tx_bps'>
 ): number | null {
   const rx = finiteOrNull(sample.rx_bps);
@@ -342,11 +352,31 @@ export function throughputBps(
   return (rx ?? 0) + (tx ?? 0);
 }
 
+/** Convert a backend bytes/s reading to megabits per second (× 8 / 1,000,000). */
+export function bytesPerSecToMbps(bytesPerSec: number): number {
+  return bytesPerSec * BYTES_PER_SEC_TO_MBPS;
+}
+
+/**
+ * User-facing client throughput in Mbps: (rx_bps + tx_bps) bytes/s × 8 / 1e6.
+ * Every throughput consumer (sparkline, expanded RX/TX charts, K3 lanes and
+ * their tooltips, the expanded "Current throughput" readout) goes through this
+ * helper so the unit can never drift apart again.
+ */
 export function throughputMbps(
   sample: Pick<MonitorSample, 'rx_bps' | 'tx_bps'>
 ): number | null {
-  const bps = throughputBps(sample);
-  return bps === null ? null : bps / 1_000_000;
+  const bytesPerSec = throughputBytesPerSec(sample);
+  return bytesPerSec === null ? null : bytesPerSecToMbps(bytesPerSec);
+}
+
+/** One direction (RX or TX) in Mbps, converting the backend bytes/s reading. */
+export function directionMbps(
+  sample: Pick<MonitorSample, 'rx_bps' | 'tx_bps'>,
+  direction: 'rx' | 'tx'
+): number | null {
+  const raw = finiteOrNull(direction === 'rx' ? sample.rx_bps : sample.tx_bps);
+  return raw === null ? null : bytesPerSecToMbps(raw);
 }
 
 /** Total bytes moved by the client (rx_bytes + tx_bytes) from its latest sample. */
@@ -437,18 +467,19 @@ export function buildClientRows(
 
 // ────────────────────────────── series builders ──
 
-/** Downsample-safe throughput series in Mbps (`rx`, `tx`, or their sum). */
+/**
+ * Downsample-safe client throughput series in Mbps (`rx`, `tx`, or their sum).
+ * The backend readings are bytes/s; `directionMbps` / `throughputMbps` convert
+ * them to true Mbps for the expanded charts.
+ */
 export function throughputSeries(
   history: readonly MonitorSample[],
   direction: 'rx' | 'tx' | 'total'
 ): ChartPoint[] {
-  return history.map((sample) => {
-    let bps: number | null;
-    if (direction === 'rx') bps = finiteOrNull(sample.rx_bps);
-    else if (direction === 'tx') bps = finiteOrNull(sample.tx_bps);
-    else bps = throughputBps(sample);
-    return { x: sample.ts, y: bps === null ? null : bps / 1_000_000 };
-  });
+  return history.map((sample) => ({
+    x: sample.ts,
+    y: direction === 'total' ? throughputMbps(sample) : directionMbps(sample, direction),
+  }));
 }
 
 /** RTT series in ms for the WAN or DUT ping. */
@@ -609,7 +640,8 @@ export function buildLanePoints(
   const raw: LanePoint[] = history.map((sample) => {
     const tone = healthTone(sample);
     const up = sample.state === '' || sample.state === 'online';
-    const mbps = (throughputBps(sample) ?? 0) / 1_000_000;
+    // True Mbps: the raw backend values are bytes/s (see throughput helpers).
+    const mbps = throughputMbps(sample) ?? 0;
     if (!up && tone !== 'wan' && tone !== 'dut') return { x: sample.ts, y: null, tone };
     return { x: sample.ts, y: mbps, tone };
   });
@@ -652,10 +684,14 @@ export function formatLinkRate(mbps: number | null | undefined): string {
 
 export function formatMbps(mbps: number | null | undefined): string {
   if (mbps === null || mbps === undefined || !Number.isFinite(mbps)) return '—';
-  if (mbps >= 1000) return `${(mbps / 1000).toFixed(2)} Gbps`;
-  if (mbps >= 100) return `${mbps.toFixed(0)} Mbps`;
-  if (mbps >= 10) return `${mbps.toFixed(1)} Mbps`;
-  return `${mbps.toFixed(2)} Mbps`;
+  const trim = (value: number, digits: number): string => {
+    const fixed = value.toFixed(digits);
+    return fixed.includes('.') ? fixed.replace(/0+$/, '').replace(/\.$/, '') : fixed;
+  };
+  if (mbps >= 1000) return `${trim(mbps / 1000, 2)} Gbps`;
+  if (mbps >= 100) return `${trim(mbps, 0)} Mbps`;
+  if (mbps >= 10) return `${trim(mbps, 1)} Mbps`;
+  return `${trim(mbps, 2)} Mbps`;
 }
 
 export function formatMs(value: number | null | undefined): string {

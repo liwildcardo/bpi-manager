@@ -32,6 +32,7 @@ import {
   MONITOR_CHART_MAX_POINTS,
   formatBytes,
   formatLinkRate,
+  formatMbps,
   formatMs,
   formatPercent,
   healthColor,
@@ -147,6 +148,12 @@ function ClientDetail({ row, detailRef }: ClientDetailProps): JSX.Element {
         <div className="mon-detail__stat">
           <dt>{t('mon_col_rate')}</dt>
           <dd className="mono">{formatLinkRate(latest.tx_rate)}</dd>
+        </div>
+        <div className="mon-detail__stat">
+          <dt>{t('mon_stat_throughput')}</dt>
+          <dd className="mono" data-mon-detail-throughput="1">
+            {formatMbps(row.throughputMbps)}
+          </dd>
         </div>
         <div className="mon-detail__stat">
           <dt>{t('mon_stat_dut_rtt')}</dt>

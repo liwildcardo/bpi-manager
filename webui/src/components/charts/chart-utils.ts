@@ -169,6 +169,32 @@ export function niceDomain(
   return [lo, hi];
 }
 
+/**
+ * Tick values inside an already-nice [lo, hi] domain: step from `lo` by a nice
+ * step instead of splitting the span into a fixed count of equal intervals.
+ * The latter gives labels like 0 / 3.75 / 7.5 / 11.25 / 15 whenever the rounded
+ * upper bound is not `count × step`. The exact top endpoint is appended when
+ * the last step falls clearly short of it (e.g. a pinned non-nice max).
+ */
+export function axisTicks(lo: number, hi: number, count = 4): number[] {
+  if (!Number.isFinite(lo) || !Number.isFinite(hi) || !(hi > lo)) {
+    return [lo, hi].filter((value) => Number.isFinite(value));
+  }
+  const step = niceStep(hi - lo, count);
+  if (!(step > 0) || !Number.isFinite(step)) return [lo, hi];
+  const epsilon = step * 1e-6;
+  const ticks: number[] = [];
+  for (let i = 0; i < 16; i += 1) {
+    const value = lo + step * i;
+    if (value > hi + epsilon) break;
+    ticks.push(value);
+  }
+  if (ticks.length < 2) return [lo, hi];
+  const last = ticks[ticks.length - 1];
+  if (hi - last > step * 0.25) ticks.push(hi);
+  return ticks;
+}
+
 /** Compact tick label for axes without a caller-supplied formatter. */
 export function formatTick(value: number): string {
   const abs = Math.abs(value);

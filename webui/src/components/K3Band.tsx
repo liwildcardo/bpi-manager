@@ -28,7 +28,7 @@ import {
   healthGlyph,
   healthLabelKey,
   monitorClientLabel,
-  throughputBps,
+  throughputMbps,
   type ClientMonitorRow,
   type HealthTone,
   type LanePoint,
@@ -155,14 +155,15 @@ export default function K3Band(): JSX.Element {
     return { min, max };
   }, [scopedSamples]);
 
-  // One shared throughput scale for every lane (Mbps), floor 1 so a quiet
-  // fleet does not amplify noise.
+  // One shared throughput scale for every lane in true Mbps (the backend's
+  // rx_bps/tx_bps are bytes/s; `throughputMbps` does the ×8/1e6 conversion),
+  // floor 1 so a quiet fleet does not amplify noise.
   const maxMbps = useMemo(() => {
     let max = 0;
     for (const row of rows) {
       for (const sample of row.history) {
-        const bps = throughputBps(sample);
-        if (bps !== null) max = Math.max(max, bps / 1_000_000);
+        const mbps = throughputMbps(sample);
+        if (mbps !== null) max = Math.max(max, mbps);
       }
     }
     return Math.max(1, max);

@@ -21,13 +21,32 @@ from bpi_vif_manager.ubus_client import UbusClient
 from bpi_vif_manager.webapp import i18n, localfs, ops
 from bpi_vif_manager.webapp.events import EventBus
 from bpi_vif_manager.webapp.jobs import Job, JobCancelledError, JobManager, UserError
-from bpi_vif_manager.webapp.simulation import SimulationSession
+from bpi_vif_manager.webapp.simulation import (
+    MAX_CONCURRENT,
+    SimulationBusyError,
+    SimulationSession,
+    SimulationSshError,
+    SimulationToolError,
+)
 from bpi_vif_manager.wired_manager import WiredManager
 from bpi_vif_manager.wireless_manager import WirelessManager
 
 
 class SessionError(UserError):
     """Operation failure carrying a ready-to-display (translated) message."""
+
+    def __init__(self, message: str, code: str | None = None) -> None:
+        super().__init__(message)
+        self.code = code
+
+
+def capture_filename(device_id: str, band: str, ts: str) -> str:
+    """Build a device-tagged capture filename.
+
+    The first six characters of the device id tag the file so two devices
+    capturing in the same second never collide and every file is traceable.
+    """
+    return f"capture_{device_id[:6]}_{band}_{ts}.pcap"
 
 
 class _VifPoller(threading.Thread):
@@ -951,6 +970,64 @@ class DeviceSession:
             targets.append(DownloadTarget(idx, netdev, ip, status.macaddr))
         return targets
 
+    def simulation_start(
+        self,
+        client_type: str,
+        url: str,
+        rate_limit_mbps: float,
+        indices: list[int] | Literal["all"],
+    ) -> dict:
+        """Start one client type's simulation; return the runner's start result.
+
+        Ported from the device route: LAN-IP-change guard, policy-route
+        pre-flight for this client type, target resolution, start and logs.
+        Failures raise :class:`SessionError` carrying the same ``code`` the
+        route used to emit, so fleet fan-out records them per device and the
+        device route keeps its error envelope.
+        """
+        if self._lan_ip_change_in_progress():
+            raise SessionError(self.tr("lan_ip_busy"))
+        sim = self.simulations.get(client_type)
+        if sim is None:
+            raise SessionError(self.tr("not_connected"))
+        # Pre-flight policy routes for THIS client type (spec §5.4): wired
+        # uses WiredManager's 1000+N tables, wireless the wireless manager's
+        # 2000+N. A failure only warns — it never blocks the start.
+        preflight = self.wired_manager if client_type == "wired" else self.manager
+        if preflight is not None:
+            try:
+                preflight.ensure_policy_routes()
+            except Exception as e:  # noqa: BLE001 - pre-flight must not block the start
+                self.log("WARN", "policy_route_failed", error=e)
+        try:
+            targets = self.sim_targets(client_type, indices)
+            result = sim.start(targets, url, rate_limit_mbps)
+        except SimulationBusyError as e:
+            self.log("WARN", "sim_busy")
+            raise SessionError(self.tr("sim_busy"), code="sim_busy") from e
+        except SimulationToolError as e:
+            self.log("ERROR", "sim_tool_missing")
+            raise SessionError(self.tr("sim_tool_missing"), code="sim_tool_missing") from e
+        except SimulationSshError as e:
+            self.log("ERROR", "sim_ssh_unreachable")
+            raise SessionError(
+                self.tr("sim_ssh_unreachable"), code="sim_ssh_unreachable"
+            ) from e
+        self.log("INFO", "sim_started", count=result["started"], url=url)
+        if result["queued"]:
+            self.log("INFO", "sim_queued", count=result["queued"], cap=MAX_CONCURRENT)
+        return result
+
+    def simulation_stop(self, client_type: str) -> dict:
+        """Stop one client type's simulation; no-op when none was ever started."""
+        sim = self.simulations.get(client_type)
+        if sim is None:
+            return {"stopped": 0}
+        result = sim.stop()
+        if result["stopped"]:
+            self.log("INFO", "sim_stopped", count=result["stopped"])
+        return result
+
     # ------------------------------------------------------------------
     # System (ports _refresh_system_info, fan, LAN IP, packages)
     # ------------------------------------------------------------------
@@ -1128,13 +1205,13 @@ class DeviceSession:
         if bands.get("2g"):
             cfg = bands["2g"]
             iface = "mon0"
-            path = str(save_path / f"capture_2g_{ts}.pcap")
+            path = str(save_path / capture_filename(self.device_id, "2g", ts))
             self._spawn_capture(capture_mgr, iface, "phy0", cfg, path)
             ifaces.append(iface)
         if bands.get("5g"):
             cfg = bands["5g"]
             iface = "mon1"
-            path = str(save_path / f"capture_5g_{ts}.pcap")
+            path = str(save_path / capture_filename(self.device_id, "5g", ts))
             self._spawn_capture(capture_mgr, iface, "phy1", cfg, path)
             ifaces.append(iface)
         self.publish_state()

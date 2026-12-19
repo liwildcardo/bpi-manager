@@ -1,0 +1,271 @@
+"""Task 7 tests: fleet simulation fan-out + device-tagged capture filenames.
+
+Fleet tests drive the HTTP API against a real FleetManager (EventBus /
+JobManager / DeviceStore(tmp_path)); only the per-device session is replaced by
+a fake that records simulation calls. Capture tests exercise the real
+DeviceSession with only the capture/SSH layer stubbed.
+"""
+
+from __future__ import annotations
+
+import time
+from pathlib import Path
+
+import pytest
+from fastapi.testclient import TestClient
+
+from bpi_vif_manager.webapp import i18n
+from bpi_vif_manager.webapp import session as session_mod
+from bpi_vif_manager.webapp.app import create_app
+from bpi_vif_manager.webapp.devices import DeviceStore
+from bpi_vif_manager.webapp.events import EventBus
+from bpi_vif_manager.webapp.fleet import FleetManager
+from bpi_vif_manager.webapp.jobs import JobManager
+from tests.test_web_api import wait_job
+
+SIM_URL = "http://mirror/f"
+
+
+@pytest.fixture(autouse=True)
+def _isolated_config(tmp_path, monkeypatch):
+    """Never read/write the real ~/.bpi-vif-manager.json from these tests."""
+    monkeypatch.setattr(i18n, "config_path", lambda: tmp_path / "bpi-vif-manager.json")
+
+
+class FakeSimSession:
+    """Device session stand-in: records simulation calls, no SSH or threads."""
+
+    def __init__(self, device_id: str) -> None:
+        self.device_id = device_id
+        self.language = "en"
+        self.start_calls: list[tuple] = []
+        self.stop_calls: list[str] = []
+        self.start_error: Exception | None = None
+
+    def set_language(self, lang: str) -> None:
+        self.language = lang
+
+    def simulation_start(self, client_type, url, rate_limit_mbps, indices) -> dict:
+        self.start_calls.append((client_type, url, rate_limit_mbps, indices))
+        if self.start_error is not None:
+            raise self.start_error
+        return {"started": 1, "queued": 0}
+
+    def simulation_stop(self, client_type: str) -> dict:
+        self.stop_calls.append(client_type)
+        return {"stopped": 2}
+
+
+class FleetApi:
+    """HTTP client + real fleet + the fake sessions created for its devices."""
+
+    def __init__(
+        self,
+        client: TestClient,
+        fleet: FleetManager,
+        sessions: dict[str, FakeSimSession],
+    ) -> None:
+        self.client = client
+        self.fleet = fleet
+        self.ids: list[str] = []
+        self.sessions = sessions
+
+    def session(self, device_id: str) -> FakeSimSession:
+        return self.sessions[device_id]
+
+
+@pytest.fixture
+def api(tmp_path) -> FleetApi:
+    events = EventBus()
+    jobs = JobManager(events)
+    store = DeviceStore(
+        path=tmp_path / "devices.json",
+        encrypt=lambda password: "enc:" + password,
+        decrypt=lambda cipher: cipher.removeprefix("enc:"),
+    )
+    created: dict[str, FakeSimSession] = {}
+
+    def factory(device_id: str, _events: EventBus, _jobs: JobManager) -> FakeSimSession:
+        session = FakeSimSession(device_id)
+        created[device_id] = session
+        return session
+
+    fleet = FleetManager(
+        events,
+        jobs,
+        store,
+        probe=lambda host: False,
+        session_factory=factory,  # type: ignore[arg-type]
+    )
+    bundle = FleetApi(TestClient(create_app(fleet)), fleet, created)
+    for host in ("10.0.0.1", "10.0.0.2"):
+        body = bundle.client.post("/api/devices", json={"host": host, "name": host}).json()
+        assert body["ok"] is True, body
+        bundle.ids.append(body["data"]["id"])
+    return bundle
+
+
+def start_sim(api: FleetApi, **overrides) -> dict:
+    payload: dict = {
+        "client_type": "wired",
+        "url": SIM_URL,
+        "rate_limit_mbps": 1.0,
+        "indices": "all",
+    }
+    payload.update(overrides)
+    return api.client.post("/api/fleet/sim/start", json=payload).json()
+
+
+def stop_sim(api: FleetApi, **overrides) -> dict:
+    payload: dict = {"client_type": "wired"}
+    payload.update(overrides)
+    return api.client.post("/api/fleet/sim/stop", json=payload).json()
+
+
+# ---------------------------------------------------------------------------
+# Fleet simulation fan-out
+# ---------------------------------------------------------------------------
+
+
+def test_fleet_sim_start_records_per_device_started_at(api: FleetApi):
+    before = time.time()
+    body = start_sim(api)
+    assert body["ok"] is True, body
+    assert set(body["data"]) == {"job_id"}
+
+    job = wait_job(api.client, body["data"]["job_id"])
+    assert job["state"] == "done", job
+    assert job["kind"] == "fleet_sim_start"
+    result = job["result"]
+    assert result["done"] == 2 and result["total"] == 2
+    assert set(result["per_device"]) == set(api.ids)
+    for device_id in api.ids:
+        entry = result["per_device"][device_id]
+        assert entry["state"] == "done", entry
+        assert entry["error"] is None
+        assert entry["result"]["started"] == 1
+        assert entry["result"]["queued"] == 0
+        assert isinstance(entry["result"]["started_at"], float)
+        assert before <= entry["result"]["started_at"] <= time.time()
+        assert api.session(device_id).start_calls == [("wired", SIM_URL, 1.0, "all")]
+
+
+def test_fleet_sim_start_forwards_payload_to_each_device(api: FleetApi):
+    body = start_sim(
+        api,
+        client_type="wireless",
+        url="http://mirror/other",
+        rate_limit_mbps=2.5,
+        indices=[0, 2],
+    )
+    assert body["ok"] is True, body
+    job = wait_job(api.client, body["data"]["job_id"])
+    assert job["state"] == "done", job
+    for device_id in api.ids:
+        assert api.session(device_id).start_calls == [
+            ("wireless", "http://mirror/other", 2.5, [0, 2])
+        ]
+
+
+def test_fleet_sim_start_partial_failure_is_per_device(api: FleetApi):
+    failed_id, ok_id = api.ids
+    api.fleet.session(failed_id)  # materialise the fake before fan-out uses it
+    api.session(failed_id).start_error = RuntimeError("ssh unreachable")
+    body = start_sim(api)
+    assert body["ok"] is True, body
+
+    job = wait_job(api.client, body["data"]["job_id"])
+    assert job["state"] == "done", job
+    result = job["result"]
+    assert result["done"] == 2 and result["total"] == 2
+    failed = result["per_device"][failed_id]
+    succeeded = result["per_device"][ok_id]
+    assert failed["state"] == "error"
+    assert failed["error"] == "ssh unreachable"
+    assert failed["result"] is None
+    assert isinstance(failed["started_at"], float)
+    assert succeeded["state"] == "done"
+    assert succeeded["result"]["started"] == 1
+    assert isinstance(succeeded["result"]["started_at"], float)
+
+
+def test_fleet_sim_start_respects_current_scope(api: FleetApi):
+    api.fleet.set_scope([api.ids[1]])
+    body = start_sim(api)
+    assert body["ok"] is True, body
+
+    job = wait_job(api.client, body["data"]["job_id"])
+    assert job["state"] == "done", job
+    assert job["result"]["done"] == 1 and job["result"]["total"] == 1
+    assert list(job["result"]["per_device"]) == [api.ids[1]]
+    assert api.ids[1] in api.sessions
+    assert api.ids[0] not in api.sessions  # out-of-scope device was never touched
+
+
+def test_fleet_sim_stop_fans_out(api: FleetApi):
+    body = stop_sim(api, client_type="wireless")
+    assert body["ok"] is True, body
+    assert set(body["data"]) == {"job_id"}
+
+    job = wait_job(api.client, body["data"]["job_id"])
+    assert job["state"] == "done", job
+    assert job["kind"] == "fleet_sim_stop"
+    result = job["result"]
+    assert result["done"] == 2 and result["total"] == 2
+    assert set(result["per_device"]) == set(api.ids)
+    for device_id in api.ids:
+        entry = result["per_device"][device_id]
+        assert entry["state"] == "done", entry
+        assert entry["result"] == {"stopped": 2}
+        assert api.session(device_id).stop_calls == ["wireless"]
+
+
+# ---------------------------------------------------------------------------
+# Device-tagged capture filenames
+# ---------------------------------------------------------------------------
+
+
+def test_capture_filename_includes_device_token():
+    from bpi_vif_manager.webapp.session import capture_filename
+
+    assert capture_filename("dev0123456789", "2g", "123") == "capture_dev012_2g_123.pcap"
+
+
+def test_capture_filename_same_second_two_devices_differ():
+    from bpi_vif_manager.webapp.session import capture_filename
+
+    ts = "26_08_30_15_42_30"
+    first = capture_filename("dev0123456789", "2g", ts)
+    second = capture_filename("deadbeef0000", "2g", ts)
+    assert first != second
+    assert first == f"capture_dev012_2g_{ts}.pcap"
+    assert second == f"capture_deadbe_2g_{ts}.pcap"
+    # The two bands still get distinct files for one device in the same second.
+    assert capture_filename("dev0123456789", "5g", ts) != first
+
+
+def test_capture_start_uses_device_tagged_filenames(monkeypatch, tmp_path):
+    from bpi_vif_manager.webapp import localfs
+
+    events = EventBus()
+    session = session_mod.DeviceSession(events, JobManager(events), device_id="dev0123456789")
+    session.manager = object()  # satisfy the connected check
+    monkeypatch.setattr(localfs, "tool_folder", lambda: tmp_path)
+    monkeypatch.setattr(session_mod, "CaptureManager", lambda *args, **kwargs: object())
+    spawned: list[str] = []
+    monkeypatch.setattr(
+        session_mod.DeviceSession,
+        "_spawn_capture",
+        lambda self, mgr, iface, phy, cfg, path: spawned.append(path),
+    )
+    bands = {
+        "2g": {"channel": 1, "bandwidth": "HT20"},
+        "5g": {"channel": 36, "bandwidth": "HT80"},
+    }
+    result = session.capture_start("", bands)
+    assert result["ifaces"] == ["mon0", "mon1"]
+    names = [Path(path).name for path in spawned]
+    assert len(names) == 2
+    assert names[0].startswith("capture_dev012_2g_")
+    assert names[1].startswith("capture_dev012_5g_")
+    assert all(name.endswith(".pcap") for name in names)

@@ -14,7 +14,7 @@ import math
 import threading
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import FastAPI, Query
 from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
@@ -98,6 +98,21 @@ class FleetExportBody(BaseModel):
     from_: float = Field(alias="from")
     to: float
     client_type: str = "all"
+
+
+class FleetSimStartBody(BaseModel):
+    """Body of ``POST /api/fleet/sim/start``: fan out one simulation start."""
+
+    client_type: Literal["wired", "wireless"] = "wired"
+    url: str
+    rate_limit_mbps: float = Field(default=1.0, ge=0.1)
+    indices: list[int] | Literal["all"] = "all"
+
+
+class FleetSimStopBody(BaseModel):
+    """Body of ``POST /api/fleet/sim/stop``: one client type across the scope."""
+
+    client_type: Literal["wired", "wireless"] = "wired"
 
 
 # ---------------------------------------------------------------------------
@@ -272,6 +287,37 @@ def create_app(fleet: FleetManager) -> FastAPI:
     # ------------------------------------------------------------------
 
     app.include_router(build_device_router(fleet))
+
+    # ------------------------------------------------------------------
+    # Scope action: fleet-wide simulation fan-out (bounded at four devices)
+    # ------------------------------------------------------------------
+
+    @app.post("/api/fleet/sim/start")
+    def fleet_sim_start(body: FleetSimStartBody) -> JSONResponse:
+        def _start() -> dict:
+            job = fleet.fanout(
+                "fleet_sim_start",
+                lambda s: {
+                    **s.simulation_start(
+                        body.client_type, body.url, body.rate_limit_mbps, body.indices
+                    ),
+                    "started_at": time.time(),
+                },
+            )
+            return {"job_id": job.id}
+
+        return guarded(_start)
+
+    @app.post("/api/fleet/sim/stop")
+    def fleet_sim_stop(body: FleetSimStopBody) -> JSONResponse:
+        def _stop() -> dict:
+            job = fleet.fanout(
+                "fleet_sim_stop",
+                lambda s: s.simulation_stop(body.client_type),
+            )
+            return {"job_id": job.id}
+
+        return guarded(_stop)
 
     # ------------------------------------------------------------------
     # Fleet-level monitor: config + historical samples

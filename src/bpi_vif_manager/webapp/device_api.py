@@ -22,12 +22,6 @@ from pydantic import BaseModel, Field
 
 from bpi_vif_manager.webapp.fleet import DeviceNotFound, FleetManager
 from bpi_vif_manager.webapp.session import SessionError
-from bpi_vif_manager.webapp.simulation import (
-    MAX_CONCURRENT,
-    SimulationBusyError,
-    SimulationSshError,
-    SimulationToolError,
-)
 
 # ---------------------------------------------------------------------------
 # Request bodies
@@ -128,7 +122,7 @@ def _error_envelope(e: Exception) -> JSONResponse:
     if isinstance(e, DeviceNotFound):
         return err(str(e), code="not_found")
     if isinstance(e, SessionError):
-        return err(str(e))
+        return err(str(e), code=e.code)
     return err(str(e) or e.__class__.__name__)
 
 
@@ -378,40 +372,9 @@ def build_device_router(fleet: FleetManager) -> APIRouter:
         s = fleet.session(device_id)
         if body.type != "download":
             return err(s.tr("sim_unknown_type", type=body.type), code="sim_unknown_type")
-        if s._lan_ip_change_in_progress():  # noqa: SLF001 - session guard check
-            return err(s.tr("lan_ip_busy"))
-        sim = s.simulations.get(body.client_type)
-        if sim is None:
-            return err(s.tr("not_connected"))
-        # Pre-flight policy routes for THIS client type (spec §5.4): wired
-        # uses WiredManager's 1000+N tables, wireless the wireless manager's
-        # 2000+N. A failure only warns — it never blocks the start.
-        preflight = s.wired_manager if body.client_type == "wired" else s.manager
-        if preflight is not None:
-            try:
-                preflight.ensure_policy_routes()
-            except Exception as e:  # noqa: BLE001 - pre-flight must not block the start
-                s.log("WARN", "policy_route_failed", error=e)
-        try:
-            targets = s.sim_targets(body.client_type, body.indices)
-            result = sim.start(targets, body.url, body.rate_limit_mbps)
-        except SimulationBusyError:
-            s.log("WARN", "sim_busy")
-            return err(s.tr("sim_busy"), code="sim_busy")
-        except SimulationToolError:
-            s.log("ERROR", "sim_tool_missing")
-            return err(s.tr("sim_tool_missing"), code="sim_tool_missing")
-        except SimulationSshError:
-            s.log("ERROR", "sim_ssh_unreachable")
-            return err(s.tr("sim_ssh_unreachable"), code="sim_ssh_unreachable")
-        except SessionError as e:
-            return err(str(e))
-        except Exception as e:  # noqa: BLE001 - envelope contract: never bare 500
-            return err(str(e) or e.__class__.__name__)
-        s.log("INFO", "sim_started", count=result["started"], url=body.url)
-        if result["queued"]:
-            s.log("INFO", "sim_queued", count=result["queued"], cap=MAX_CONCURRENT)
-        return ok(result)
+        return ok(
+            s.simulation_start(body.client_type, body.url, body.rate_limit_mbps, body.indices)
+        )
 
     @router.post("/simulation/stop")
     @guarded
@@ -419,13 +382,7 @@ def build_device_router(fleet: FleetManager) -> APIRouter:
         s = fleet.session(device_id)
         # Optional body: old clients post with no payload at all (wired).
         client_type = "wired" if body is None else body.client_type
-        sim = s.simulations.get(client_type)
-        if sim is None:
-            return ok({"stopped": 0})
-        result = sim.stop()
-        if result["stopped"]:
-            s.log("INFO", "sim_stopped", count=result["stopped"])
-        return ok(result)
+        return ok(s.simulation_stop(client_type))
 
     @router.get("/simulation/status")
     @guarded

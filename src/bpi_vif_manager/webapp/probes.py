@@ -1,19 +1,26 @@
 """Per-client probe commands and parsers for the fleet monitor.
 
 The sampler turns a device's clients into one SSH batch: for every client
-interface it dumps the wireless station info, pings the DUT/AP and the WAN
-target, optionally resolves the configured DNS domain (through the router's
-default resolver) and runs an HTTP request, and finally dumps ``/proc/net/dev``
-for the byte counters. Everything is parsed from plain text so a failed probe
-is data (``None`` fields / ``loss == 1.0``), never an exception reaching the
-sampler.
+interface it dumps the wireless station info, pings the DUT (the client's
+gateway — spec §5.6; never the AP's BSSID MAC) and the WAN target, optionally
+resolves the configured DNS domain (through the router's default resolver) and
+runs an HTTP request, and finally dumps ``/proc/net/dev`` for the byte counters.
+Everything is parsed from plain text so a failed probe is data (``None`` fields
+/ ``loss == 1.0``), never an exception reaching the sampler.
+
+The per-client probe bodies run **in parallel background subshells**, each
+writing its section to its own ``/tmp/bpi-probe-$$-<n>`` file; the script then
+``wait``s, ``cat``s those files in interface order, removes them and emits the
+``##NETDEV`` block. A slow or unreachable client therefore costs one client's
+probe budget instead of adding up across the whole batch, while stdout keeps
+the exact sequential framing the parser expects.
 
 Wire format (all on stdout, one SSH call per device)::
 
     @@<iface>                 section start for one client interface
     <iw dev <iface> station dump>
     #DUT
-    <ping output for the client -> DUT/AP link>
+    <ping output for the client -> DUT/gateway link, empty when no DUT is known>
     #WAN
     <ping output for the client -> WAN link>
     #DNS                      only when targets.dns is set
@@ -58,9 +65,13 @@ HTTP_TIMEOUT_S = 3
 
 @dataclass(frozen=True)
 class ProbeTargets:
-    """Probe destinations; ``dut == ""`` means "the client's own DUT/AP"."""
+    """Probe destinations; ``dut == ""`` means "the client's own gateway"."""
 
-    dut: str = ""  # "" -> wireless: client bssid (DUT/AP); wired: device host
+    # "" -> the client's gateway, resolved per client from the router-side DHCP
+    # binding (wireless: get_vif_bindings, wired: get_client_bindings; the wired
+    # device host is only a fallback when no binding is known). The AP's BSSID
+    # is a MAC address and must never be used as a ping target.
+    dut: str = ""
     wan: str = "223.5.5.5"
     dns: str = "www.baidu.com"  # domain name to resolve with the default resolver
     http_url: str = ""
@@ -118,54 +129,82 @@ def parse_station_dump(text: str) -> dict[str, float | int | None]:
     }
 
 
+def _probe_body(targets: ProbeTargets, iface: str, dut: str) -> list[str]:
+    """Shell lines probing one client interface (one ``@@<iface>`` section)."""
+    lines: list[str] = []
+    q_iface = shlex.quote(iface)
+    lines.append(f"echo {shlex.quote('@@' + iface)}")
+    # Harmless on wired interfaces (iw errors on stderr, suppressed): only
+    # wireless ifaces have a station entry, and wired rows ignore the fields.
+    lines.append(f"iw dev {q_iface} station dump 2>/dev/null")
+
+    lines.append(f"echo {shlex.quote('#DUT')}")
+    if dut:
+        lines.append(f"ping -I {q_iface} -c 1 -W 1 {shlex.quote(dut)} 2>/dev/null")
+    lines.append(f"echo {shlex.quote('#WAN')}")
+    if targets.wan:
+        lines.append(f"ping -I {q_iface} -c 1 -W 1 {shlex.quote(targets.wan)} 2>/dev/null")
+
+    if targets.dns:
+        lines.append(f"echo {shlex.quote('#DNS')}")
+        # targets.dns is a domain name resolved through the router's default
+        # resolver: ``nslookup <domain>`` with no explicit server argument.
+        # A stalled resolver must not blow the SSH budget: bound the lookup
+        # with BusyBox ``timeout`` (a timed-out lookup exits non-zero -> dns_ok False).
+        # Time it with /proc/uptime centiseconds (no date %N needed).
+        lines.append("_dns_t0=$(cut -d' ' -f1 /proc/uptime | tr -d '.')")
+        lines.append(
+            f"timeout {DNS_TIMEOUT_S} nslookup {shlex.quote(targets.dns)} >/dev/null 2>&1"
+        )
+        lines.append("_dns_rc=$?")
+        lines.append("_dns_t1=$(cut -d' ' -f1 /proc/uptime | tr -d '.')")
+        lines.append('echo "DNS $_dns_rc $(( (_dns_t1 - _dns_t0) * 10 ))"')
+
+    if targets.http_url:
+        lines.append(f"echo {shlex.quote('#HTTP')}")
+        # curl -w does NOT append a newline: without the trailing \n in the
+        # format the next @@iface / ##NETDEV marker would be glued to this
+        # line and corrupt every later section of the batch output.
+        lines.append(
+            f"curl -s -o /dev/null -w '%{{http_code}} %{{time_total}}\\n' "
+            f"--interface {q_iface} --max-time {HTTP_TIMEOUT_S} "
+            f"{shlex.quote(targets.http_url)} 2>/dev/null"
+        )
+    return lines
+
+
+def _batch_tmp_path(index: int) -> str:
+    """Per-client temp file for the parallel batch (the remote shell expands $$)."""
+    return f"/tmp/bpi-probe-$$-{index}"
+
+
 def build_batch_command(targets: ProbeTargets, clients: list[tuple[str, str]]) -> str:
     """Build one POSIX shell script probing every client from one SSH call.
 
-    ``clients`` is ``[(iface, dut_addr)]``. Every interface gets its own
-    ``@@<iface>`` section: station dump, DUT ping, WAN ping and the optional
-    DNS/HTTP probes. The script always ends with ``##NETDEV`` +
-    ``cat /proc/net/dev``. All external values go through :func:`shlex.quote`.
+    ``clients`` is ``[(iface, dut_addr)]``; ``dut_addr == ""`` means no DUT is
+    known for that client (the DUT ping is skipped, the rest still runs). Every
+    interface gets its own ``@@<iface>`` section: station dump, DUT ping, WAN
+    ping and the optional DNS/HTTP probes. Sections are gathered in parallel
+    background subshells into per-client temp files, then printed in interface
+    order so the stdout contract of :func:`parse_batch_output` is unchanged.
+    The script always ends with ``##NETDEV`` + ``cat /proc/net/dev``. All
+    external values go through :func:`shlex.quote`.
     """
     lines: list[str] = []
-    for iface, dut in clients:
-        q_iface = shlex.quote(iface)
-        lines.append(f"echo {shlex.quote('@@' + iface)}")
-        # Harmless on wired interfaces (iw errors on stderr, suppressed): only
-        # wireless ifaces have a station entry, and wired rows ignore the fields.
-        lines.append(f"iw dev {q_iface} station dump 2>/dev/null")
-
-        lines.append(f"echo {shlex.quote('#DUT')}")
-        if dut:
-            lines.append(f"ping -I {q_iface} -c 1 -W 1 {shlex.quote(dut)} 2>/dev/null")
-        lines.append(f"echo {shlex.quote('#WAN')}")
-        if targets.wan:
-            lines.append(f"ping -I {q_iface} -c 1 -W 1 {shlex.quote(targets.wan)} 2>/dev/null")
-
-        if targets.dns:
-            lines.append(f"echo {shlex.quote('#DNS')}")
-            # targets.dns is a domain name resolved through the router's default
-            # resolver: ``nslookup <domain>`` with no explicit server argument.
-            # A stalled resolver must not blow the SSH budget: bound the lookup
-            # with BusyBox ``timeout`` (a timed-out lookup exits non-zero -> dns_ok False).
-            # Time it with /proc/uptime centiseconds (no date %N needed).
-            lines.append("_dns_t0=$(cut -d' ' -f1 /proc/uptime | tr -d '.')")
-            lines.append(
-                f"timeout {DNS_TIMEOUT_S} nslookup {shlex.quote(targets.dns)} >/dev/null 2>&1"
-            )
-            lines.append("_dns_rc=$?")
-            lines.append("_dns_t1=$(cut -d' ' -f1 /proc/uptime | tr -d '.')")
-            lines.append('echo "DNS $_dns_rc $(( (_dns_t1 - _dns_t0) * 10 ))"')
-
-        if targets.http_url:
-            lines.append(f"echo {shlex.quote('#HTTP')}")
-            # curl -w does NOT append a newline: without the trailing \n in the
-            # format the next @@iface / ##NETDEV marker would be glued to this
-            # line and corrupt every later section of the batch output.
-            lines.append(
-                f"curl -s -o /dev/null -w '%{{http_code}} %{{time_total}}\\n' "
-                f"--interface {q_iface} --max-time {HTTP_TIMEOUT_S} "
-                f"{shlex.quote(targets.http_url)} 2>/dev/null"
-            )
+    tmp_paths: list[str] = []
+    for index, (iface, dut) in enumerate(clients):
+        tmp = _batch_tmp_path(index)
+        tmp_paths.append(tmp)
+        # Each client probes in its own background subshell writing to its own
+        # temp file: a slow client only delays its own section.
+        lines.append("(")
+        lines.extend(_probe_body(targets, iface, dut))
+        lines.append(f") > {tmp} 2>/dev/null &")
+    if tmp_paths:
+        lines.append("wait")
+        # Interface order is preserved: concatenate the files in client order.
+        lines.append("cat " + " ".join(tmp_paths) + " 2>/dev/null")
+        lines.append("rm -f " + " ".join(tmp_paths))
     lines.append(f"echo {shlex.quote('##NETDEV')}")
     lines.append("cat /proc/net/dev")
     return "\n".join(lines)
@@ -273,17 +312,19 @@ def probe_device(
     """
     try:
         cmd = build_batch_command(targets, clients)
-        # Worst case per client: two 1 s pings plus the optional probes, which
-        # the script itself bounds (``timeout DNS_TIMEOUT_S nslookup`` and
-        # ``curl --max-time HTTP_TIMEOUT_S``). A fixed 15 s timeout would turn
-        # a large, all-unreachable batch into {} and lose the per-client
-        # loss == 1.0 readings.
+        # All clients are probed concurrently inside the batch, so the wall
+        # clock worst case is ONE client's budget (two 1 s pings plus the
+        # optional probes, which the script bounds with ``timeout DNS_TIMEOUT_S
+        # nslookup`` and ``curl --max-time HTTP_TIMEOUT_S``) plus fixed SSH and
+        # file-gathering overhead — not clients × per-client. A timeout that
+        # scaled with the client count would turn a large unreachable batch
+        # into {} and lose every per-client loss == 1.0 reading.
         per_client = (
             2.0
             + (float(DNS_TIMEOUT_S) if targets.dns else 0.0)
             + (float(HTTP_TIMEOUT_S) if targets.http_url else 0.0)
         )
-        timeout = int(max(15.0, per_client * len(clients) + 10.0))
+        timeout = int(max(15.0, per_client + 10.0))
         result = ssh_exec(host, username, cmd, timeout=timeout)
         text = result.stdout or ""
         sections, netdev_text = _split_sections(text)

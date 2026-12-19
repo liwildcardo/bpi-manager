@@ -343,6 +343,10 @@ class FleetManager:
     def connect_device(self, device_id: str) -> Job:
         rec = self.get(device_id)
         with self._lock:
+            if device_id in self._removing:
+                # A removal is waiting on an in-flight connect / cleaning up:
+                # a new connect now could outlive the removal as an orphan.
+                raise FleetError(i18n.tr("device_removing", self.language, id=device_id))
             self._manual_off.discard(device_id)  # an explicit connect re-enables the lifeline
         session = self.session(device_id)
         password = self.store.password_of(rec)
@@ -642,12 +646,22 @@ class FleetManager:
         return self._sampler
 
     def attach_monitor(self, store: MonitorStore, sampler: MonitorSampler) -> None:
-        """Attach the monitor components and apply the persisted config to the sampler."""
+        """Attach the monitor components and apply the persisted config to the sampler.
+
+        Also wires the store as the event bus's ``log`` sink, so every log line
+        emitted from this point on is persisted to the ``events`` table for
+        exports that must survive a restart (the in-memory ring stays for SSE
+        replay). EventBus ignores a failing sink, so a broken store can never
+        break device work.
+        """
         with self._lock:
             self._monitor_store = store
             self._sampler = sampler
         if store is None or sampler is None:
             return
+        set_log_sink = getattr(self.events, "set_log_sink", None)
+        if callable(set_log_sink):
+            set_log_sink(store.insert_event)
         try:
             raw = store.get_meta(MONITOR_CONFIG_KEY, "")
         except Exception:  # noqa: BLE001 - a broken meta read must not block startup

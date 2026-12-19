@@ -4,6 +4,8 @@ Storage lives on the controlling PC (stdlib ``sqlite3``)::
 
     samples      original per-client rows, kept for 7 days (default 5 s cadence)
     samples_1m   60 s rollups, kept for 30 days
+    events       persisted ``log`` events (ts, device_id, level, text), for
+                 event-log exports that must survive restarts
     meta         key/value settings (e.g. the ``monitor_config`` JSON)
 
 Design notes
@@ -24,6 +26,13 @@ Design notes
 * ``MonitorSampler.run`` prunes retention at startup and then at most once per
   hour (``prune_interval_s``), so the 7/30-day retention is enforced without a
   separate scheduler thread.
+* ``events`` rows are written by :meth:`MonitorStore.insert_event`, wired as
+  the :class:`~bpi_vif_manager.webapp.events.EventBus` ``log_sink`` when the
+  monitor is attached. The in-memory 500-entry ring remains for SSE replay.
+* Sampling probes one device per worker (at most ``SAMPLER_MAX_WORKERS``
+  devices concurrently) and each device's clients are probed in parallel by
+  the remote batch script; the run loop schedules the next round from the
+  round start (``max(0, interval_s - elapsed)``).
 """
 
 from __future__ import annotations
@@ -32,7 +41,8 @@ import math
 import sqlite3
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -74,6 +84,11 @@ ROLLUP_RETENTION_S = 30 * 86400.0
 ROLLUP_BUCKET_S = 60.0
 DEFAULT_BUCKET_S = 5.0
 DEFAULT_PRUNE_INTERVAL_S = 3600.0
+# At most this many devices are sampled concurrently in one round.
+SAMPLER_MAX_WORKERS = 4
+# Rows fetched per chunk while streaming an export (a private read-only
+# connection is used so a long export never blocks the sampler's writes).
+EXPORT_CHUNK_SIZE = 500
 # Upper bound for one Event.wait() slice: long intervals are waited in chunks
 # because Event.wait() raises OverflowError past the platform time limit.
 _WAIT_SLICE_S = 3600.0
@@ -210,10 +225,9 @@ _QUERY_1M_SQL = (
     'MAX("rx_bytes") AS "rx_bytes", '
     'MAX("tx_bytes") AS "tx_bytes" '
     "FROM samples_1m "
-    'WHERE "device_id" IN ({placeholders}) AND "ts" >= ? AND "ts" <= ? '
+    'WHERE "device_id" IN ({placeholders}) AND "ts" >= ? AND "ts" <= ? {client_filter} '
     'GROUP BY CAST(samples_1m."ts" / ? AS INTEGER), "device_id", "client_type", "index"'
 )
-
 
 def _db_row(row: dict) -> tuple:
     """Coerce one sampler row dict into a tuple in SAMPLE_COLUMNS order."""
@@ -266,8 +280,36 @@ def _as_int(value: Any, default: int = 0) -> int:
         return default
 
 
+def _event_row(event: Any) -> tuple[float, str, str, str] | None:
+    """Normalize one ``log`` event dict into the ``events`` table tuple.
+
+    Returns ``None`` when the event has no usable finite numeric timestamp
+    (those events cannot be selected by a time range anyway).
+    """
+    if not isinstance(event, dict):
+        return None
+    raw_ts = event.get("ts")
+    if raw_ts is None or isinstance(raw_ts, bool):
+        return None
+    try:
+        ts = float(raw_ts)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(ts):
+        return None
+    return (
+        ts,
+        "" if event.get("device_id") is None else str(event.get("device_id")),
+        "" if event.get("level") is None else str(event.get("level")),
+        "" if event.get("text") is None else str(event.get("text")),
+    )
+
+
 class MonitorStore:
-    """SQLite persistence for monitor samples (``samples``/``samples_1m``/``meta``)."""
+    """SQLite persistence for monitor samples and log events.
+
+    Tables: ``samples``, ``samples_1m``, ``events`` and ``meta``.
+    """
 
     def __init__(self, path: Path | None = None) -> None:
         if path is None:
@@ -280,9 +322,10 @@ class MonitorStore:
         self._conn.execute("PRAGMA journal_mode=WAL")
         self._conn.execute("PRAGMA synchronous=NORMAL")
         self._conn.execute("PRAGMA busy_timeout=5000")
-        self._create_schema()
+        self.ensure_schema()
 
-    def _create_schema(self) -> None:
+    def ensure_schema(self) -> None:
+        """Create missing tables/indexes (safe on existing databases)."""
         with self._lock, self._conn:
             self._conn.execute(f"CREATE TABLE IF NOT EXISTS samples ({_COLUMNS_DDL})")
             self._conn.execute(
@@ -293,11 +336,21 @@ class MonitorStore:
                 "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)"
             )
             self._conn.execute(
+                'CREATE TABLE IF NOT EXISTS events ("ts" REAL NOT NULL, '
+                '"device_id" TEXT NOT NULL DEFAULT \'\', '
+                '"level" TEXT NOT NULL DEFAULT \'\', '
+                '"text" TEXT NOT NULL DEFAULT \'\')'
+            )
+            self._conn.execute(
                 'CREATE INDEX IF NOT EXISTS idx_samples_dev_ts ON samples ("device_id", "ts")'
             )
             self._conn.execute('CREATE INDEX IF NOT EXISTS idx_samples_ts ON samples ("ts")')
             self._conn.execute(
                 'CREATE INDEX IF NOT EXISTS idx_samples_1m_dev_ts ON samples_1m ("device_id", "ts")'
+            )
+            self._conn.execute('CREATE INDEX IF NOT EXISTS idx_events_ts ON events ("ts")')
+            self._conn.execute(
+                'CREATE INDEX IF NOT EXISTS idx_events_dev_ts ON events ("device_id", "ts")'
             )
 
     def close(self) -> None:
@@ -343,9 +396,69 @@ class MonitorStore:
             self._conn.execute('DELETE FROM samples_1m WHERE "ts" < ?', (rollup_cutoff,))
         return {"raw_deleted": int(deleted)}
 
+    def insert_event(self, event: Any) -> bool:
+        """Persist one ``log`` event (ts, device_id, level, text).
+
+        Wired as the :class:`~bpi_vif_manager.webapp.events.EventBus` log sink,
+        so every emitted log line survives a restart. Events without a finite
+        numeric timestamp are ignored (they cannot be selected by range).
+        Returns True when a row was written.
+        """
+        row = _event_row(event)
+        if row is None:
+            return False
+        with self._lock, self._conn:
+            self._conn.execute(
+                'INSERT INTO events ("ts", "device_id", "level", "text") VALUES (?, ?, ?, ?)',
+                row,
+            )
+        return True
+
     # ------------------------------------------------------------------
     # Reads
     # ------------------------------------------------------------------
+
+    @staticmethod
+    def _query_sql_params(
+        ids: list[str],
+        start: float,
+        end: float,
+        bucket: float,
+        *,
+        client_type: str | None,
+        limit: int | None,
+    ) -> tuple[str, tuple[Any, ...]]:
+        """Build the samples SELECT for ``bucket`` (rollup vs raw) + filters.
+
+        ``limit`` selects the most recent N rows: the SQL orders descending and
+        the caller re-sorts ascending. ``client_type`` is pushed into SQL so a
+        filtered export never materialises the other client type.
+        """
+        placeholders = ", ".join("?" for _ in ids)
+        params: list[Any] = []
+        if bucket >= ROLLUP_BUCKET_S:
+            client_filter = 'AND "client_type" = ?' if client_type else ""
+            sql = _QUERY_1M_SQL.format(placeholders=placeholders, client_filter=client_filter)
+            params.extend((bucket, bucket, *ids, float(start), float(end)))
+            if client_type:
+                params.append(client_type)
+            params.append(bucket)
+        else:
+            sql = (
+                f"SELECT {_COLS_SQL} FROM samples "
+                f'WHERE "device_id" IN ({placeholders}) AND "ts" >= ? AND "ts" <= ?'
+            )
+            params.extend((*ids, float(start), float(end)))
+            if client_type:
+                sql += ' AND "client_type" = ?'
+                params.append(client_type)
+        direction = "DESC" if limit is not None else "ASC"
+        columns = ('"ts"', '"device_id"', '"client_type"', '"index"')
+        sql += " ORDER BY " + ", ".join(f"{column} {direction}" for column in columns)
+        if limit is not None:
+            sql += " LIMIT ?"
+            params.append(int(limit))
+        return sql, tuple(params)
 
     def query(
         self,
@@ -353,12 +466,18 @@ class MonitorStore:
         start: float,
         end: float,
         bucket_s: float = 5.0,
+        *,
+        limit: int | None = None,
+        client_type: str | None = None,
     ) -> list[dict]:
         """Return rows for ``device_ids`` within ``[start, end]``.
 
         ``bucket_s >= 60`` reads the 1-minute rollup table (further grouped by
         ``bucket_s``); anything smaller reads the raw 5 s table. Rows are
-        ordered by ``ts, device_id, client_type, index``.
+        ordered by ``ts, device_id, client_type, index``. ``client_type``
+        (``"wired"``/``"wireless"``) filters in SQL; ``limit`` keeps only the
+        most recent N rows (returned in ascending order), so the API can cap
+        oversized result sets without materialising them first.
         """
         ids = list(dict.fromkeys(str(device_id) for device_id in device_ids))
         if not ids:
@@ -366,21 +485,111 @@ class MonitorStore:
         bucket = float(bucket_s)
         if bucket <= 0:
             bucket = DEFAULT_BUCKET_S
-        placeholders = ", ".join("?" for _ in ids)
+        if limit is not None:
+            limit = int(limit)
+            if limit <= 0:
+                return []
+        sql, params = self._query_sql_params(
+            ids,
+            float(start),
+            float(end),
+            bucket,
+            client_type=client_type,
+            limit=limit,
+        )
         with self._lock:
-            if bucket >= ROLLUP_BUCKET_S:
-                sql = _QUERY_1M_SQL.format(placeholders=placeholders)
-                params: tuple = (bucket, bucket, *ids, float(start), float(end), bucket)
-            else:
-                sql = (
-                    f"SELECT {_COLS_SQL} FROM samples "
-                    f'WHERE "device_id" IN ({placeholders}) AND "ts" >= ? AND "ts" <= ?'
-                )
-                params = (*ids, float(start), float(end))
             fetched = self._conn.execute(sql, params).fetchall()
         rows = [_row_to_dict(tuple(values)) for values in fetched]
         rows.sort(key=lambda row: (row["ts"], row["device_id"], row["client_type"], row["index"]))
         return rows
+
+    def iter_query(
+        self,
+        device_ids: list[str],
+        start: float,
+        end: float,
+        bucket_s: float = 5.0,
+        *,
+        client_type: str | None = None,
+        chunk_size: int | None = None,
+    ) -> Iterator[dict]:
+        """Stream rows for ``device_ids`` within ``[start, end]`` in chunks.
+
+        Same selection/order as :meth:`query`, but the cursor is read on a
+        dedicated read-only connection (WAL) and fetched with ``fetchmany`` so
+        a long export neither holds the store lock nor blocks sampler writes,
+        and never materialises the whole range in Python memory.
+        """
+        ids = list(dict.fromkeys(str(device_id) for device_id in device_ids))
+        if not ids:
+            return
+        bucket = float(bucket_s)
+        if bucket <= 0:
+            bucket = DEFAULT_BUCKET_S
+        sql, params = self._query_sql_params(
+            ids,
+            float(start),
+            float(end),
+            bucket,
+            client_type=client_type,
+            limit=None,
+        )
+        chunk = EXPORT_CHUNK_SIZE if chunk_size is None else max(1, int(chunk_size))
+        conn = sqlite3.connect(str(self.path), timeout=10.0, check_same_thread=False)
+        try:
+            conn.execute("PRAGMA busy_timeout=5000")
+            cursor = conn.execute(sql, params)
+            while True:
+                batch = cursor.fetchmany(chunk)
+                if not batch:
+                    break
+                for values in batch:
+                    yield _row_to_dict(tuple(values))
+        finally:
+            conn.close()
+
+    def iter_events(
+        self,
+        device_ids: list[str],
+        start: float,
+        end: float,
+        *,
+        chunk_size: int | None = None,
+    ) -> Iterator[dict]:
+        """Stream persisted log events for ``device_ids`` within ``[start, end]``.
+
+        Ordered by ``(ts, insertion order)``; uses a dedicated read-only
+        connection + ``fetchmany`` like :meth:`iter_query`.
+        """
+        ids = list(dict.fromkeys(str(device_id) for device_id in device_ids))
+        if not ids:
+            return
+        placeholders = ", ".join("?" for _ in ids)
+        sql = (
+            'SELECT "ts", "device_id", "level", "text" FROM events '
+            f'WHERE "device_id" IN ({placeholders}) AND "ts" >= ? AND "ts" <= ? '
+            'ORDER BY "ts", rowid'
+        )
+        params = (*ids, float(start), float(end))
+        chunk = EXPORT_CHUNK_SIZE if chunk_size is None else max(1, int(chunk_size))
+        conn = sqlite3.connect(str(self.path), timeout=10.0, check_same_thread=False)
+        try:
+            conn.execute("PRAGMA busy_timeout=5000")
+            cursor = conn.execute(sql, params)
+            while True:
+                batch = cursor.fetchmany(chunk)
+                if not batch:
+                    break
+                for ts, device_id, level, text in batch:
+                    yield {
+                        "type": "log",
+                        "ts": float(ts),
+                        "device_id": str(device_id),
+                        "level": str(level),
+                        "text": str(text),
+                    }
+        finally:
+            conn.close()
 
     def get_meta(self, key: str, default: str = "") -> str:
         with self._lock:
@@ -430,6 +639,9 @@ class MonitorSampler(threading.Thread):
         # Last successful byte counters per (device_id, client_type, index) so
         # rx_bps/tx_bps can be derived without persisting sampler state.
         self._prev_bytes: dict[tuple[str, str, int], tuple[float, int, int]] = {}
+        # Device workers run concurrently; each (device_id, client_type, index)
+        # key is owned by one device's worker but guard the map anyway.
+        self._rates_lock = threading.Lock()
 
     # ------------------------------------------------------------------
     # Lifecycle
@@ -467,6 +679,9 @@ class MonitorSampler(threading.Thread):
 
     def run(self) -> None:
         while not self._stopped.is_set():
+            # Schedule from the round start: a slow round must not push the
+            # next round out by a full interval on top of its own duration.
+            round_started = time.monotonic()
             try:
                 self.maybe_prune()
             except Exception:  # noqa: BLE001 - housekeeping must never kill the sampler
@@ -477,12 +692,17 @@ class MonitorSampler(threading.Thread):
                 pass
             if self._stopped.is_set():
                 break
-            self._wait_next_round()
+            self._wait_next_round(round_started)
             self._wake.clear()
 
-    def _wait_next_round(self) -> None:
-        """Wait for the next round, a wake()/stop(), or one bounded slice.
+    def _wait_next_round(self, round_started: float | None = None) -> None:
+        """Wait until ``round_started + interval_s`` (or a wake()/stop()).
 
+        ``round_started`` is the monotonic time the current round began; the
+        wait is the remaining part of the interval only (``max(0, interval -
+        elapsed)``), so the effective cadence stays ``interval_s`` when a round
+        is fast and is bounded by the round duration when a round overruns.
+        Omitted, the wait is measured from now.
         The config API accepts any finite ``interval_s``, while
         ``threading.Event.wait`` raises ``OverflowError`` for timeouts past the
         platform limit; waiting in slices honours the full interval safely.
@@ -493,7 +713,8 @@ class MonitorSampler(threading.Thread):
             interval = 5.0
         if not math.isfinite(interval) or interval < 0:
             interval = 5.0
-        deadline = time.monotonic() + interval
+        base = time.monotonic() if round_started is None else float(round_started)
+        deadline = base + interval
         while not self._stopped.is_set():
             remaining = deadline - time.monotonic()
             if remaining <= 0:
@@ -508,8 +729,7 @@ class MonitorSampler(threading.Thread):
     def sample_once(self, now: float | None = None) -> list[dict]:
         """Sample every connected in-scope session once; return the written rows."""
         ts = time.time() if now is None else float(now)
-        rows: list[dict] = []
-        per_device: dict[str, list[dict]] = {}
+        targets: list[tuple[str, Any]] = []
         for device_id in list(self.fleet.scope()):
             try:
                 session = self.fleet.session(device_id)
@@ -517,10 +737,31 @@ class MonitorSampler(threading.Thread):
                 continue
             if getattr(session, "manager", None) is None:
                 continue  # only connected sessions are sampled
+            targets.append((device_id, session))
+        if not targets:
+            return []
+
+        def build(item: tuple[str, Any]) -> tuple[str, list[dict]]:
+            device_id, session = item
             try:
-                session_rows = self._build_rows(device_id, session, ts)
+                return device_id, self._build_rows(device_id, session, ts)
             except Exception:  # noqa: BLE001 - one bad session must not starve the rest
-                continue
+                return device_id, []
+
+        # Bound device concurrency: at most SAMPLER_MAX_WORKERS probe SSH
+        # batches in flight; results still land in scope order.
+        workers = min(SAMPLER_MAX_WORKERS, len(targets))
+        if workers <= 1:
+            results = [build(item) for item in targets]
+        else:
+            with ThreadPoolExecutor(
+                max_workers=workers, thread_name_prefix="fleet-sampler"
+            ) as pool:
+                results = list(pool.map(build, targets))
+
+        rows: list[dict] = []
+        per_device: dict[str, list[dict]] = {}
+        for device_id, session_rows in results:
             if not session_rows:
                 continue
             per_device[device_id] = session_rows
@@ -547,12 +788,26 @@ class MonitorSampler(threading.Thread):
         username = str(getattr(session, "username", "") or "")
 
         netdevs: dict = {}
+        vif_bindings: dict = {}
         manager = getattr(session, "manager", None)
         if manager is not None:
             try:
                 netdevs = manager.get_vif_netdevs() or {}
             except Exception:  # noqa: BLE001 - missing netdev => iface ""
                 netdevs = {}
+            try:
+                # Resolved once per session per sample (never per client): the
+                # DUT is the client's gateway, not the AP's BSSID MAC.
+                vif_bindings = manager.get_vif_bindings() or {}
+            except Exception:  # noqa: BLE001 - missing bindings => no DUT target
+                vif_bindings = {}
+        wired_bindings: dict = {}
+        wired_manager = getattr(session, "wired_manager", None)
+        if wired_manager is not None:
+            try:
+                wired_bindings = wired_manager.get_client_bindings() or {}
+            except Exception:  # noqa: BLE001 - missing bindings => host fallback
+                wired_bindings = {}
         try:
             vif_statuses = list(session.cached_vif_statuses() or [])
         except Exception:  # noqa: BLE001
@@ -561,6 +816,14 @@ class MonitorSampler(threading.Thread):
             wired_statuses = list(session.cached_wired_statuses() or [])
         except Exception:  # noqa: BLE001
             wired_statuses = []
+
+        def gateway_of(bindings: dict, index: int) -> str:
+            binding = bindings.get(index)
+            if not isinstance(binding, dict):
+                binding = bindings.get(str(index))
+            if not isinstance(binding, dict):
+                return ""
+            return str(binding.get("gateway", "") or "").strip()
 
         targets = self.targets
         entries: list[dict] = []
@@ -572,8 +835,10 @@ class MonitorSampler(threading.Thread):
                     "client_type": "wireless",
                     "index": index,
                     "iface": iface,
-                    # DUT/AP defaults to the client's BSSID for wireless links.
-                    "dut": targets.dut or str(status.get("bssid", "") or ""),
+                    # Spec §5.6: the DUT is the client's gateway (the AP it
+                    # associates to). ``bssid`` is the AP's MAC address and
+                    # cannot be pinged, so it must never be the probe target.
+                    "dut": targets.dut or gateway_of(vif_bindings, index),
                     "status": status,
                 }
             )
@@ -584,17 +849,24 @@ class MonitorSampler(threading.Thread):
                     "client_type": "wired",
                     "index": index,
                     "iface": f"wcl{index}",
-                    # Wired clients have no AP BSSID: the device host is the DUT.
-                    "dut": targets.dut or host,
+                    # Wired clients have no AP: the DUT is their gateway, with
+                    # the device host as fallback when no binding is known yet.
+                    "dut": targets.dut or gateway_of(wired_bindings, index) or host,
                     "status": status,
                 }
             )
 
+        # A client without a resolved DUT is kept: only its DUT probe is
+        # skipped (empty target => no ping -I DUT line), while WAN/DNS/HTTP
+        # probes still run for it. A client with no netdev at all cannot run
+        # any interface-bound probe and is recorded with probe fields None.
         clients: list[tuple[str, str]] = []
         seen: set[tuple[str, str]] = set()
         for entry in entries:
+            if not entry["iface"]:
+                continue
             pair = (entry["iface"], entry["dut"])
-            if pair[0] and pair[1] and pair not in seen:
+            if pair not in seen:
                 seen.add(pair)
                 clients.append(pair)
 
@@ -658,12 +930,13 @@ class MonitorSampler(threading.Thread):
         except (TypeError, ValueError):
             return
         key = (row["device_id"], entry["client_type"], entry["index"])
-        previous = self._prev_bytes.get(key)
-        if previous is not None:
-            prev_ts, prev_rx, prev_tx = previous
-            elapsed = ts - prev_ts
-            # Counters reset when an interface is recreated: no bogus negative rate.
-            if elapsed > 0 and rx_bytes >= prev_rx and tx_bytes >= prev_tx:
-                row["rx_bps"] = (rx_bytes - prev_rx) / elapsed
-                row["tx_bps"] = (tx_bytes - prev_tx) / elapsed
-        self._prev_bytes[key] = (ts, rx_bytes, tx_bytes)
+        with self._rates_lock:
+            previous = self._prev_bytes.get(key)
+            if previous is not None:
+                prev_ts, prev_rx, prev_tx = previous
+                elapsed = ts - prev_ts
+                # Counters reset when an interface is recreated: no bogus negative rate.
+                if elapsed > 0 and rx_bytes >= prev_rx and tx_bytes >= prev_tx:
+                    row["rx_bps"] = (rx_bytes - prev_rx) / elapsed
+                    row["tx_bps"] = (tx_bytes - prev_tx) / elapsed
+            self._prev_bytes[key] = (ts, rx_bytes, tx_bytes)

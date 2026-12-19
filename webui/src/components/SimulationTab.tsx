@@ -31,7 +31,7 @@
  * that type's last run result/progress without mixing wired and wireless rows.
  */
 
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   App as AntdApp,
   Button,
@@ -47,6 +47,7 @@ import {
   apiDeleteSimulationRow,
   apiFleetSimStart,
   apiFleetSimStop,
+  apiGetSimulationStatus,
   type FanoutDeviceResult,
   type FanoutResult,
   type FleetSimDeviceResult,
@@ -259,6 +260,11 @@ export default function SimulationTab({ onNavigate }: SimulationTabProps): JSX.E
   const [busy, setBusy] = useState<'start' | 'stop' | null>(null);
   const [progress, setProgress] = useState<SimProgressMap>({});
   const [runResults, setRunResults] = useState<RunResult<unknown>[] | null>(null);
+  // Hydration guards: the scope token invalidates in-flight status GETs on a
+  // scope change/unmount; the per-(device,type) SSE version drops a GET
+  // response that lost the race to a newer live `sim-progress` push.
+  const scopeTokenRef = useRef(0);
+  const sseVersionRef = useRef<Record<string, number>>({});
 
   // ── SSE: per-device, per-client-type simulation progress ──
   useEffect(() => {
@@ -267,6 +273,8 @@ export default function SimulationTab({ onNavigate }: SimulationTabProps): JSX.E
       if (!deviceId) return;
       const type = event.client_type;
       const rows = Array.isArray(event.rows) ? event.rows : [];
+      const key = `${deviceId}\u0001${type}`;
+      sseVersionRef.current[key] = (sseVersionRef.current[key] ?? 0) + 1;
       setProgress((prev) => ({
         ...prev,
         [deviceId]: {
@@ -276,6 +284,50 @@ export default function SimulationTab({ onNavigate }: SimulationTabProps): JSX.E
       }));
     });
   }, []);
+
+  // ── Hydrate progress from the backend on mount / scope change ──
+  // The backend keeps the current run's rows, so leaving and re-entering the
+  // page (or a run started from the top bar while this page was unmounted)
+  // must not lose client rows or turn a completed run back into "已启动".
+  // Both client types are fetched per scoped device: that covers the form's
+  // active type as well as a top-bar `lastSimConfig` run of the other type.
+  // SSE stays authoritative: a push that arrives after a request started
+  // bumps the version and discards the older snapshot.
+  useEffect(() => {
+    const token = (scopeTokenRef.current += 1);
+    if (scopedIds.length === 0) return;
+    const types: SimClientType[] = ['wired', 'wireless'];
+    for (const deviceId of scopedIds) {
+      for (const type of types) {
+        const key = `${deviceId}\u0001${type}`;
+        const sseVersion = sseVersionRef.current[key] ?? 0;
+        void apiGetSimulationStatus(deviceId, type)
+          .then((status) => {
+            if (scopeTokenRef.current !== token) return; // scope changed / unmounted
+            if ((sseVersionRef.current[key] ?? 0) !== sseVersion) return; // SSE won
+            const rows = Array.isArray(status?.rows) ? status.rows : [];
+            setProgress((prev) => ({
+              ...prev,
+              [deviceId]: {
+                ...prev[deviceId],
+                [type]: { running: Boolean(status?.running), rows },
+              },
+            }));
+          })
+          .catch(() => {
+            /* best effort: an offline/removed device keeps its SSE/last-known
+               rows and never breaks the page */
+          });
+      }
+    }
+    return () => {
+      // Invalidate in-flight hydration when the scope changes or we unmount.
+      scopeTokenRef.current += 1;
+    };
+    // `scopedIds` is fully described by `scopeKey`; the array identity changes
+    // every render, so the effect keys on the stable joined key instead.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [scopeKey]);
 
   // A scope change invalidates the previous action's per-device summary (the
   // table keeps showing the last start result/progress of devices still in
@@ -366,13 +418,40 @@ export default function SimulationTab({ onNavigate }: SimulationTabProps): JSX.E
       const results = runResultsFrom(perDevice);
       const ok = results.filter((r) => r.ok).length;
       const failed = results.length - ok;
+      // "Started" means at least one client actually got started/queued on
+      // that device: a successful fan-out entry with zero eligible clients is
+      // NOT a started simulation and must be surfaced as skipped instead.
+      let startedDevices = 0;
+      let skippedClients = 0;
+      for (const entry of Object.values(perDevice)) {
+        if (entry.state !== 'done' || !entry.result) continue;
+        const started = toCount(entry.result.started);
+        const queued = toCount(entry.result.queued);
+        if (started + queued > 0) startedDevices += 1;
+        skippedClients += toCount(entry.result.skipped);
+      }
       // Only remember a config that actually started on at least one device
       // (a job-level result with no per-device detail at all is treated as
       // accepted by the fleet). The top bar replays this config later.
-      if (fanout === null || ok > 0) setLastSimConfig(cfg);
-      if (failed > 0) message.warning(t('run_partial_toast', { ok, failed }));
-      else if (ok > 0) message.success(t('sim_started_ok', { devices: ok }));
-      else message.warning(t('top_sim_no_scope'));
+      if (fanout === null || startedDevices > 0) setLastSimConfig(cfg);
+      if (failed > 0) {
+        message.warning(t('run_partial_toast', { ok, failed }));
+      } else if (startedDevices > 0) {
+        if (skippedClients > 0) {
+          message.success(
+            t('sim_started_ok_skipped', {
+              devices: startedDevices,
+              skipped: skippedClients,
+            })
+          );
+        } else {
+          message.success(t('sim_started_ok', { devices: startedDevices }));
+        }
+      } else if (ok > 0 || skippedClients > 0) {
+        message.warning(t('sim_nothing_started', { skipped: skippedClients }));
+      } else {
+        message.warning(t('top_sim_no_scope'));
+      }
     } catch (e) {
       message.error(t('sim_start_failed', { error: runErrorText(e) }), 6);
     } finally {
@@ -616,21 +695,26 @@ export default function SimulationTab({ onNavigate }: SimulationTabProps): JSX.E
         title: t('sim_col_action'),
         key: 'action',
         width: 80,
-        render: (_value: unknown, row: SimClientRow) => (
-          <Button
-            type="link"
-            danger
-            size="small"
-            disabled={row.state === 'running' || row.state === 'queued'}
-            onClick={() => void onDeleteRow(row.deviceId, row.index)}
-            title={t('sim_delete_row_failed')}
-            data-action="sim-delete-row"
-            data-delete-device={row.deviceId}
-            data-delete-index={row.index}
-          >
-            {t('sim_delete_row')}
-          </Button>
-        ),
+        render: (_value: unknown, row: SimClientRow) => {
+          const active = row.state === 'running' || row.state === 'queued';
+          return (
+            <Button
+              type="link"
+              danger
+              size="small"
+              disabled={active}
+              onClick={() => void onDeleteRow(row.deviceId, row.index)}
+              // Explain only the disabled state; a finished row must not show
+              // the "only finished entries can be deleted" error as tooltip.
+              title={active ? t('sim_delete_row_failed') : undefined}
+              data-action="sim-delete-row"
+              data-delete-device={row.deviceId}
+              data-delete-index={row.index}
+            >
+              {t('sim_delete_row')}
+            </Button>
+          );
+        },
       },
     ],
     [t, onDeleteRow]

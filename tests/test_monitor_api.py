@@ -15,6 +15,7 @@ from dataclasses import asdict
 import pytest
 from fastapi.testclient import TestClient
 
+from bpi_vif_manager.webapp import app as app_module
 from bpi_vif_manager.webapp import i18n, launcher
 from bpi_vif_manager.webapp.app import create_app
 from bpi_vif_manager.webapp.devices import DeviceStore
@@ -351,9 +352,9 @@ def test_monitor_samples_unknown_device_ignored(api, monkeypatch):
     calls: list[tuple] = []
     real_query = api.monitor_store.query
 
-    def spy(device_ids, start, end, bucket_s=5.0):
-        calls.append((list(device_ids), start, end, bucket_s))
-        return real_query(device_ids, start, end, bucket_s)
+    def spy(device_ids, start, end, bucket_s=5.0, *, limit=None):
+        calls.append((list(device_ids), start, end, bucket_s, limit))
+        return real_query(device_ids, start, end, bucket_s, limit=limit)
 
     monkeypatch.setattr(api.monitor_store, "query", spy)
     body = api.client.get(
@@ -364,7 +365,9 @@ def test_monitor_samples_unknown_device_ignored(api, monkeypatch):
     assert [row["device_id"] for row in body["data"]] == [api.device_a]
     # Unknown/duplicate ids are dropped before the bounded store query: only
     # known ids, with explicit from/to/bucket, ever reach SQLite.
-    assert calls == [([api.device_a], t0 - 10.0, t0 + 10.0, 5.0)]
+    assert calls == [
+        ([api.device_a], t0 - 10.0, t0 + 10.0, 5.0, app_module.MONITOR_SAMPLES_MAX_ROWS)
+    ]
 
     # Unknown-only or empty `devices` never queries everything.
     calls.clear()
@@ -409,6 +412,41 @@ def test_monitor_samples_defaults_to_last_300_seconds(api):
     assert [row["ts"] for row in wider["data"]] == pytest.approx(
         [old_ts, recent_ts], abs=1e-6
     )
+
+
+def test_monitor_samples_caps_oversized_results(api, monkeypatch):
+    """The samples API keeps only the most recent N rows (bounded response)."""
+    monkeypatch.setattr(app_module, "MONITOR_SAMPLES_MAX_ROWS", 5)
+    t0 = time.time() - 100.0
+    api.monitor_store.insert(
+        [
+            _sample(api.device_a, t0 + i * 5.0, index=i, iface=f"phy1-sta{i}")
+            for i in range(12)
+        ]
+    )
+    base = (
+        f"/api/monitor/samples?devices={api.device_a}"
+        f"&from={t0 - 60.0}&to={t0 + 200.0}&bucket=5"
+    )
+
+    body = api.client.get(base).json()
+    assert body["ok"] is True
+    rows = body["data"]
+    assert len(rows) == 5
+    # Most recent rows are kept, returned in ascending time order.
+    assert [row["index"] for row in rows] == [7, 8, 9, 10, 11]
+    assert [row["ts"] for row in rows] == pytest.approx(
+        [t0 + i * 5.0 for i in (7, 8, 9, 10, 11)]
+    )
+
+    # An explicit limit may ask for fewer...
+    smaller = api.client.get(f"{base}&limit=3").json()
+    assert smaller["ok"] is True
+    assert [row["index"] for row in smaller["data"]] == [9, 10, 11]
+    # ...but can never exceed the server cap.
+    oversized = api.client.get(f"{base}&limit=9999").json()
+    assert oversized["ok"] is True
+    assert len(oversized["data"]) == 5
 
 
 # ---------------------------------------------------------------------------

@@ -13,6 +13,7 @@ import asyncio
 import math
 import threading
 import time
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any, Literal
 
@@ -21,7 +22,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from bpi_vif_manager.webapp import exporter, localfs
+from bpi_vif_manager.webapp import exporter, localfs, monitor
 from bpi_vif_manager.webapp.device_api import build_device_router, err, ok
 from bpi_vif_manager.webapp.devices import DeviceRecord
 from bpi_vif_manager.webapp.fleet import (
@@ -36,6 +37,11 @@ from bpi_vif_manager.webapp.single_instance import APP_ID
 
 MONITOR_DEFAULT_WINDOW_S = 300.0
 MONITOR_DEFAULT_BUCKET_S = 5.0
+# Upper bound for one ``GET /api/monitor/samples`` response (most recent rows
+# kept). Sized to hold the design point's 30-minute raw window (10 devices ×
+# 20 clients × 30 min / 5 s = 72,000 rows) with headroom, while a multi-day
+# raw query can never materialise tens of millions of rows.
+MONITOR_SAMPLES_MAX_ROWS = 100_000
 
 # ---------------------------------------------------------------------------
 # Request bodies (fleet-level routes)
@@ -135,6 +141,68 @@ def _device_view(fleet: FleetManager, rec: DeviceRecord) -> dict:
     }
 
 
+def _iter_export_rows(
+    store: Any,
+    device_ids: list[str],
+    start: float,
+    end: float,
+    client_type: str,
+    *,
+    now: float | None = None,
+) -> Iterator[dict]:
+    """Yield export rows oldest-first across the raw/rollup retention split.
+
+    Raw 5 s samples only exist for the last ``RAW_RETENTION_S`` (7 days); older
+    data lives in the 60 s ``samples_1m`` rollup up to 30 days. The recent part
+    is read raw to keep full 5 s resolution; the older part is read from the
+    rollup. The split point is the raw-retention floor, so a boundary minute is
+    never emitted twice with the same timestamp (rollup rows are kept only
+    below the floor, raw rows only at/above it).
+    """
+    current = time.time() if now is None else float(now)
+    raw_floor = current - monitor.RAW_RETENTION_S
+    filter_type = None if client_type == "all" else client_type
+    # Older part: 1-minute rollup (raw rows there have been pruned).
+    rollup_end = min(end, raw_floor)
+    if start < rollup_end:
+        for row in store.iter_query(
+            device_ids,
+            start,
+            rollup_end,
+            bucket_s=monitor.ROLLUP_BUCKET_S,
+            client_type=filter_type,
+            chunk_size=monitor.EXPORT_CHUNK_SIZE,
+        ):
+            if float(row.get("ts", 0.0)) < raw_floor:
+                yield row
+    # Recent part: raw 5 s samples for full resolution.
+    raw_start = max(start, raw_floor)
+    if raw_start <= end:
+        yield from store.iter_query(
+            device_ids,
+            raw_start,
+            end,
+            bucket_s=monitor.DEFAULT_BUCKET_S,
+            client_type=filter_type,
+            chunk_size=monitor.EXPORT_CHUNK_SIZE,
+        )
+
+
+def _history_events(
+    events: list[dict], scope: set[str], start: float, end: float
+) -> Iterator[dict]:
+    """In-memory log-history fallback for a fleet without a monitor store."""
+    for event in events:
+        if event.get("type") != "log" or event.get("device_id") not in scope:
+            continue
+        try:
+            ts = float(event.get("ts"))
+        except (TypeError, ValueError):
+            continue
+        if start <= ts <= end:
+            yield event
+
+
 def _export_samples(
     fleet: FleetManager,
     store: Any,
@@ -143,10 +211,12 @@ def _export_samples(
     end: float,
     client_type: str,
 ) -> dict:
-    """Build the sample CSV + summary CSV for one export; return the job result."""
-    rows = store.query(device_ids, start, end)
-    if client_type != "all":
-        rows = [row for row in rows if row.get("client_type") == client_type]
+    """Stream the sample CSV and accumulate the summary CSV for one export.
+
+    Rows are pulled in bounded chunks from SQLite and written straight to the
+    file; the per-client summary is folded in the same pass. Nothing keeps the
+    whole result set or the whole CSV string in memory.
+    """
     # Export-time name snapshot: device_id stays the stable key, while the
     # device_name column shows the device's CURRENT name rather than the name
     # that was stored with the sample when it was recorded. Look each name up
@@ -157,15 +227,27 @@ def _export_samples(
             names[device_id] = fleet.get(device_id).name
         except DeviceNotFound:
             continue  # removed since the request snapshot: keep the stored name
-    exported: list[dict] = []
-    for row in rows:
-        item = dict(row)
-        stored_name = item.get("device_name", "")
-        item["device_name"] = names.get(str(item.get("device_id", "")), stored_name)
-        exported.append(item)
-    path = exporter.export_to_file("samples", exporter.sample_csv(exported))
-    summary_path = exporter.export_summary(path, exporter.summary_csv(exported))
-    return {"path": str(path), "rows": len(exported), "summary_path": str(summary_path)}
+    summary = exporter.SummaryAccumulator()
+    path, handle = exporter.open_export_file("samples")
+    try:
+        with handle:
+            writer = exporter.SampleCsvWriter(handle)
+            for row in _iter_export_rows(store, device_ids, start, end, client_type):
+                item = dict(row)
+                stored_name = item.get("device_name", "")
+                item["device_name"] = names.get(str(item.get("device_id", "")), stored_name)
+                writer.write(item)
+                summary.add(item)
+            rows_written = writer.rows
+    except Exception:
+        # A failed write must not leave a truncated CSV that looks complete.
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    summary_path = exporter.export_summary(path, summary.csv())
+    return {"path": str(path), "rows": rows_written, "summary_path": str(summary_path)}
 
 
 def _export_events(
@@ -174,20 +256,33 @@ def _export_events(
     start: float,
     end: float,
 ) -> dict:
-    """Filter the log history to the export scope + range and write the events CSV."""
-    scope = set(device_ids)
-    selected: list[dict] = []
-    for event in fleet.events.history():
-        if event.get("type") != "log" or event.get("device_id") not in scope:
-            continue
+    """Stream persisted log events for the export scope + range to CSV.
+
+    Events are read from the monitor SQLite ``events`` table (survives
+    restarts and is not bounded by the 500-entry in-memory SSE ring). Only a
+    fleet without a monitor store falls back to the live history ring.
+    """
+    store = fleet.monitor_store
+    path, handle = exporter.open_export_file("events")
+    try:
+        with handle:
+            writer = exporter.EventCsvWriter(handle)
+            if store is not None:
+                for event in store.iter_events(
+                    device_ids, start, end, chunk_size=monitor.EXPORT_CHUNK_SIZE
+                ):
+                    writer.write(event)
+            else:
+                for event in _history_events(fleet.events.history(), set(device_ids), start, end):
+                    writer.write(event)
+            rows_written = writer.rows
+    except Exception:
         try:
-            ts = float(event.get("ts"))
-        except (TypeError, ValueError):
-            continue
-        if start <= ts <= end:
-            selected.append(event)
-    path = exporter.export_to_file("events", exporter.events_csv(selected))
-    return {"path": str(path), "rows": len(selected), "summary_path": None}
+            path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    return {"path": str(path), "rows": rows_written, "summary_path": None}
 
 
 def create_app(fleet: FleetManager) -> FastAPI:
@@ -294,6 +389,10 @@ def create_app(fleet: FleetManager) -> FastAPI:
 
     @app.post("/api/fleet/sim/start")
     def fleet_sim_start(body: FleetSimStartBody) -> JSONResponse:
+        # Snapshot the scope while handling the request (same rule as export):
+        # a scope change after acceptance must not alter this fan-out.
+        device_ids = fleet.scope()
+
         def _start() -> dict:
             job = fleet.fanout(
                 "fleet_sim_start",
@@ -303,6 +402,7 @@ def create_app(fleet: FleetManager) -> FastAPI:
                     ),
                     "started_at": time.time(),
                 },
+                device_ids=device_ids,
             )
             return {"job_id": job.id}
 
@@ -310,10 +410,13 @@ def create_app(fleet: FleetManager) -> FastAPI:
 
     @app.post("/api/fleet/sim/stop")
     def fleet_sim_stop(body: FleetSimStopBody) -> JSONResponse:
+        device_ids = fleet.scope()
+
         def _stop() -> dict:
             job = fleet.fanout(
                 "fleet_sim_stop",
                 lambda s: s.simulation_stop(body.client_type),
+                device_ids=device_ids,
             )
             return {"job_id": job.id}
 
@@ -351,6 +454,7 @@ def create_app(fleet: FleetManager) -> FastAPI:
         from_: float | None = Query(default=None, alias="from"),
         to: float | None = None,
         bucket: float = MONITOR_DEFAULT_BUCKET_S,
+        limit: int | None = None,
     ) -> JSONResponse:
         store = fleet.monitor_store
         if store is None:
@@ -370,8 +474,13 @@ def create_app(fleet: FleetManager) -> FastAPI:
         end = now if to is None else to
         if not (math.isfinite(start) and math.isfinite(end) and math.isfinite(bucket)):
             return err("from, to and bucket must be finite numbers", code="invalid_query")
+        # Bound the response: keep at most MONITOR_SAMPLES_MAX_ROWS most-recent
+        # rows (the store orders/limits in SQL, so huge ranges are never
+        # materialised). An explicit `limit` may ask for fewer, never more.
+        cap = MONITOR_SAMPLES_MAX_ROWS
+        effective_limit = cap if limit is None else max(1, min(int(limit), cap))
         try:
-            rows = store.query(requested, start, end, bucket)
+            rows = store.query(requested, start, end, bucket, limit=effective_limit)
         except Exception as e:  # noqa: BLE001
             return err(str(e) or e.__class__.__name__)
         return ok(rows)
@@ -399,7 +508,7 @@ def create_app(fleet: FleetManager) -> FastAPI:
         device_ids = fleet.scope()
         kind = body.kind
         client_type = body.client_type
-        store = fleet.monitor_store if kind == "samples" else None
+        store = fleet.monitor_store
         if kind == "samples" and store is None:
             return _monitor_unavailable()
 

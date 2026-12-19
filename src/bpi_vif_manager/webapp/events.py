@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import threading
+from collections.abc import Callable
 from typing import Any
 
 # Events are plain dicts: {"type": "log"|"job"|"state"|"vifs"|"wired"|
@@ -20,12 +21,23 @@ class EventBus:
     ``publish`` is thread-safe (may be called from job/poller threads) via
     ``call_soon_threadsafe``. SSE consumers therefore hold no threadpool
     threads, unlike a sync-generator stream.
+
+    ``log_sink`` (optional) receives every ``type == "log"`` event outside the
+    bus lock, so the monitor store can persist it to SQLite for exports. A
+    failing sink never blocks or breaks publishing: the in-memory ring and SSE
+    fan-out stay authoritative for the live UI.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, log_sink: Callable[[Event], None] | None = None) -> None:
         self._lock = threading.Lock()
         self._subs: list[tuple[asyncio.AbstractEventLoop, asyncio.Queue[Event]]] = []
         self._history: list[Event] = []
+        self._log_sink: Callable[[Event], None] | None = log_sink
+
+    def set_log_sink(self, sink: Callable[[Event], None] | None) -> None:
+        """Attach/replace the log-event persistence sink (None detaches)."""
+        with self._lock:
+            self._log_sink = sink
 
     def subscribe(self) -> asyncio.Queue[Event]:
         """Register a subscriber; must be called from a running event loop."""
@@ -45,12 +57,19 @@ class EventBus:
             return list(self._history)
 
     def publish(self, event: Event) -> None:
+        sink: Callable[[Event], None] | None = None
         with self._lock:
             subs = list(self._subs)
             if event.get("type") == "log":
                 self._history.append(event)
                 if len(self._history) > _HISTORY_LIMIT:
                     del self._history[: len(self._history) - _HISTORY_LIMIT]
+                sink = self._log_sink
+        if sink is not None:
+            try:
+                sink(event)
+            except Exception:  # noqa: BLE001 - persistence must never break device work
+                pass
         for loop, q in subs:
             try:
                 loop.call_soon_threadsafe(self._put, q, event)

@@ -663,6 +663,14 @@ export const translations: Translations = {
     en: 'Fleet simulation started on {devices} device(s).',
     zh: '已在 {devices} 台设备上启动全群仿真。',
   },
+  sim_started_ok_skipped: {
+    en: 'Fleet simulation started on {devices} device(s); {skipped} client(s) skipped.',
+    zh: '已在 {devices} 台设备上启动全群仿真；跳过 {skipped} 个客户端。',
+  },
+  sim_nothing_started: {
+    en: 'No clients were eligible to start ({skipped} skipped).',
+    zh: '没有可启动的客户端（跳过 {skipped} 个）。',
+  },
   sim_start_failed: {
     en: 'Fleet simulation start failed: {error}',
     zh: '全群仿真启动失败: {error}',
@@ -861,8 +869,8 @@ export const translations: Translations = {
   },
   mon_cfg_dut: { en: 'DUT target', zh: '目标 DUT' },
   mon_cfg_dut_placeholder: {
-    en: 'Empty = client gateway / BSSID',
-    zh: '留空 = 使用客户端网关 / BSSID',
+    en: "Empty = each client's gateway",
+    zh: '留空 = 使用各客户端网关',
   },
   mon_cfg_wan: { en: 'WAN target', zh: '公网目标' },
   mon_cfg_wan_placeholder: {
@@ -953,8 +961,8 @@ export const translations: Translations = {
   },
   logs_kind_events: { en: 'Event log', zh: '事件流水' },
   logs_kind_samples_hint: {
-    en: 'Writes one sample-detail CSV plus a sibling client-summary CSV.',
-    zh: '生成一份采样明细 CSV，并同时生成一份客户端汇总 CSV。',
+    en: 'Writes one sample-detail CSV plus a sibling client-summary CSV. The last 7 days keep 5-second raw resolution; older data is exported from the 1-minute rollup (kept up to 30 days).',
+    zh: '生成一份采样明细 CSV，并同时生成一份客户端汇总 CSV。最近 7 天保留 5 秒粒度原始采样，更早的数据使用 1 分钟降采样（最多保留 30 天）。',
   },
   logs_kind_events_hint: {
     en: 'Writes one CSV of log events recorded for the scoped devices.',

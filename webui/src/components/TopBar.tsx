@@ -23,9 +23,11 @@ import { on } from '../events';
 import {
   apiFleetSimStart,
   apiFleetSimStop,
+  apiGetJob,
   type FanoutDeviceResult,
   type FanoutResult,
   type FleetSimDeviceResult,
+  type JobInfo,
 } from '../fleet-api';
 import { useFleet } from '../fleet-context';
 import { runErrorText } from '../fleet-run';
@@ -82,6 +84,27 @@ function perDeviceFromResult(
   return perDevice;
 }
 
+/**
+ * Count devices on which at least one client actually started/queued (the
+ * per-device fan-out entry can be `done` with zero eligible clients), plus
+ * the skipped-client total for the toast.
+ */
+function startedDevicesFrom(
+  perDevice: Record<string, FanoutDeviceResult<FleetSimDeviceResult>> | null
+): { devices: number; skipped: number } | null {
+  if (!perDevice) return null;
+  let devices = 0;
+  let skipped = 0;
+  for (const entry of Object.values(perDevice)) {
+    if (!entry || entry.state !== 'done' || !entry.result) continue;
+    const started = Number.isFinite(entry.result.started) ? entry.result.started : 0;
+    const queued = Number.isFinite(entry.result.queued) ? entry.result.queued : 0;
+    if (started + queued > 0) devices += 1;
+    skipped += Number.isFinite(entry.result.skipped) ? (entry.result.skipped ?? 0) : 0;
+  }
+  return { devices, skipped };
+}
+
 export default function TopBar({ onNavigate }: TopBarProps): JSX.Element {
   const { t } = useI18n();
   const { message } = AntdApp.useApp();
@@ -93,6 +116,8 @@ export default function TopBar({ onNavigate }: TopBarProps): JSX.Element {
   // bar buttons and show their "in flight" label.
   const [remoteBusy, setRemoteBusy] = useState<'start' | 'stop' | null>(null);
   const remoteTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  // Id of the in-flight fleet sim job whose liveness the safety timer checks.
+  const remoteJobRef = useRef<string | null>(null);
   const busy = localBusy ?? remoteBusy;
 
   useEffect(() => {
@@ -101,35 +126,83 @@ export default function TopBar({ onNavigate }: TopBarProps): JSX.Element {
   }, []);
 
   // Aggregate progress from every fleet-simulation job (top bar or page).
-  // The timeout is a safety net for a missed terminal SSE frame: it only
-  // re-enables the buttons / clears the transient label, never the summary.
+  // The 120 s timeout is a safety net for a missed terminal SSE frame, but it
+  // must never blindly re-enable Start/Stop while a slow fan-out is still
+  // running: it reconciles through GET /api/jobs/{id} instead and only clears
+  // the busy state (and applies the summary) once the job is really terminal.
   useEffect(() => {
+    let disposed = false;
     const clearRemoteTimer = () => {
       if (remoteTimerRef.current !== null) {
         clearTimeout(remoteTimerRef.current);
         remoteTimerRef.current = null;
       }
     };
+    const applyTerminal = (
+      action: 'start' | 'stop',
+      state: JobInfo['state'],
+      result: unknown
+    ) => {
+      setRemoteBusy(null);
+      if (action === 'start') {
+        // A new run supersedes the previous run's summary.
+        setAgg(state === 'done' ? aggregateFromResult(result) : null);
+      } else if (action === 'stop' && state === 'done') {
+        // A stop supersedes the last start summary; nothing is "done" anymore.
+        setAgg(null);
+      }
+    };
+    const reconcile = async (jobId: string, action: 'start' | 'stop'): Promise<void> => {
+      if (disposed || remoteJobRef.current !== jobId) return;
+      try {
+        const job = await apiGetJob(jobId);
+        if (disposed || remoteJobRef.current !== jobId) return;
+        if (job.state === 'queued' || job.state === 'running') {
+          // Slow fan-out still running: keep the buttons disabled and re-check.
+          setRemoteBusy(action);
+          scheduleReconcile(jobId, action);
+          return;
+        }
+        remoteJobRef.current = null;
+        clearRemoteTimer();
+        applyTerminal(action, job.state, job.result);
+      } catch {
+        // The reconciliation request failed (transient): keep the busy state
+        // rather than re-enabling Start/Stop on a possibly running fan-out,
+        // and retry sooner than the full 120 s safety interval.
+        if (!disposed && remoteJobRef.current === jobId) {
+          scheduleReconcile(jobId, action, 15_000);
+        }
+      }
+    };
+    const scheduleReconcile = (
+      jobId: string,
+      action: 'start' | 'stop',
+      delay = 120_000
+    ) => {
+      clearRemoteTimer();
+      remoteTimerRef.current = setTimeout(() => {
+        void reconcile(jobId, action);
+      }, delay);
+    };
     const off = on('job', (event) => {
       if (event.kind !== 'fleet_sim_start' && event.kind !== 'fleet_sim_stop') return;
       const action = event.kind === 'fleet_sim_start' ? 'start' : 'stop';
       if (event.state === 'queued' || event.state === 'running') {
+        remoteJobRef.current = event.job_id;
         setRemoteBusy(action);
-        clearRemoteTimer();
-        remoteTimerRef.current = setTimeout(() => setRemoteBusy(null), 120_000);
+        scheduleReconcile(event.job_id, action);
         return;
       }
-      setRemoteBusy(null);
+      // Ignore a stale terminal frame from an older job while a newer one is
+      // the tracked in-flight job.
+      if (remoteJobRef.current !== null && remoteJobRef.current !== event.job_id) return;
+      remoteJobRef.current = null;
       clearRemoteTimer();
-      if (event.kind === 'fleet_sim_start') {
-        // A new run supersedes the previous run's summary.
-        setAgg(event.state === 'done' ? aggregateFromResult(event.result) : null);
-      } else if (event.kind === 'fleet_sim_stop' && event.state === 'done') {
-        // A stop supersedes the last start summary; nothing is "done" anymore.
-        setAgg(null);
-      }
+      applyTerminal(action, event.state, event.result);
     });
     return () => {
+      disposed = true;
       off();
       clearRemoteTimer();
     };
@@ -168,12 +241,23 @@ export default function TopBar({ onNavigate }: TopBarProps): JSX.Element {
       if (perDevice) setSimOutcomes(cfg.client_type, perDevice);
       const next = aggregateFromResult(job.result);
       setAgg(next);
+      const startedInfo = startedDevicesFrom(perDevice);
       if (!next || next.total === 0) {
         message.warning(t('top_sim_no_scope'));
       } else if (next.failed > 0) {
         message.warning(
           t('top_sim_start_done', { ok: next.ok, total: next.total, failed: next.failed }),
           6
+        );
+      } else if (startedInfo && startedInfo.devices === 0) {
+        // Fan-out succeeded but no client was eligible on any device.
+        message.warning(t('sim_nothing_started', { skipped: startedInfo.skipped }));
+      } else if (startedInfo && startedInfo.skipped > 0) {
+        message.success(
+          t('sim_started_ok_skipped', {
+            devices: startedInfo.devices,
+            skipped: startedInfo.skipped,
+          })
         );
       } else {
         message.success(t('top_sim_start_done_ok', { ok: next.ok }));

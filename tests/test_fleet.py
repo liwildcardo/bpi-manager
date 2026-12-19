@@ -1094,6 +1094,38 @@ def test_remove_device_allows_lan_change_without_residuals(monkeypatch, tmp_path
     assert store.get(a) is None and fleet.scope() == []
 
 
+def test_connect_device_refuses_while_device_is_being_removed(world):
+    """A connect arriving during removal must not start a new connect/cleanup race."""
+    fleet, fake_session = world.fleet, world.fake_a
+    fake_session.hold_connect = True
+    connect_job = fleet.connect_device(world.a)
+    assert connect_job.state == "running"
+
+    remove_job = fleet.remove_device(world.a)
+    assert wait_for(lambda: remove_job.state == "running", timeout=2.0)
+    deadline = time.time() + 2.0
+    while world.a not in fleet._removing and time.time() < deadline:
+        time.sleep(0.005)
+    assert world.a in fleet._removing
+
+    calls_before = fake_session.connect_calls
+    with pytest.raises(FleetError, match="being removed"):
+        fleet.connect_device(world.a)
+    # Refused before any connect job/session work: no second connect, manual-off
+    # state untouched, and the removal still owns the device.
+    assert fake_session.connect_calls == calls_before
+    assert world.a in fleet._removing
+    assert fleet._connect_jobs.get(world.a) is connect_job
+
+    # The original in-flight connect fails; the removal then completes directly.
+    connect_job.state = "error"
+    connect_job.error = {"message": "connect failed"}
+    wait_done(remove_job)
+    assert remove_job.state == "done" and remove_job.result == {"removed": world.a}
+    assert world.store.get(world.a) is None
+    assert world.a not in fleet.scope()
+
+
 # ---------------------------------------------------------------------------
 # Lifeline (spec §5.4): bounded reconnect with exponential backoff
 # ---------------------------------------------------------------------------

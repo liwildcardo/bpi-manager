@@ -138,7 +138,11 @@ def main(argv: list[str] | None = None) -> None:
         print(url)
         return
 
-    events = EventBus()
+    # Open the monitor store before the event bus so log events can be
+    # persisted from the first publish (attach_monitor below wires the same
+    # sink again; the bus ignores a failing sink).
+    monitor_store = MonitorStore()
+    events = EventBus(log_sink=monitor_store.insert_event)
     jobs = JobManager(events)
     store = DeviceStore()
     fleet = FleetManager(events, jobs, store)
@@ -146,7 +150,6 @@ def main(argv: list[str] | None = None) -> None:
     # Monitor: SQLite sample history + the background sampler. Attach before
     # serving so the monitor routes always see both; attach_monitor() applies
     # the persisted monitor config (if any) to the sampler.
-    monitor_store = MonitorStore()
     sampler = MonitorSampler(fleet, monitor_store)
     fleet.attach_monitor(monitor_store, sampler)
 

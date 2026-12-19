@@ -20,7 +20,12 @@ import pytest
 
 from bpi_vif_manager.webapp import probes
 from bpi_vif_manager.webapp.events import EventBus
-from bpi_vif_manager.webapp.monitor import SAMPLE_COLUMNS, MonitorSampler, MonitorStore
+from bpi_vif_manager.webapp.monitor import (
+    SAMPLE_COLUMNS,
+    SAMPLER_MAX_WORKERS,
+    MonitorSampler,
+    MonitorStore,
+)
 from bpi_vif_manager.webapp.probes import (
     ProbeTargets,
     build_batch_command,
@@ -80,11 +85,29 @@ class _FakeRecord:
 
 
 class _FakeVifManager:
-    def __init__(self, netdevs: dict[int, str]) -> None:
+    def __init__(
+        self, netdevs: dict[int, str], bindings: dict[int, dict] | None = None
+    ) -> None:
         self.netdevs = dict(netdevs)
+        self.bindings = {int(k): dict(v) for k, v in (bindings or {}).items()}
+        self.vif_bindings_calls = 0
 
     def get_vif_netdevs(self) -> dict[int, str]:
         return dict(self.netdevs)
+
+    def get_vif_bindings(self) -> dict[int, dict]:
+        self.vif_bindings_calls += 1
+        return {k: dict(v) for k, v in self.bindings.items()}
+
+
+class _FakeWiredManager:
+    def __init__(self, bindings: dict[int, dict] | None = None) -> None:
+        self.bindings = {int(k): dict(v) for k, v in (bindings or {}).items()}
+        self.client_bindings_calls = 0
+
+    def get_client_bindings(self) -> dict[int, dict]:
+        self.client_bindings_calls += 1
+        return {k: dict(v) for k, v in self.bindings.items()}
 
 
 class _FakeSession:
@@ -100,11 +123,16 @@ class _FakeSession:
         vif_statuses: list[dict] | None = None,
         wired_statuses: list[dict] | None = None,
         netdevs: dict[int, str] | None = None,
+        vif_bindings: dict[int, dict] | None = None,
+        wired_bindings: dict[int, dict] | None = None,
     ) -> None:
         self.device_id = device_id
         self.host = host
         self.username = username
-        self.manager = _FakeVifManager(netdevs or {}) if connected else None
+        self.manager = (
+            _FakeVifManager(netdevs or {}, vif_bindings) if connected else None
+        )
+        self.wired_manager = _FakeWiredManager(wired_bindings) if connected else None
         self._vif_statuses = list(vif_statuses or [])
         self._wired_statuses = list(wired_statuses or [])
 
@@ -270,18 +298,54 @@ def _run_generated_script(
     instead of a hand-written fixture, and frames it exactly like the remote
     shell: ``echo``, ``ping``, ``iw``, ``cat`` end their lines with a newline,
     while ``curl`` writes *exactly* its ``-w`` format (which only ends the line
-    because the script's format contains ``\\n``). Any script line the emulator
-    does not recognise fails the test, so it cannot silently drift from the
-    builder.
+    because the script's format contains ``\\n``). Each client's ``( ... ) >
+    /tmp/bpi-probe-$$-<n> &`` subshell writes its own temp file; after ``wait``
+    the ``cat`` in interface order and the ``rm -f`` cleanup are emulated so
+    the framing the parser sees is the real post-``cat`` stdout. Any script
+    line the emulator does not recognise fails the test, so it cannot silently
+    drift from the builder.
     """
     stations = stations or {}
     pings = pings or {}
     dns_results = dns_results or {}
     http_results = http_results or {}
     out: list[str] = []
+    files: dict[str, str] = {}
+    current: list[str] | None = None
     env: dict[str, str] = {}
     pending_dns: tuple[int, int] = (1, 0)
+
+    def emit(text: str) -> None:
+        (current if current is not None else out).append(text)
+
     for line in cmd.splitlines():
+        if line == "(":
+            assert current is None, "nested subshell"
+            current = []
+            env = {}
+            pending_dns = (1, 0)
+            continue
+        if line.startswith(") > "):
+            close = re.fullmatch(r"\) > (\S+) 2>/dev/null &", line)
+            assert close, f"unhandled subshell close: {line!r}"
+            assert current is not None
+            files[close.group(1)] = "".join(current)
+            current = None
+            continue
+        if line == "wait":
+            assert current is None
+            continue
+        if line.startswith("cat /tmp/"):
+            paths = [tok for tok in shlex.split(line) if tok.startswith("/tmp/bpi-probe-")]
+            assert paths, f"unhandled cat line: {line!r}"
+            for path in paths:
+                out.append(files[path])
+            continue
+        if line.startswith("rm -f "):
+            for path in shlex.split(line)[2:]:
+                assert path in files, f"removing unknown temp file {path!r}"
+                files.pop(path)
+            continue
         if line.startswith("echo "):
             arg = line[len("echo ") :]
             if arg.startswith("'") and arg.endswith("'"):
@@ -295,15 +359,15 @@ def _run_generated_script(
                 text = f"DNS {env[rc_var]} {elapsed}"
             else:
                 text = arg
-            out.append(text + "\n")
+            emit(text + "\n")
         elif line.startswith("iw dev "):
             iface = shlex.split(line)[2]
-            out.append(stations.get(iface, ""))
+            emit(stations.get(iface, ""))
         elif line.startswith("ping "):
             tokens = shlex.split(line)
             iface = tokens[tokens.index("-I") + 1]
             addr = [tok for tok in tokens if not tok.startswith("2>")][-1]
-            out.append(pings.get((iface, addr), ""))
+            emit(pings.get((iface, addr), ""))
         elif line.startswith("_dns_t0="):
             env["_dns_t0"] = "1000"
         elif line.startswith("timeout "):
@@ -324,11 +388,13 @@ def _run_generated_script(
             code, seconds = http_results.get(iface, ("000", 0.0))
             rendered = fmt.replace("%{http_code}", code).replace("%{time_total}", f"{seconds:.6f}")
             # curl -w interprets backslash escapes and adds no newline of its own.
-            out.append(rendered.replace("\\n", "\n").replace("\\t", "\t"))
+            emit(rendered.replace("\\n", "\n").replace("\\t", "\t"))
         elif line == "cat /proc/net/dev":
-            out.append(netdev)
+            emit(netdev)
         else:
             raise AssertionError(f"unhandled script line: {line!r}")
+    assert current is None, "unterminated subshell"
+    assert files == {}, f"temp probe files were not cleaned up: {sorted(files)}"
     return "".join(out)
 
 
@@ -345,9 +411,9 @@ def _stub_stdout(
         cmd,
         stations={"phy1-sta0": _station_dump()},
         pings={
-            ("phy1-sta0", "aa:bb:cc:dd:ee:ff"): _ping_ok("2.345"),
+            ("phy1-sta0", "10.0.0.1"): _ping_ok("2.345"),
             ("phy1-sta0", wan): _ping_loss(),
-            ("wcl0", "192.168.1.1"): _ping_ok("1.0"),
+            ("wcl0", "10.0.1.1"): _ping_ok("1.0"),
             ("wcl0", wan): _ping_loss(),
         },
         dns_results=dns_results if dns_results is not None else {"www.baidu.com": (0, 20)},
@@ -427,7 +493,7 @@ def test_build_batch_command_contains_probes_and_quotes_values():
     targets = ProbeTargets(
         dut="", wan="8.8.8.8", dns="example.com", http_url="http://example.com/health"
     )
-    clients = [("phy1-sta0", "aa:bb:cc:dd:ee:ff"), ("wcl0", "192.168.1.100")]
+    clients = [("phy1-sta0", "10.0.0.1"), ("wcl0", "10.0.1.100")]
     cmd = build_batch_command(targets, clients)
     lines = cmd.splitlines()
 
@@ -441,9 +507,9 @@ def test_build_batch_command_contains_probes_and_quotes_values():
     assert cmd.index("@@phy1-sta0") < cmd.index("@@wcl0") < cmd.index("##NETDEV")
 
     assert "iw dev phy1-sta0 station dump 2>/dev/null" in lines
-    assert "ping -I phy1-sta0 -c 1 -W 1 aa:bb:cc:dd:ee:ff 2>/dev/null" in lines
+    assert "ping -I phy1-sta0 -c 1 -W 1 10.0.0.1 2>/dev/null" in lines
     assert "ping -I phy1-sta0 -c 1 -W 1 8.8.8.8 2>/dev/null" in lines
-    assert "ping -I wcl0 -c 1 -W 1 192.168.1.100 2>/dev/null" in lines
+    assert "ping -I wcl0 -c 1 -W 1 10.0.1.100 2>/dev/null" in lines
     # One bounded DNS lookup per client iface, the domain resolved by the default resolver.
     dns_lines = [line for line in lines if "nslookup " in line]
     assert dns_lines == [f"timeout {probes.DNS_TIMEOUT_S} nslookup example.com >/dev/null 2>&1"] * 2
@@ -458,6 +524,72 @@ def test_build_batch_command_contains_probes_and_quotes_values():
     assert "--max-time 3" in curl
     assert "http://example.com/health" in curl
     assert any("--interface wcl0" in line for line in curl_lines)
+
+
+def test_build_batch_command_probes_clients_in_parallel_temp_files():
+    """Each client runs in a background subshell; files are cat'ed in order."""
+    targets = ProbeTargets(wan="8.8.8.8", dns="", http_url="")
+    clients = [("phy1-sta0", "10.0.0.1"), ("wcl0", "10.0.1.1"), ("wcl1", "10.0.1.2")]
+    lines = build_batch_command(targets, clients).splitlines()
+
+    # One subshell per client, each writing its own /tmp file.
+    assert lines.count("(") == 3
+    for index in range(3):
+        assert f") > /tmp/bpi-probe-$$-{index} 2>/dev/null &" in lines
+    # All clients are launched before a single wait; output order is the client
+    # order (the parser's @@<iface> framing stays sequential on stdout).
+    wait_at = lines.index("wait")
+    assert all(
+        lines.index(f") > /tmp/bpi-probe-$$-{index} 2>/dev/null &") < wait_at
+        for index in range(3)
+    )
+    assert (
+        lines[wait_at + 1]
+        == "cat /tmp/bpi-probe-$$-0 /tmp/bpi-probe-$$-1 /tmp/bpi-probe-$$-2 2>/dev/null"
+    )
+    assert (
+        lines[wait_at + 2]
+        == "rm -f /tmp/bpi-probe-$$-0 /tmp/bpi-probe-$$-1 /tmp/bpi-probe-$$-2"
+    )
+    assert lines[wait_at + 3] == "echo '##NETDEV'"
+    assert lines[-1] == "cat /proc/net/dev"
+    # Each ping stays bound to its own iface, and appears inside its subshell.
+    pings = [line for line in lines if line.startswith("ping ")]
+    assert pings == [
+        "ping -I phy1-sta0 -c 1 -W 1 10.0.0.1 2>/dev/null",
+        "ping -I phy1-sta0 -c 1 -W 1 8.8.8.8 2>/dev/null",
+        "ping -I wcl0 -c 1 -W 1 10.0.1.1 2>/dev/null",
+        "ping -I wcl0 -c 1 -W 1 8.8.8.8 2>/dev/null",
+        "ping -I wcl1 -c 1 -W 1 10.0.1.2 2>/dev/null",
+        "ping -I wcl1 -c 1 -W 1 8.8.8.8 2>/dev/null",
+    ]
+    # No client address is a MAC: the DUT target is always an IP/hostname.
+    assert "aa:bb:cc:dd:ee:ff" not in build_batch_command(
+        targets, [("phy1-sta0", "10.0.0.1")]
+    )
+
+
+def test_build_batch_command_without_dut_still_emits_wan_and_dns_sections():
+    """A client with no resolvable gateway keeps WAN/DNS probes, only DUT is empty."""
+    targets = ProbeTargets(wan="8.8.8.8", dns="example.com", http_url="")
+    cmd = build_batch_command(targets, [("phy1-sta0", "")])
+    lines = cmd.splitlines()
+    assert "echo '#DUT'" in lines
+    assert "echo '#WAN'" in lines
+    assert "echo '#DNS'" in lines
+    assert not any(line.startswith("ping -I phy1-sta0 -c 1 -W 1 2>/dev/null") for line in lines)
+    assert "ping -I phy1-sta0 -c 1 -W 1 8.8.8.8 2>/dev/null" in lines
+    parsed = parse_batch_output(
+        _run_generated_script(
+            cmd,
+            pings={("phy1-sta0", "8.8.8.8"): _ping_loss()},
+            dns_results={"example.com": (0, 20)},
+        )
+    )
+    row = parsed["phy1-sta0"]
+    assert row["ping_dut_rtt"] is None and row["ping_dut_loss"] is None
+    assert row["ping_wan_loss"] == 1.0
+    assert row["dns_ok"] is True and row["dns_ms"] == pytest.approx(20.0)
 
 
 def test_build_batch_command_quotes_shell_metacharacters():
@@ -581,7 +713,7 @@ def test_probe_device_merges_batch_sections_and_netdev(monkeypatch):
 
     monkeypatch.setattr(probes, "ssh_exec", fake_ssh)
     targets = ProbeTargets()
-    clients = [("phy1-sta0", "aa:bb:cc:dd:ee:ff"), ("wcl0", "192.168.1.1")]
+    clients = [("phy1-sta0", "10.0.0.1"), ("wcl0", "10.0.1.1")]
     result = probes.probe_device("192.168.1.1", "root", clients, targets)
 
     assert len(calls) == 1
@@ -632,7 +764,7 @@ def test_builder_parser_roundtrip_with_http_url_configured(monkeypatch):
     and the netdev block still yields rx/tx bytes.
     """
     targets = ProbeTargets(wan="8.8.8.8", http_url="http://example.com/health")
-    clients = [("phy1-sta0", "aa:bb:cc:dd:ee:ff"), ("wcl0", "192.168.1.1")]
+    clients = [("phy1-sta0", "10.0.0.1"), ("wcl0", "10.0.1.1")]
     script = build_batch_command(targets, clients)
     stdout = _stub_stdout(script)
 
@@ -861,6 +993,8 @@ def test_sampler_builds_rows_and_publishes(store):
         vif_statuses=[_vif_status(0)],
         wired_statuses=[_wired_status(0)],
         netdevs={0: "phy1-sta0"},
+        vif_bindings={0: {"ip": "10.0.0.2", "gateway": "10.0.0.1"}},
+        wired_bindings={0: {"ip": "10.0.1.2", "gateway": "10.0.1.1"}},
     )
     fleet = _FakeFleet(
         events,
@@ -926,11 +1060,12 @@ def test_sampler_builds_rows_and_publishes(store):
     assert wired["device_name"] == "Lab A"
     assert wired["rx_bytes"] == 8000 and wired["tx_bytes"] == 9000
 
-    # Probe inputs: wireless DUT defaults to the client's BSSID, wired to the host.
+    # Probe inputs: both client types default the DUT to their own gateway
+    # (never the AP's BSSID MAC).
     assert len(probe_calls) == 1
     host, username, clients, targets = probe_calls[0]
     assert host == "192.168.1.1" and username == "root"
-    assert clients == [("phy1-sta0", "aa:bb:cc:dd:ee:ff"), ("wcl0", "192.168.1.1")]
+    assert clients == [("phy1-sta0", "10.0.0.1"), ("wcl0", "10.0.1.1")]
     assert targets == sampler.targets == ProbeTargets()
 
     # SSE: one monitor event per device, tagged with device_id, after the write.
@@ -1163,7 +1298,12 @@ def test_sampler_keeps_byte_baseline_across_failed_probe(store):
 
 def test_sampler_default_probe_uses_ssh_batch(store, monkeypatch):
     events = _RecordingBus()
-    session = _FakeSession("a", vif_statuses=[_vif_status(0)], netdevs={0: "phy1-sta0"})
+    session = _FakeSession(
+        "a",
+        vif_statuses=[_vif_status(0)],
+        netdevs={0: "phy1-sta0"},
+        vif_bindings={0: {"ip": "10.0.0.2", "gateway": "10.0.0.1"}},
+    )
     fleet = _FakeFleet(
         events,
         {"a": session},
@@ -1182,7 +1322,9 @@ def test_sampler_default_probe_uses_ssh_batch(store, monkeypatch):
     assert len(rows) == 1
     row = rows[0]
     assert captured["host"] == "192.168.1.1" and captured["username"] == "root"
-    assert "-I phy1-sta0 -c 1 -W 1 aa:bb:cc:dd:ee:ff" in captured["cmd"]
+    # The default DUT target is the client's gateway IP, never the AP BSSID.
+    assert "-I phy1-sta0 -c 1 -W 1 10.0.0.1" in captured["cmd"]
+    assert "aa:bb:cc:dd:ee:ff" not in captured["cmd"]
     # The default config resolves a real domain through the router's resolver,
     # with the lookup bounded by BusyBox `timeout`.
     assert (
@@ -1208,6 +1350,8 @@ def test_sampler_default_probe_with_http_url_keeps_http_and_bandwidth(store, mon
         vif_statuses=[_vif_status(0)],
         wired_statuses=[_wired_status(0)],
         netdevs={0: "phy1-sta0"},
+        vif_bindings={0: {"ip": "10.0.0.2", "gateway": "10.0.0.1"}},
+        wired_bindings={0: {"ip": "10.0.1.2", "gateway": "10.0.1.1"}},
     )
     fleet = _FakeFleet(
         events,
@@ -1216,7 +1360,7 @@ def test_sampler_default_probe_with_http_url_keeps_http_and_bandwidth(store, mon
     )
     targets = ProbeTargets(wan="8.8.8.8", http_url="http://example.com/health")
     expected_cmd = build_batch_command(
-        targets, [("phy1-sta0", "aa:bb:cc:dd:ee:ff"), ("wcl0", "192.168.1.1")]
+        targets, [("phy1-sta0", "10.0.0.1"), ("wcl0", "10.0.1.1")]
     )
     counters = iter([(5000, 7000, 8000, 9000), (6000, 8000, 8500, 9500)])
 
@@ -1312,3 +1456,503 @@ def test_sampler_run_survives_errors_and_stop_wakes(store):
     assert not sampler.is_alive()
     # Failing probe rounds still persisted rows with None probe fields.
     assert len(store.query(["a"], 0.0, 1e12)) >= 1
+
+
+# ---------------------------------------------------------------------------
+# Final fix wave A: DUT target = client gateway (never the AP's BSSID MAC)
+# ---------------------------------------------------------------------------
+
+
+def test_sampler_wireless_dut_uses_client_gateway_not_bssid(store):
+    events = _RecordingBus()
+    session = _FakeSession(
+        "a",
+        vif_statuses=[_vif_status(0, bssid="aa:bb:cc:dd:ee:ff")],
+        netdevs={0: "phy1-sta0"},
+        vif_bindings={0: {"ip": "10.0.0.2", "gateway": "10.0.0.1"}},
+    )
+    fleet = _FakeFleet(
+        events,
+        {"a": session},
+        records={"a": _FakeRecord("a", "192.168.1.1", "A")},
+    )
+    seen: list[list[tuple[str, str]]] = []
+
+    def fake_probe(host, username, clients, targets):
+        seen.append(list(clients))
+        return {"phy1-sta0": _probe_payload()}
+
+    sampler = MonitorSampler(fleet, store, probe_fn=fake_probe)
+    rows = sampler.sample_once(100.0)
+
+    assert seen == [[("phy1-sta0", "10.0.0.1")]]
+    assert rows[0]["ping_dut_rtt"] == 1.5 and rows[0]["ping_dut_loss"] == 0.0
+    # The real router probe would emit this ping: an IP, never the BSSID MAC.
+    cmd = probes.build_batch_command(sampler.targets, seen[0])
+    assert "-I phy1-sta0 -c 1 -W 1 10.0.0.1" in cmd
+    assert "aa:bb:cc:dd:ee:ff" not in cmd
+
+
+def test_sampler_without_gateway_keeps_client_and_skips_only_dut_probe(store):
+    """A client with no resolvable gateway still runs WAN/DNS/HTTP probes."""
+    events = _RecordingBus()
+    session = _FakeSession(
+        "a",
+        vif_statuses=[_vif_status(0, bssid="aa:bb:cc:dd:ee:ff")],
+        netdevs={0: "phy1-sta0"},
+        vif_bindings={},  # no DHCP binding/gateway learned yet
+    )
+    fleet = _FakeFleet(
+        events,
+        {"a": session},
+        records={"a": _FakeRecord("a", "192.168.1.1", "A")},
+    )
+    seen: list[list[tuple[str, str]]] = []
+
+    def fake_probe(host, username, clients, targets):
+        seen.append(list(clients))
+        return {
+            "phy1-sta0": _probe_payload(
+                ping_dut_rtt=None,
+                ping_dut_loss=None,
+                ping_wan_rtt=25.0,
+                ping_wan_loss=0.0,
+            )
+        }
+
+    sampler = MonitorSampler(fleet, store, probe_fn=fake_probe)
+    rows = sampler.sample_once(100.0)
+
+    # Not dropped: the iface is still probed, with an empty DUT address.
+    assert seen == [[("phy1-sta0", "")]]
+    assert len(rows) == 1
+    row = rows[0]
+    assert row["iface"] == "phy1-sta0"
+    assert row["ping_dut_rtt"] is None and row["ping_dut_loss"] is None
+    assert row["ping_wan_rtt"] == 25.0 and row["ping_wan_loss"] == 0.0
+    assert row["dns_ok"] is True and row["http_code"] == 200
+    # The generated script has no DUT ping line for the empty target but keeps
+    # the WAN/DNS/HTTP probes and parses back to None DUT fields.
+    cmd = probes.build_batch_command(sampler.targets, seen[0])
+    stdout = _run_generated_script(
+        cmd,
+        stations={"phy1-sta0": _station_dump()},
+        pings={("phy1-sta0", sampler.targets.wan): _ping_ok("25.0")},
+        dns_results={"www.baidu.com": (0, 20)},
+    )
+    parsed = parse_batch_output(stdout)["phy1-sta0"]
+    assert parsed["ping_dut_rtt"] is None and parsed["ping_dut_loss"] is None
+    assert parsed["ping_wan_rtt"] == pytest.approx(25.0)
+    assert parsed["dns_ok"] is True
+
+
+def test_sampler_wired_dut_prefers_gateway_and_falls_back_to_host(store):
+    events = _RecordingBus()
+    session = _FakeSession(
+        "a",
+        host="192.168.1.1",
+        wired_statuses=[_wired_status(0), _wired_status(1, ip="10.0.1.3")],
+        wired_bindings={0: {"ip": "10.0.1.2", "gateway": "10.0.1.1"}},
+    )
+    fleet = _FakeFleet(
+        events,
+        {"a": session},
+        records={"a": _FakeRecord("a", "192.168.1.1", "A")},
+    )
+    seen: list[list[tuple[str, str]]] = []
+
+    def fake_probe(host, username, clients, targets):
+        seen.append(list(clients))
+        return {iface: _probe_payload() for iface, _ in clients}
+
+    sampler = MonitorSampler(fleet, store, probe_fn=fake_probe)
+    rows = sampler.sample_once(100.0)
+
+    # Client 0 has a learned gateway -> that gateway; client 1 has no binding
+    # yet -> the device host as fallback.
+    assert seen == [[("wcl0", "10.0.1.1"), ("wcl1", "192.168.1.1")]]
+    assert len(rows) == 2
+
+
+def test_sampler_resolves_bindings_once_per_session_per_sample(store):
+    events = _RecordingBus()
+    session = _FakeSession(
+        "a",
+        vif_statuses=[_vif_status(0), _vif_status(1, ip="10.0.0.3")],
+        wired_statuses=[_wired_status(0), _wired_status(1)],
+        netdevs={0: "phy1-sta0", 1: "phy1-sta1"},
+        vif_bindings={
+            0: {"ip": "10.0.0.2", "gateway": "10.0.0.1"},
+            1: {"ip": "10.0.0.3", "gateway": "10.0.0.1"},
+        },
+        wired_bindings={
+            0: {"ip": "10.0.1.2", "gateway": "10.0.1.1"},
+            1: {"ip": "10.0.1.3", "gateway": "10.0.1.1"},
+        },
+    )
+    fleet = _FakeFleet(
+        events,
+        {"a": session},
+        records={"a": _FakeRecord("a", "192.168.1.1", "A")},
+    )
+
+    def fake_probe(host, username, clients, targets):
+        return {iface: _probe_payload() for iface, _ in clients}
+
+    sampler = MonitorSampler(fleet, store, probe_fn=fake_probe)
+    rows = sampler.sample_once(100.0)
+    assert len(rows) == 4
+    # Once per session per sample, not once per client (4 clients here).
+    assert session.manager.vif_bindings_calls == 1
+    assert session.wired_manager.client_bindings_calls == 1
+
+
+def test_sampler_binding_errors_are_guarded(store):
+    events = _RecordingBus()
+    session = _FakeSession(
+        "a",
+        host="192.168.1.1",
+        vif_statuses=[_vif_status(0)],
+        wired_statuses=[_wired_status(0)],
+        netdevs={0: "phy1-sta0"},
+    )
+
+    def boom():
+        raise RuntimeError("ubus dump failed")
+
+    session.manager.get_vif_bindings = boom  # type: ignore[method-assign]
+    session.wired_manager.get_client_bindings = boom  # type: ignore[method-assign]
+    fleet = _FakeFleet(
+        events,
+        {"a": session},
+        records={"a": _FakeRecord("a", "192.168.1.1", "A")},
+    )
+    seen: list[list[tuple[str, str]]] = []
+
+    def fake_probe(host, username, clients, targets):
+        seen.append(list(clients))
+        return {iface: _probe_payload() for iface, _ in clients}
+
+    sampler = MonitorSampler(fleet, store, probe_fn=fake_probe)
+    rows = sampler.sample_once(100.0)
+
+    # Bindings failing is not fatal: wireless keeps running without a DUT,
+    # wired falls back to the host, and both rows are still recorded.
+    assert seen == [[("phy1-sta0", ""), ("wcl0", "192.168.1.1")]]
+    assert len(rows) == 2
+    assert all(row["ping_wan_loss"] == 1.0 for row in rows)
+
+
+# ---------------------------------------------------------------------------
+# Final fix wave E: bounded device concurrency, parallel batch, anchored cadence
+# ---------------------------------------------------------------------------
+
+
+def test_probe_device_timeout_is_independent_of_client_count(monkeypatch):
+    timeouts: list[int] = []
+
+    def fake_ssh(host, username, cmd, timeout=15):
+        timeouts.append(timeout)
+        return SimpleNamespace(stdout="", stderr="", returncode=0)
+
+    monkeypatch.setattr(probes, "ssh_exec", fake_ssh)
+    targets = ProbeTargets(dns="example.com", http_url="http://example.com/health")
+    one = [("phy1-sta0", "10.0.0.1")]
+    many = [(f"phy1-sta{i}", "10.0.0.1") for i in range(40)]
+
+    probes.probe_device("h", "u", one, targets)
+    probes.probe_device("h", "u", many, targets)
+
+    assert len(timeouts) == 2
+    # Parallel per-client probes: the SSH budget covers one client's probe
+    # window, never 40 × per-client (which would be hundreds of seconds).
+    assert timeouts[0] == timeouts[1] == 18
+    assert timeouts[1] <= 20
+
+
+def test_sampler_bounds_device_concurrency_and_overlaps_devices(store):
+    events = _RecordingBus()
+    count = 12
+    sessions = {
+        f"dev-{i}": _FakeSession(
+            f"dev-{i}",
+            host=f"10.0.0.{i + 1}",
+            vif_statuses=[_vif_status(0)],
+            netdevs={0: "phy1-sta0"},
+        )
+        for i in range(count)
+    }
+    records = {
+        f"dev-{i}": _FakeRecord(f"dev-{i}", f"10.0.0.{i + 1}", f"dev-{i}")
+        for i in range(count)
+    }
+    fleet = _FakeFleet(events, sessions, records=records)
+    lock = threading.Lock()
+    active = 0
+    peak = 0
+
+    def slow_probe(host, username, clients, targets):
+        nonlocal active, peak
+        with lock:
+            active += 1
+            peak = max(peak, active)
+        try:
+            time.sleep(0.1)
+        finally:
+            with lock:
+                active -= 1
+        return {iface: _probe_payload() for iface, _ in clients}
+
+    sampler = MonitorSampler(fleet, store, probe_fn=slow_probe)
+    started = time.monotonic()
+    rows = sampler.sample_once(100.0)
+    elapsed = time.monotonic() - started
+
+    assert len(rows) == count
+    # Bounded concurrency: never more than 4 devices in flight, but clearly
+    # more than one (serial would be 12 × 0.1 s = 1.2 s; 4 workers ≈ 0.3 s).
+    assert peak == SAMPLER_MAX_WORKERS
+    assert elapsed < 0.8
+    # Rows still land in scope order despite the worker pool.
+    assert [row["device_id"] for row in rows] == [f"dev-{i}" for i in range(count)]
+
+
+def test_sampler_isolates_a_failing_device_in_the_worker_pool(store, monkeypatch):
+    events = _RecordingBus()
+    sessions = {
+        device_id: _FakeSession(
+            device_id,
+            vif_statuses=[_vif_status(0)],
+            netdevs={0: "phy1-sta0"},
+        )
+        for device_id in ("a", "b", "c")
+    }
+    records = {
+        device_id: _FakeRecord(device_id, "10.0.0.1", device_id) for device_id in sessions
+    }
+    fleet = _FakeFleet(events, sessions, records=records)
+
+    def fake_probe(host, username, clients, targets):
+        return {iface: _probe_payload() for iface, _ in clients}
+
+    sampler = MonitorSampler(fleet, store, probe_fn=fake_probe)
+    real_build = sampler._build_rows
+
+    def flaky_build(device_id, session, ts):
+        if device_id == "b":
+            raise RuntimeError("broken session")
+        return real_build(device_id, session, ts)
+
+    monkeypatch.setattr(sampler, "_build_rows", flaky_build)
+    rows = sampler.sample_once(100.0)
+    assert [row["device_id"] for row in rows] == ["a", "c"]
+    assert store.query(["b"], 0.0, 1e12) == []
+
+
+def test_wait_next_round_waits_only_the_remaining_interval(store):
+    events = _RecordingBus()
+    session = _FakeSession("a", vif_statuses=[_vif_status(0)], netdevs={0: "phy1-sta0"})
+    fleet = _FakeFleet(
+        events, {"a": session}, records={"a": _FakeRecord("a", "10.0.0.1", "A")}
+    )
+    sampler = MonitorSampler(fleet, store, interval_s=2.0)
+    started = time.monotonic()
+    # Simulate a round that already took 1.8 s: only ~0.2 s of the 2 s interval
+    # remains, not another full interval.
+    sampler._wait_next_round(started - 1.8)
+    elapsed = time.monotonic() - started
+    assert 0.05 <= elapsed < 1.2
+
+
+def test_sampler_run_schedules_from_round_start(store):
+    """Slow rounds must not add a full interval on top of their duration."""
+    events = _RecordingBus()
+    session = _FakeSession("a", vif_statuses=[_vif_status(0)], netdevs={0: "phy1-sta0"})
+    fleet = _FakeFleet(
+        events, {"a": session}, records={"a": _FakeRecord("a", "10.0.0.1", "A")}
+    )
+    starts: list[float] = []
+
+    def slow_probe(host, username, clients, targets):
+        starts.append(time.monotonic())
+        time.sleep(0.3)  # round duration close to the 0.4 s interval
+        return {iface: _probe_payload() for iface, _ in clients}
+
+    sampler = MonitorSampler(fleet, store, interval_s=0.4, probe_fn=slow_probe)
+    sampler.start()
+    try:
+        deadline = time.monotonic() + 5.0
+        while len(starts) < 3 and time.monotonic() < deadline:
+            time.sleep(0.01)
+    finally:
+        sampler.stop()
+        sampler.join(timeout=2.0)
+    assert len(starts) >= 3, f"only {len(starts)} rounds ran"
+    assert not sampler.is_alive()
+    gaps = [second - first for first, second in zip(starts, starts[1:], strict=False)]
+    # Anchored: round starts are ~0.4 s apart. Old after-round wait would make
+    # them ~0.7 s apart (0.3 s round + 0.4 s sleep).
+    assert all(gap < 0.58 for gap in gaps), gaps
+
+
+# ---------------------------------------------------------------------------
+# Final fix wave D/F: persisted events, bounded queries, chunked iteration
+# ---------------------------------------------------------------------------
+
+
+def test_event_bus_log_sink_persists_events_across_store_reopen(tmp_path):
+    db_path = tmp_path / "monitor.sqlite"
+    store = MonitorStore(db_path)
+    bus = EventBus()
+    bus.set_log_sink(store.insert_event)
+    try:
+        bus.publish(
+            {
+                "type": "log",
+                "ts": 100.0,
+                "device_id": "dev-a",
+                "level": "INFO",
+                "text": "persisted line",
+            }
+        )
+        bus.publish({"type": "scope", "ids": ["dev-a"]})  # non-log: not persisted
+        bus.publish({"type": "log", "ts": "bad", "device_id": "dev-a", "text": "no ts"})
+    finally:
+        store.close()
+
+    # A brand new store instance on the same file (a restart) still has it.
+    reopened = MonitorStore(db_path)
+    try:
+        events = list(reopened.iter_events(["dev-a"], 0.0, 1000.0))
+        assert events == [
+            {
+                "type": "log",
+                "ts": 100.0,
+                "device_id": "dev-a",
+                "level": "INFO",
+                "text": "persisted line",
+            }
+        ]
+    finally:
+        reopened.close()
+
+
+def test_event_bus_log_sink_failure_is_swallowed():
+    bus = EventBus()
+
+    def broken_sink(event):
+        raise RuntimeError("database is locked")
+
+    bus.set_log_sink(broken_sink)
+    event = {"type": "log", "ts": 1.0, "device_id": "dev-a", "level": "INFO", "text": "x"}
+    bus.publish(event)  # must not raise
+    assert bus.history() == [event]
+    bus.set_log_sink(None)
+    bus.publish({"type": "log", "ts": 2.0, "device_id": "dev-a", "text": "y"})
+    assert len(bus.history()) == 2
+
+
+def test_existing_database_gains_events_table_and_persists(tmp_path):
+    """An older monitor.sqlite (no events table) is migrated on open."""
+    db_path = tmp_path / "old.sqlite"
+    conn = sqlite3.connect(db_path)
+    conn.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+    conn.commit()
+    conn.close()
+
+    store = MonitorStore(db_path)
+    try:
+        assert store.insert_event(
+            {"type": "log", "ts": 50.0, "device_id": "dev-a", "level": "WARN", "text": "migrated"}
+        )
+        assert not store.insert_event({"type": "log", "ts": None, "device_id": "dev-a"})
+        events = list(store.iter_events(["dev-a"], 0.0, 100.0))
+        assert [(e["text"], e["level"]) for e in events] == [("migrated", "WARN")]
+    finally:
+        store.close()
+
+    raw = sqlite3.connect(db_path)
+    try:
+        tables = {
+            row[0] for row in raw.execute("SELECT name FROM sqlite_master WHERE type='table'")
+        }
+    finally:
+        raw.close()
+    assert "events" in tables
+
+
+def test_iter_events_filters_by_device_range_and_order(store):
+    payloads = [
+        ("dev-a", 100.0, "a-early", "INFO"),
+        ("dev-b", 105.0, "b-mid", "WARN"),
+        ("dev-a", 105.0, "a-mid", "ERROR"),
+        ("dev-a", 110.0, "a-late", "DEBUG"),
+        ("dev-a", 99.999, "a-too-early", "INFO"),
+        ("dev-a", 110.001, "a-too-late", "INFO"),
+    ]
+    for device_id, ts, text, level in payloads:
+        store.insert_event(
+            {"type": "log", "ts": ts, "device_id": device_id, "level": level, "text": text}
+        )
+    events = list(store.iter_events(["dev-a"], 100.0, 110.0, chunk_size=2))
+    assert [(e["text"], e["level"]) for e in events] == [
+        ("a-early", "INFO"),
+        ("a-mid", "ERROR"),
+        ("a-late", "DEBUG"),
+    ]
+    assert all(e["device_id"] == "dev-a" and e["type"] == "log" for e in events)
+    assert list(store.iter_events([], 0.0, 1000.0)) == []
+
+
+def test_query_limit_returns_most_recent_rows_in_ascending_order(store):
+    base = 1000.0
+    rows = [
+        _sample(ts=base + i * 5.0, index=i, iface=f"phy1-sta{i}")
+        for i in range(10)
+    ]
+    store.insert(rows)
+
+    latest = store.query(["a"], 0.0, 1e12, limit=3)
+    assert [row["index"] for row in latest] == [7, 8, 9]
+    assert [row["ts"] for row in latest] == [base + 35.0, base + 40.0, base + 45.0]
+    assert store.query(["a"], 0.0, 1e12, limit=0) == []
+    assert len(store.query(["a"], 0.0, 1e12)) == 10
+    # The same "most recent N" cap works on the 1-minute rollup path.
+    rollup = store.query(["a"], 0.0, 1e12, bucket_s=60, limit=1)
+    assert len(rollup) == 1 and rollup[0]["ts"] == 1020.0
+
+
+def test_query_client_type_filter_applies_to_raw_and_rollup(store):
+    base = 1000.0
+    store.insert(
+        [
+            _sample(ts=base, client_type="wireless", index=0, rx_bps=100.0),
+            _sample(
+                ts=base,
+                client_type="wired",
+                index=1,
+                iface="wcl1",
+                mac="02:00:00:00:00:02",
+                rx_bps=20.0,
+            ),
+        ]
+    )
+    raw = store.query(["a"], 0.0, 1e12, bucket_s=5, client_type="wired")
+    assert [(row["client_type"], row["index"]) for row in raw] == [("wired", 1)]
+    rollup = store.query(["a"], 0.0, 1e12, bucket_s=60, client_type="wireless")
+    assert [(row["client_type"], row["index"]) for row in rollup] == [("wireless", 0)]
+
+
+def test_iter_query_streams_all_rows_in_order_across_chunks(store):
+    base = 1000.0
+    store.insert(
+        [
+            _sample(ts=base + i * 5.0, index=i, iface=f"phy1-sta{i}")
+            for i in range(7)
+        ]
+    )
+    expected = store.query(["a"], 0.0, 1e12)
+    streamed = list(store.iter_query(["a"], 0.0, 1e12, chunk_size=2))
+    assert streamed == expected
+    assert len(streamed) == 7
+    assert list(store.iter_query([], 0.0, 1e12)) == []

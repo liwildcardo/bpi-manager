@@ -15,8 +15,14 @@
  *     enable d2 → d2 must NOT look soloed / restore [d1,d2]).
  *   - `soloDevice`: narrow to exactly one device and remember the previous
  *     scope in `restore`. Calling it again while that device is the only one
- *     in scope restores the remembered scope. `restore === null` means "not
- *     soloed"; `restore === []` is a real remembered scope (the empty one).
+ *     in scope restores the remembered scope. When already soloed on one
+ *     device, soloing another keeps the ORIGINAL remembered scope (switching
+ *     solo targets must not overwrite it with the single current id):
+ *     `[d1,d2,d3]` --solo d1--> ids `[d1]`, restore `[d1,d2,d3]`;
+ *     --solo d2--> ids `[d2]`, restore still `[d1,d2,d3]`.
+ *     When not already soloed, the current ids become the restore point.
+ *     `restore === null` means "not soloed"; `restore === []` is a real
+ *     remembered scope (the empty one).
  *   - `selectAll`: every known device, `restore` cleared.
  *   - `selectOnline`: every online device, `restore` cleared.
  *   - `pruneScope`: devices removed from the inventory disappear from both
@@ -76,6 +82,12 @@ export function soloDevice(s: ScopeState, id: string): ScopeState {
     // is one (an empty array is a valid remembered scope). Otherwise no-op.
     if (s.restore !== null) return { ids: [...s.restore], restore: null };
     return s;
+  }
+  // Already soloed on a different device (`restore !== null`): keep the
+  // original pre-solo scope while moving the solo target, so toggling back
+  // still restores every device that was lit before the first solo.
+  if (s.ids.length === 1 && s.restore !== null) {
+    return { ids: [id], restore: s.restore };
   }
   return { ids: [id], restore: [...s.ids] };
 }

@@ -788,6 +788,15 @@ body {
 }
 
 .main__body {
+  /* The K1 shell pins `.app-shell` to 100vh with overflow hidden. Between
+     901px and 980px the legacy `@media (max-width: 980px)` block above still
+     sets `overflow: visible` on `.main__body`; without an explicit scroll
+     container here pages taller than the viewport would be clipped. This
+     base rule (later in the cascade) restores scrolling; the ≤900px K1
+     block below intentionally returns to page-level (`overflow: visible`)
+     scrolling with an auto-height shell. */
+  min-height: 0;
+  overflow-y: auto;
   padding: 22px 24px 28px;
 }
 

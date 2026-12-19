@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import csv
 import io
+import math
 import re
 import time
 from datetime import datetime
@@ -19,6 +20,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from bpi_vif_manager.webapp import exporter, i18n
+from bpi_vif_manager.webapp import monitor as monitor_module
 from bpi_vif_manager.webapp.app import create_app
 from bpi_vif_manager.webapp.devices import DeviceStore
 from bpi_vif_manager.webapp.events import EventBus
@@ -436,7 +438,9 @@ def test_export_to_file_writes_utf8_bom_and_unique_names(tmp_path, monkeypatch):
 
 
 def test_export_endpoint_writes_file(api, tmp_path, monkeypatch):
-    t0 = 1_700_000_000.0
+    # Recent base: the raw 5 s table covers the last 7 days; using "now" keeps
+    # this export in the raw-resolution part of the range.
+    t0 = time.time() - 120.0
     api.monitor_store.insert(
         [
             _sample(
@@ -485,18 +489,29 @@ def test_export_endpoint_writes_file(api, tmp_path, monkeypatch):
         ]
     )
     calls: list[tuple] = []
-    real_query = api.monitor_store.query
+    real_iter = api.monitor_store.iter_query
 
-    def spy(device_ids, start, end, bucket_s=5.0):
-        calls.append((list(device_ids), start, end, bucket_s))
-        return real_query(device_ids, start, end, bucket_s)
+    def spy(device_ids, start, end, bucket_s=5.0, *, client_type=None, chunk_size=None):
+        calls.append((list(device_ids), start, end, bucket_s, client_type, chunk_size))
+        return real_iter(
+            device_ids, start, end, bucket_s, client_type=client_type, chunk_size=chunk_size
+        )
 
-    monkeypatch.setattr(api.monitor_store, "query", spy)
+    monkeypatch.setattr(api.monitor_store, "iter_query", spy)
 
     # Request handled once: only the in-scope ids and the explicit range are
-    # handed to MonitorStore.query (default 5 s bucket).
+    # handed to MonitorStore.iter_query (default 5 s bucket, raw part only).
     job = _export(api, kind="samples", start=t0, end=t0 + 10.0, client_type="all")
-    assert calls == [([api.device_a, api.device_b], t0, t0 + 10.0, 5.0)]
+    assert calls == [
+        (
+            [api.device_a, api.device_b],
+            t0,
+            t0 + 10.0,
+            5.0,
+            None,
+            monitor_module.EXPORT_CHUNK_SIZE,
+        )
+    ]
     assert job["state"] == "done", job
     assert job["kind"] == "export"
     assert job["device_id"] == ""
@@ -517,8 +532,9 @@ def test_export_endpoint_writes_file(api, tmp_path, monkeypatch):
     text = raw.decode("utf-8-sig")
     assert _header(text) == list(SAMPLE_COLUMNS)
     rows = _parse_csv(text)
-    assert [row["ts"] for row in rows] == ["1700000000.0", "1700000001.0", "1700000005.0",
-                                           "1700000010.0"]
+    assert [float(row["ts"]) for row in rows] == pytest.approx(
+        [t0, t0 + 1.0, t0 + 5.0, t0 + 10.0]
+    )
     assert all(row["device_name"] == ("router-a" if row["device_id"] == api.device_a
                                       else "router-b") for row in rows)
     assert {row["device_id"] for row in rows} == {api.device_a, api.device_b}
@@ -558,7 +574,7 @@ def test_export_endpoint_writes_file(api, tmp_path, monkeypatch):
 
 
 def test_export_row_keeps_device_name_snapshot(api):
-    t0 = 1_700_000_100.0
+    t0 = time.time() - 120.0
     api.monitor_store.insert(
         [
             _sample(api.device_a, t0, device_name="name-when-sampled", index=0),
@@ -587,14 +603,14 @@ def test_export_row_keeps_device_name_snapshot(api):
     assert [row["index"] for row in rows] == ["0", "1"]
     assert {row["device_name"] for row in rows} == {"renamed-before-export"}
     assert {row["device_id"] for row in rows} == {api.device_a}
-    assert [row["ts"] for row in rows] == ["1700000100.0", "1700000105.0"]
+    assert [float(row["ts"]) for row in rows] == pytest.approx([t0, t0 + 5.0])
     # The export must not rewrite persisted samples.
     stored = api.monitor_store.query([api.device_a], t0 - 1.0, t0 + 10.0)
     assert {row["device_name"] for row in stored} == {"name-when-sampled"}
 
 
-def test_export_endpoint_filters_client_type(api):
-    t0 = 1_700_000_200.0
+def test_export_endpoint_filters_client_type(api, monkeypatch):
+    t0 = time.time() - 120.0
     api.monitor_store.insert(
         [
             _sample(api.device_a, t0, client_type="wireless", index=0, rx_bps=100.0),
@@ -617,6 +633,16 @@ def test_export_endpoint_filters_client_type(api):
             ),
         ]
     )
+    pushed_filters: list[str | None] = []
+    real_iter = api.monitor_store.iter_query
+
+    def spy(device_ids, start, end, bucket_s=5.0, *, client_type=None, chunk_size=None):
+        pushed_filters.append(client_type)
+        return real_iter(
+            device_ids, start, end, bucket_s, client_type=client_type, chunk_size=chunk_size
+        )
+
+    monkeypatch.setattr(api.monitor_store, "iter_query", spy)
 
     wired = _export(api, kind="samples", start=t0 - 1.0, end=t0 + 10.0, client_type="wired")
     assert wired["state"] == "done", wired
@@ -650,10 +676,12 @@ def test_export_endpoint_filters_client_type(api):
         (api.device_b, "wireless", "0"),
     }
     assert all(row["client_type"] == "wireless" for row in wireless_groups)
+    # The client filter is pushed into SQL, not applied after loading all rows.
+    assert pushed_filters == ["wired", "wireless"]
 
 
 def test_export_uses_scope_snapshot_and_tolerates_removal(api, monkeypatch):
-    t0 = 1_700_000_300.0
+    t0 = time.time() - 120.0
     api.monitor_store.insert(
         [
             _sample(api.device_a, t0, device_name="sampled-a"),
@@ -733,7 +761,8 @@ def test_export_empty_scope_writes_header_only(api):
 # ---------------------------------------------------------------------------
 
 
-def test_events_csv_filters_by_device(api, monkeypatch):
+def test_events_csv_filters_by_device(api):
+    """Events are read from the persisted table and filtered by scope + range."""
     t0 = 1_700_000_500.0
     mixed = [
         _log(api.device_a, t0, "a-boundary-start", level="INFO"),
@@ -747,7 +776,10 @@ def test_events_csv_filters_by_device(api, monkeypatch):
         {"type": "job", "ts": t0 + 1.0, "device_id": api.device_a, "state": "done"},
         {"type": "log", "ts": "not-a-number", "device_id": api.device_a, "text": "bad-ts"},
     ]
-    monkeypatch.setattr(api.fleet.events, "history", lambda: mixed)
+    # A real publish goes through the EventBus log sink into monitor.sqlite
+    # (attach_monitor wired it); non-log events and bad timestamps are ignored.
+    for event in mixed:
+        api.fleet.events.publish(event)
     assert api.client.post("/api/fleet/scope", json={"ids": [api.device_a]}).json() == {
         "ok": True,
         "data": [api.device_a],
@@ -785,6 +817,46 @@ def test_events_csv_filters_by_device(api, monkeypatch):
     assert rows[2]["ts"] == datetime.fromtimestamp(t0 + 10.0).strftime("%Y-%m-%d %H:%M:%S")
     # Event exports never write a summary CSV.
     assert list(api.export_dir.glob("*.summary.csv")) == []
+
+
+def test_events_export_reads_persisted_table_beyond_history_ring(api):
+    """The 500-entry in-memory ring is only for SSE replay; export reads DB."""
+    t0 = 1_700_000_700.0
+    total = 520
+    for index in range(total):
+        api.fleet.events.publish(
+            _log(api.device_a, t0 + index, f"event-{index}", level="INFO")
+        )
+    assert len(api.fleet.events.history()) == 500
+
+    job = _export(api, kind="events", start=t0, end=t0 + total, client_type="all")
+    assert job["state"] == "done", job
+    assert job["result"]["rows"] == total
+    rows = _parse_csv(Path(job["result"]["path"]).read_text(encoding="utf-8-sig"))
+    assert [row["text"] for row in rows] == [f"event-{index}" for index in range(total)]
+    fmt = "%Y-%m-%d %H:%M:%S"
+    assert rows[0]["ts"] == datetime.fromtimestamp(t0).strftime(fmt)
+    assert rows[-1]["ts"] == datetime.fromtimestamp(t0 + total - 1).strftime(fmt)
+
+
+def test_events_export_survives_store_reopen(api, tmp_path):
+    """A fresh MonitorStore on the same file (a restart) still exports events."""
+    t0 = 1_700_000_760.0
+    api.fleet.events.publish(_log(api.device_a, t0, "survives-restart", level="WARN"))
+    api.monitor_store.close()
+
+    reopened = MonitorStore(tmp_path / "monitor.sqlite")
+    try:
+        api.fleet.attach_monitor(reopened, api.fleet.sampler)
+        job = _export(api, kind="events", start=t0 - 5.0, end=t0 + 5.0, client_type="all")
+        assert job["state"] == "done", job
+        assert job["result"]["rows"] == 1
+        rows = _parse_csv(Path(job["result"]["path"]).read_text(encoding="utf-8-sig"))
+        assert [(row["device_id"], row["text"], row["level"]) for row in rows] == [
+            (api.device_a, "survives-restart", "WARN")
+        ]
+    finally:
+        reopened.close()
 
 
 def test_export_events_uses_live_log_history(api):
@@ -887,7 +959,7 @@ def test_export_never_contains_device_password(api):
     ).json()
     assert created["ok"] is True, created
     device_id = created["data"]["id"]
-    t0 = 1_700_000_800.0
+    t0 = time.time() - 120.0
     api.monitor_store.insert([_sample(device_id, t0, device_name="secret-router", rx_bps=10.0)])
     api.fleet.events.publish(_log(device_id, t0, "connect attempt"))
 
@@ -903,3 +975,113 @@ def test_export_never_contains_device_password(api):
     for path in paths:
         assert path.is_file()
         assert secret.encode("utf-8") not in path.read_bytes()
+
+
+# ---------------------------------------------------------------------------
+# Final fix wave C/F: >7-day range uses the 1-minute rollup; export streams
+# ---------------------------------------------------------------------------
+
+
+def test_export_includes_rollup_older_than_raw_retention(api):
+    """A 10-day-old sample (rolled into samples_1m) is in a 14-day export."""
+    now = time.time()
+    old_ts = now - 10 * 86400.0
+    recent_ts = now - 90.0
+    api.monitor_store.insert(
+        [
+            _sample(
+                api.device_a,
+                old_ts,
+                device_name="sampled-old",
+                rx_bps=50.0,
+                state="online",
+                ping_wan_loss=0.0,
+            ),
+            _sample(
+                api.device_a,
+                recent_ts,
+                device_name="sampled-recent",
+                rx_bps=100.0,
+                state="online",
+                ping_wan_loss=0.0,
+            ),
+        ]
+    )
+    # Roll the expired raw row into samples_1m and delete it from raw, exactly
+    # like the hourly prune does before this export runs.
+    pruned = api.monitor_store.prune(now)
+    assert pruned["raw_deleted"] >= 1
+    # The expired raw row is gone; the recent raw row is still at 5 s resolution.
+    assert api.monitor_store.query([api.device_a], 0.0, old_ts + 5.0, bucket_s=5) == []
+
+    job = _export(
+        api,
+        kind="samples",
+        start=now - 14 * 86400.0,
+        end=now,
+        client_type="all",
+    )
+    assert job["state"] == "done", job
+    assert job["result"]["rows"] == 2
+    rows = _parse_csv(Path(job["result"]["path"]).read_text(encoding="utf-8-sig"))
+    raw_floor = now - monitor_module.RAW_RETENTION_S
+    old_rows = [row for row in rows if float(row["ts"]) < raw_floor]
+    recent_rows = [row for row in rows if float(row["ts"]) >= raw_floor]
+    assert len(old_rows) == 1 and len(recent_rows) == 1
+    assert float(old_rows[0]["ts"]) == pytest.approx(math.floor(old_ts / 60.0) * 60.0)
+    assert float(old_rows[0]["rx_bps"]) == pytest.approx(50.0)
+    assert old_rows[0]["client_type"] == "wireless" and old_rows[0]["index"] == "0"
+    # The recent part keeps raw 5 s resolution (not rounded to a minute bucket).
+    assert float(recent_rows[0]["ts"]) == pytest.approx(recent_ts)
+    assert float(recent_rows[0]["rx_bps"]) == pytest.approx(100.0)
+    # The summary covers both parts in the same pass.
+    summary = _parse_csv(
+        Path(job["result"]["summary_path"]).read_text(encoding="utf-8-sig")
+    )
+    assert len(summary) == 1
+    assert summary[0]["samples"] == "2"
+    assert float(summary[0]["avg_rx_bps"]) == pytest.approx(75.0)
+    assert float(summary[0]["wan_ok_rate"]) == pytest.approx(1.0)
+
+
+def test_export_streams_rows_in_chunks_and_accumulates_summary(api, monkeypatch):
+    """Chunked cursor iteration feeds both the detail CSV and the summary."""
+    t0 = time.time() - 120.0
+    api.monitor_store.insert(
+        [
+            _sample(
+                api.device_a,
+                t0 + index * 5.0,
+                index=0,
+                rx_bps=float(index),
+                state="online",
+                ping_wan_loss=0.0,
+            )
+            for index in range(11)
+        ]
+    )
+    monkeypatch.setattr(monitor_module, "EXPORT_CHUNK_SIZE", 2)
+    chunks: list[int | None] = []
+    real_iter = api.monitor_store.iter_query
+
+    def spy(device_ids, start, end, bucket_s=5.0, *, client_type=None, chunk_size=None):
+        chunks.append(chunk_size)
+        return real_iter(
+            device_ids, start, end, bucket_s, client_type=client_type, chunk_size=chunk_size
+        )
+
+    monkeypatch.setattr(api.monitor_store, "iter_query", spy)
+    job = _export(api, kind="samples", start=t0 - 10.0, end=t0 + 100.0, client_type="all")
+    assert job["state"] == "done", job
+    assert chunks == [2]  # the whole range is recent -> raw part only
+    assert job["result"]["rows"] == 11
+    rows = _parse_csv(Path(job["result"]["path"]).read_text(encoding="utf-8-sig"))
+    assert [float(row["rx_bps"]) for row in rows] == [float(index) for index in range(11)]
+    assert [float(row["ts"]) for row in rows] == pytest.approx(
+        [t0 + index * 5.0 for index in range(11)]
+    )
+    summary = _parse_csv(
+        Path(job["result"]["summary_path"]).read_text(encoding="utf-8-sig")
+    )
+    assert summary[0]["samples"] == "11"
+    assert float(summary[0]["avg_rx_bps"]) == pytest.approx(5.0)

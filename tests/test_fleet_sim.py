@@ -20,7 +20,7 @@ from bpi_vif_manager.webapp.app import create_app
 from bpi_vif_manager.webapp.devices import DeviceStore
 from bpi_vif_manager.webapp.events import EventBus
 from bpi_vif_manager.webapp.fleet import FleetManager
-from bpi_vif_manager.webapp.jobs import JobManager
+from bpi_vif_manager.webapp.jobs import Job, JobManager
 from tests.test_web_api import wait_job
 
 SIM_URL = "http://mirror/f"
@@ -218,6 +218,56 @@ def test_fleet_sim_stop_fans_out(api: FleetApi):
         assert entry["state"] == "done", entry
         assert entry["result"] == {"stopped": 2}
         assert api.session(device_id).stop_calls == ["wireless"]
+
+
+def _defer_fleet_jobs(api: FleetApi, monkeypatch, kind: str):
+    """Capture the submitted fan-out job so the test can run it later."""
+    pending: list[tuple[Job, object]] = []
+    real_submit = api.fleet.jobs.submit
+
+    def defer(job_kind, fn, device_id=""):
+        if job_kind != kind:
+            return real_submit(job_kind, fn, device_id)
+        job = Job(job_kind, device_id=device_id)
+        pending.append((job, fn))
+        return job
+
+    monkeypatch.setattr(api.fleet.jobs, "submit", defer)
+    return pending
+
+
+def test_fleet_sim_start_snapshots_scope_at_request(api: FleetApi, monkeypatch):
+    """Narrowing the scope after acceptance must not change the fan-out targets."""
+    pending = _defer_fleet_jobs(api, monkeypatch, "fleet_sim_start")
+    body = start_sim(api)
+    assert body["ok"] is True, body
+    assert len(pending) == 1
+    job, fn = pending[0]
+    assert job.id == body["data"]["job_id"]
+
+    # Scope narrows after the request was accepted but before the job runs.
+    api.fleet.set_scope([api.ids[1]])
+    result = fn(job)
+    assert result["done"] == 2 and result["total"] == 2
+    assert set(result["per_device"]) == set(api.ids)
+    assert api.session(api.ids[0]).start_calls == [("wired", SIM_URL, 1.0, "all")]
+    assert api.session(api.ids[1]).start_calls == [("wired", SIM_URL, 1.0, "all")]
+
+
+def test_fleet_sim_stop_snapshots_scope_at_request(api: FleetApi, monkeypatch):
+    """The stop fan-out also uses the request-time scope, not a later one."""
+    pending = _defer_fleet_jobs(api, monkeypatch, "fleet_sim_stop")
+    body = stop_sim(api, client_type="wired")
+    assert body["ok"] is True, body
+    assert len(pending) == 1
+    job, fn = pending[0]
+
+    api.fleet.set_scope([api.ids[1]])
+    result = fn(job)
+    assert result["done"] == 2 and result["total"] == 2
+    assert set(result["per_device"]) == set(api.ids)
+    assert api.session(api.ids[0]).stop_calls == ["wired"]
+    assert api.session(api.ids[1]).stop_calls == ["wired"]
 
 
 # ---------------------------------------------------------------------------

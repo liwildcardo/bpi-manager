@@ -96,7 +96,11 @@ export interface FleetContextValue {
   scoped: DeviceState[];
   /** Ids of devices whose SSH session is currently connected. */
   connectedIds: string[];
-  refresh: () => Promise<void>;
+  /**
+   * Re-fetch fleet state. Resolves with the error message when the refresh
+   * failed (the failure is also stored in `error`), or `null` on success.
+   */
+  refresh: () => Promise<string | null>;
   lastSimConfig: SimConfig | null;
   setLastSimConfig: (cfg: SimConfig | null) => void;
   /** Latest per-device start result for wired / wireless simulation. */
@@ -211,7 +215,7 @@ export function FleetProvider({ children }: { children: ReactNode }): JSX.Elemen
   const scopeChainRef = useRef<Promise<void>>(Promise.resolve());
   // Latest `loadFleet`, for reconciling after a failed scope POST (declared
   // below; assigned right after its definition so closures can call it).
-  const loadFleetRef = useRef<(initial: boolean) => Promise<void>>(async () => undefined);
+  const loadFleetRef = useRef<(initial: boolean) => Promise<string | null>>(async () => null);
   const logIdRef = useRef(0);
   const refreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -288,7 +292,7 @@ export function FleetProvider({ children }: { children: ReactNode }): JSX.Elemen
   }, [commitScope]);
 
   const loadFleet = useCallback(
-    async (initial: boolean): Promise<void> => {
+    async (initial: boolean): Promise<string | null> => {
       const epochAtStart = epochRef.current;
       try {
         const data = await apiGetFleetState();
@@ -315,8 +319,14 @@ export function FleetProvider({ children }: { children: ReactNode }): JSX.Elemen
           writeScope(next, false);
         }
         setError(null);
+        return null;
       } catch (e) {
-        if (initial) setError(e instanceof ApiError ? e.message : String(e));
+        const message = e instanceof ApiError ? e.message : String(e);
+        // A failed manual/background refresh after a successful first load
+        // must not be silent: surface it in `error` (and to callers such as
+        // the Devices page refresh button, which get the message returned).
+        setError(message);
+        return message;
       } finally {
         if (initial) setLoading(false);
       }
@@ -326,9 +336,7 @@ export function FleetProvider({ children }: { children: ReactNode }): JSX.Elemen
   // Latest loader for the failed-POST reconciliation closure above.
   loadFleetRef.current = loadFleet;
 
-  const refresh = useCallback(async (): Promise<void> => {
-    await loadFleet(false);
-  }, [loadFleet]);
+  const refresh = useCallback(async (): Promise<string | null> => loadFleet(false), [loadFleet]);
 
   // ── SSE subscription + initial seed (one aggregated stream) ──
   useEffect(() => {
@@ -368,6 +376,12 @@ export function FleetProvider({ children }: { children: ReactNode }): JSX.Elemen
               ...patch,
               id: d.id,
               name: d.name,
+              // `host` / `username` in a session state frame are the LOGIN
+              // session values ("" before the first connect, stale after an
+              // inventory edit). The inventory record is canonical, so never
+              // let an SSE `state` merge blank or overwrite them.
+              host: d.host,
+              username: d.username,
               // A connected session proves the host is reachable even if the
               // probe-cache `online` flag has not caught up yet.
               online: d.online || Boolean(event.connected),

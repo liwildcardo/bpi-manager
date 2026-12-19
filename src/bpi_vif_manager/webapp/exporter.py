@@ -4,6 +4,13 @@ The builders are pure functions over plain dicts so they can be unit-tested
 without a fleet; the route (``POST /api/fleet/export``) gathers the rows over
 the current scope and runs them inside a job.
 
+Large exports are streamed: :class:`SampleCsvWriter` / :class:`EventCsvWriter`
+append rows to an already-open file (the route feeds them from a chunked
+SQLite cursor) and :class:`SummaryAccumulator` keeps only running per-client
+aggregates, so neither the detail CSV nor the summary ever needs every row in
+memory at once. :func:`sample_csv` / :func:`summary_csv` / :func:`events_csv`
+remain as string builders for small inputs and unit tests.
+
 Formats
 -------
 * ``sample_csv``: header is exactly :data:`monitor.SAMPLE_COLUMNS` (which
@@ -36,7 +43,7 @@ import re
 import time
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, TextIO
 
 from bpi_vif_manager.webapp.monitor import SAMPLE_COLUMNS
 
@@ -78,6 +85,19 @@ def _csv_text(header: tuple[str, ...], rows: list[list[Any]]) -> str:
     return buffer.getvalue()
 
 
+class SampleCsvWriter:
+    """Incrementally write the sample-detail CSV (header + rows) to a handle."""
+
+    def __init__(self, handle: TextIO) -> None:
+        self._writer = csv.writer(handle)
+        self._writer.writerow(SAMPLE_COLUMNS)
+        self.rows = 0
+
+    def write(self, row: dict) -> None:
+        self._writer.writerow([row.get(column, "") for column in SAMPLE_COLUMNS])
+        self.rows += 1
+
+
 def sample_csv(rows: list[dict]) -> str:
     """Return the samples CSV text; header is ``SAMPLE_COLUMNS`` as-is.
 
@@ -85,8 +105,11 @@ def sample_csv(rows: list[dict]) -> str:
     it with every row), so it must not be appended a second time. Missing
     columns become empty cells.
     """
-    out = [[row.get(column, "") for column in SAMPLE_COLUMNS] for row in rows]
-    return _csv_text(SAMPLE_COLUMNS, out)
+    buffer = io.StringIO(newline="")
+    writer = SampleCsvWriter(buffer)
+    for row in rows:
+        writer.write(row)
+    return buffer.getvalue()
 
 
 def _index_value(value: Any) -> int | str:
@@ -113,24 +136,15 @@ def _group_sort_key(key: tuple[str, str, int | str]) -> tuple[str, str, int, int
     return (device_id, client_type, 1, 0, index)
 
 
-def _numbers(rows: list[dict], column: str) -> list[float]:
-    """Numeric, finite readings for ``column``; ``None``/blank/non-numeric skipped."""
-    values: list[float] = []
-    for row in rows:
-        value = row.get(column)
-        if value is None or value == "" or isinstance(value, bool):
-            continue
-        try:
-            number = float(value)
-        except (TypeError, ValueError):
-            continue
-        if math.isfinite(number):
-            values.append(number)
-    return values
-
-
-def _mean(values: list[float]) -> float | None:
-    return sum(values) / len(values) if values else None
+def _finite_number(value: Any) -> float | None:
+    """A finite numeric reading; ``None``/blank/non-numeric/NaN/inf skipped."""
+    if value is None or value == "" or isinstance(value, bool):
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return number if math.isfinite(number) else None
 
 
 def _rounded(value: float | None, digits: int) -> float | str:
@@ -141,30 +155,81 @@ def _is_disconnect(row: dict) -> bool:
     return str(row.get("state") or "").strip().lower() == "disconnect"
 
 
-def _wan_ok_rate(rows: list[dict]) -> float | str:
-    """Share of WAN-probed samples with loss < 1.0; empty if nothing was probed.
+class SummaryAccumulator:
+    """Streaming per-client summary: only running aggregates are retained.
 
-    Samples without a ``ping_wan_loss`` reading (probe unavailable) are not
-    counted as attempts, so a probe outage neither helps nor hurts the rate.
+    ``add(row)`` folds one exported sample into its
+    ``(device_id, client_type, index)`` group and ``csv()`` renders the same
+    CSV as ``summary_csv(rows)`` without keeping the rows themselves.
     """
-    attempts = 0
-    successes = 0
-    for row in rows:
-        value = row.get("ping_wan_loss")
-        if value is None or value == "" or isinstance(value, bool):
-            continue
-        try:
-            loss = float(value)
-        except (TypeError, ValueError):
-            continue
-        if not math.isfinite(loss):
-            continue
-        attempts += 1
-        if loss < 1.0:
-            successes += 1
-    if attempts == 0:
-        return ""
-    return round(successes / attempts, 4)
+
+    def __init__(self) -> None:
+        self._groups: dict[tuple[str, str, int | str], dict[str, float | int]] = {}
+
+    def add(self, row: dict) -> None:
+        device_id = "" if row.get("device_id") is None else str(row.get("device_id"))
+        client_type = "" if row.get("client_type") is None else str(row.get("client_type"))
+        key = (device_id, client_type, _index_value(row.get("index")))
+        group = self._groups.get(key)
+        if group is None:
+            group = {
+                "samples": 0,
+                "rx_sum": 0.0,
+                "rx_count": 0,
+                "tx_sum": 0.0,
+                "tx_count": 0,
+                "rssi_sum": 0.0,
+                "rssi_count": 0,
+                "disconnect_count": 0,
+                "wan_attempts": 0,
+                "wan_ok": 0,
+            }
+            self._groups[key] = group
+        group["samples"] += 1
+        for column, prefix in (("rx_bps", "rx"), ("tx_bps", "tx"), ("rssi", "rssi")):
+            number = _finite_number(row.get(column))
+            if number is not None:
+                group[f"{prefix}_sum"] = float(group[f"{prefix}_sum"]) + number
+                group[f"{prefix}_count"] = int(group[f"{prefix}_count"]) + 1
+        if _is_disconnect(row):
+            group["disconnect_count"] = int(group["disconnect_count"]) + 1
+        loss = _finite_number(row.get("ping_wan_loss"))
+        if loss is not None:
+            group["wan_attempts"] = int(group["wan_attempts"]) + 1
+            if loss < 1.0:
+                group["wan_ok"] = int(group["wan_ok"]) + 1
+
+    def rows(self) -> list[list[Any]]:
+        out: list[list[Any]] = []
+        for key in sorted(self._groups, key=_group_sort_key):
+            group = self._groups[key]
+            rx_count = int(group["rx_count"])
+            tx_count = int(group["tx_count"])
+            rssi_count = int(group["rssi_count"])
+            attempts = int(group["wan_attempts"])
+            out.append(
+                [
+                    key[0],
+                    key[1],
+                    key[2],
+                    int(group["samples"]),
+                    _rounded(
+                        float(group["rx_sum"]) / rx_count if rx_count else None, 2
+                    ),
+                    _rounded(
+                        float(group["tx_sum"]) / tx_count if tx_count else None, 2
+                    ),
+                    _rounded(
+                        float(group["rssi_sum"]) / rssi_count if rssi_count else None, 2
+                    ),
+                    int(group["disconnect_count"]),
+                    round(int(group["wan_ok"]) / attempts, 4) if attempts else "",
+                ]
+            )
+        return out
+
+    def csv(self) -> str:
+        return _csv_text(SUMMARY_COLUMNS, self.rows())
 
 
 def summary_csv(rows: list[dict]) -> str:
@@ -174,32 +239,13 @@ def summary_csv(rows: list[dict]) -> str:
     deterministic order (device id, client type, index). ``rx_bps``/``tx_bps``/
     ``rssi`` averages ignore missing readings; ``disconnect_count`` counts
     samples in state ``"disconnect"``; ``wan_ok_rate`` is defined in
-    :func:`_wan_ok_rate`.
+    :class:`SummaryAccumulator` (share of WAN-probed samples with loss < 1.0;
+    empty when nothing was probed, so an outage neither helps nor hurts).
     """
-    groups: dict[tuple[str, str, int | str], list[dict]] = {}
+    accumulator = SummaryAccumulator()
     for row in rows:
-        device_id = "" if row.get("device_id") is None else str(row.get("device_id"))
-        client_type = "" if row.get("client_type") is None else str(row.get("client_type"))
-        key = (device_id, client_type, _index_value(row.get("index")))
-        groups.setdefault(key, []).append(row)
-
-    out: list[list[Any]] = []
-    for key in sorted(groups, key=_group_sort_key):
-        group = groups[key]
-        out.append(
-            [
-                key[0],
-                key[1],
-                key[2],
-                len(group),
-                _rounded(_mean(_numbers(group, "rx_bps")), 2),
-                _rounded(_mean(_numbers(group, "tx_bps")), 2),
-                _rounded(_mean(_numbers(group, "rssi")), 2),
-                sum(1 for row in group if _is_disconnect(row)),
-                _wan_ok_rate(group),
-            ]
-        )
-    return _csv_text(SUMMARY_COLUMNS, out)
+        accumulator.add(row)
+    return accumulator.csv()
 
 
 def _event_ts_text(value: Any) -> str:
@@ -218,15 +264,16 @@ def _event_ts_text(value: Any) -> str:
         return str(value)
 
 
-def events_csv(events: list[dict]) -> str:
-    """Return the event-log CSV text (``ts, device_id, level, text``).
+class EventCsvWriter:
+    """Incrementally write the event-log CSV (header + rows) to a handle."""
 
-    The caller is responsible for selecting the events (``type == "log"``,
-    in-scope device, time range); this builder only formats what it is given.
-    """
-    out: list[list[Any]] = []
-    for event in events:
-        out.append(
+    def __init__(self, handle: TextIO) -> None:
+        self._writer = csv.writer(handle)
+        self._writer.writerow(EVENT_COLUMNS)
+        self.rows = 0
+
+    def write(self, event: dict) -> None:
+        self._writer.writerow(
             [
                 _event_ts_text(event.get("ts")),
                 event.get("device_id", ""),
@@ -234,7 +281,20 @@ def events_csv(events: list[dict]) -> str:
                 event.get("text", ""),
             ]
         )
-    return _csv_text(EVENT_COLUMNS, out)
+        self.rows += 1
+
+
+def events_csv(events: list[dict]) -> str:
+    """Return the event-log CSV text (``ts, device_id, level, text``).
+
+    The caller selects the events (persisted ``events`` rows or the in-memory
+    fallback, in-scope device, time range); this builder only formats them.
+    """
+    buffer = io.StringIO(newline="")
+    writer = EventCsvWriter(buffer)
+    for event in events:
+        writer.write(event)
+    return buffer.getvalue()
 
 
 # ---------------------------------------------------------------------------
@@ -248,23 +308,14 @@ def _export_dir() -> Path:
     return Path.home() / ".bpi-fleet" / "exports"
 
 
-def _write_new_csv(path: Path, content: str) -> None:
-    """Create ``path`` exclusively and write ``content`` as UTF-8 with BOM.
+def open_export_file(kind: str) -> tuple[Path, TextIO]:
+    """Exclusively create ``fleet-{kind}-{ts}.csv`` and return (path, handle).
 
-    ``newline=""`` is required because the CSV text already uses CRLF; text
-    mode's default translation would turn it into ``\\r\\r\\n`` on Windows.
-    """
-    with path.open("x", encoding="utf-8-sig", newline="") as handle:
-        handle.write(content)
-
-
-def export_to_file(kind: str, content: str) -> Path:
-    """Write ``content`` to ``~/.bpi-fleet/exports/fleet-{kind}-{ts}.csv``.
-
-    ``kind`` becomes part of the filename, so only a single safe path segment
-    is accepted. The directory is created on demand. If a file with the same
-    second-stamp already exists, a ``-2``/``-3``... suffix is used rather than
-    overwriting it.
+    The handle is UTF-8 with BOM (``utf-8-sig``) and ``newline=""`` so the
+    CRLF line endings written by ``csv.writer`` are not translated a second
+    time on Windows. Callers stream rows with a writer class and close it via
+    ``with handle:``; :func:`export_to_file` uses the same naming rules for
+    whole-string writes.
     """
     if not isinstance(kind, str) or not _KIND_RE.fullmatch(kind):
         raise ValueError(f"invalid export kind: {kind!r}")
@@ -275,11 +326,26 @@ def export_to_file(kind: str, content: str) -> Path:
     suffix = 2
     while True:
         try:
-            _write_new_csv(candidate, content)
-            return candidate
+            handle = candidate.open("x", encoding="utf-8-sig", newline="")
         except FileExistsError:
             candidate = directory / f"{base}-{suffix}.csv"
             suffix += 1
+            continue
+        return candidate, handle
+
+
+def export_to_file(kind: str, content: str) -> Path:
+    """Write ``content`` to ``~/.bpi-fleet/exports/fleet-{kind}-{ts}.csv``.
+
+    ``kind`` becomes part of the filename, so only a single safe path segment
+    is accepted. The directory is created on demand. If a file with the same
+    second-stamp already exists, a ``-2``/``-3``... suffix is used rather than
+    overwriting it.
+    """
+    path, handle = open_export_file(kind)
+    with handle:
+        handle.write(content)
+    return path
 
 
 def export_summary(detail_path: Path | str, content: str) -> Path:

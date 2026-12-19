@@ -386,7 +386,10 @@ export default function DevicesTab(): JSX.Element {
     if (refreshing) return;
     setRefreshing(true);
     try {
-      await refresh();
+      const failure = await refresh();
+      // A failed refresh after a successful first load used to be silent;
+      // show it in the same dismissible banner as other device-page errors.
+      setOpError(failure ? t('shell_load_failed', { error: failure }) : null);
     } finally {
       setRefreshing(false);
     }

@@ -166,6 +166,15 @@ function jobFromEvent(event: JobEvent): JobInfo {
   };
 }
 
+/**
+ * Fetch one job's current snapshot (`GET /api/jobs/{id}`). Used as the
+ * authoritative reconciliation path when an SSE terminal frame was missed
+ * (e.g. a slow fan-out outliving the top bar's safety timer).
+ */
+export function apiGetJob(jobId: string): Promise<JobInfo> {
+  return get<JobInfo>(`/api/jobs/${encodeURIComponent(jobId)}`);
+}
+
 // Terminal job events are cached for the page lifetime so a job that finished
 // before `waitForJob` started listening still resolves immediately.
 const finishedJobs = new Map<string, JobInfo>();
@@ -221,7 +230,7 @@ export function waitForJob(jobId: string, timeoutMs = 600_000): Promise<JobInfo>
       if (event.job_id === jobId) finish(jobFromEvent(event));
     });
     poll = setInterval(() => {
-      get<JobInfo>(`/api/jobs/${encodeURIComponent(jobId)}`)
+      apiGetJob(jobId)
         .then((job) => finish(job))
         .catch(() => {
           /* transient polling failure – keep waiting for SSE/poll */

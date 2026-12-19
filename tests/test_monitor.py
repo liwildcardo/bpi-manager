@@ -8,6 +8,7 @@ byte deltas, prune idempotency, meta persistence and the never-crash run loop).
 
 from __future__ import annotations
 
+import re
 import shlex
 import sqlite3
 import threading
@@ -216,8 +217,22 @@ def _station_dump() -> str:
     )
 
 
+def _netdev_text(phy: tuple[int, int] = (5000, 7000), wcl: tuple[int, int] = (8000, 9000)) -> str:
+    return (
+        "Inter-|   Receive                                                |  Transmit\n"
+        " face |bytes    packets errs drop fifo frame compressed multicast"
+        "|bytes    packets errs drop fifo colls carrier compressed\n"
+        f"phy1-sta0: {phy[0]} 50 0 0 0 0 0 0 {phy[1]} 70 0 0 0 0 0 0\n"
+        f"  wcl0: {wcl[0]} 80 0 0 0 0 0 0 {wcl[1]} 90 0 0 0 0 0 0\n"
+        "  eth0: 1000 10 0 0 0 0 0 0 2000 20 0 0 0 0 0 0\n"
+    )
+
+
+_NETDEV_TEXT = _netdev_text()
+
+
 def _batch_output() -> str:
-    """Synthetic stdout of build_batch_command for phy1-sta0 + wcl0."""
+    """Hand-written stdout fixture for phy1-sta0 + wcl0 (all probes, http included)."""
     parts = [
         "@@phy1-sta0",
         _station_dump(),
@@ -235,14 +250,112 @@ def _batch_output() -> str:
         "#WAN",
         _ping_loss(),
         "##NETDEV",
-        "Inter-|   Receive                                                |  Transmit",
-        " face |bytes    packets errs drop fifo frame compressed multicast"
-        "|bytes    packets errs drop fifo colls carrier compressed",
-        "phy1-sta0: 5000 50 0 0 0 0 0 0 7000 70 0 0 0 0 0 0",
-        "  wcl0: 8000 80 0 0 0 0 0 0 9000 90 0 0 0 0 0 0",
-        "  eth0: 1000 10 0 0 0 0 0 0 2000 20 0 0 0 0 0 0",
+        _NETDEV_TEXT,
     ]
     return "\n".join(parts)
+
+
+def _run_generated_script(
+    cmd: str,
+    *,
+    stations: dict[str, str] | None = None,
+    pings: dict[tuple[str, str], str] | None = None,
+    dns_results: dict[str, tuple[int, int]] | None = None,
+    http_results: dict[str, tuple[str, float]] | None = None,
+    netdev: str = "",
+) -> str:
+    """Emulate the router shell for ``build_batch_command``'s script grammar.
+
+    This derives stdout from the **real generated script** with stub binaries
+    instead of a hand-written fixture, and frames it exactly like the remote
+    shell: ``echo``, ``ping``, ``iw``, ``cat`` end their lines with a newline,
+    while ``curl`` writes *exactly* its ``-w`` format (which only ends the line
+    because the script's format contains ``\\n``). Any script line the emulator
+    does not recognise fails the test, so it cannot silently drift from the
+    builder.
+    """
+    stations = stations or {}
+    pings = pings or {}
+    dns_results = dns_results or {}
+    http_results = http_results or {}
+    out: list[str] = []
+    env: dict[str, str] = {}
+    pending_dns: tuple[int, int] = (1, 0)
+    for line in cmd.splitlines():
+        if line.startswith("echo "):
+            arg = line[len("echo ") :]
+            if arg.startswith("'") and arg.endswith("'"):
+                text = arg[1:-1]
+            elif arg.startswith('"') and arg.endswith('"'):
+                # The only double-quoted echo is the DNS result; expand its vars.
+                arith = re.fullmatch(r"DNS \$(\w+) \$\(\( \((\w+) - (\w+)\) \* 10 \)\)", arg[1:-1])
+                assert arith, f"unhandled echo line: {line!r}"
+                rc_var, t1_var, t0_var = arith.groups()
+                elapsed = (int(env[t1_var]) - int(env[t0_var])) * 10
+                text = f"DNS {env[rc_var]} {elapsed}"
+            else:
+                text = arg
+            out.append(text + "\n")
+        elif line.startswith("iw dev "):
+            iface = shlex.split(line)[2]
+            out.append(stations.get(iface, ""))
+        elif line.startswith("ping "):
+            tokens = shlex.split(line)
+            iface = tokens[tokens.index("-I") + 1]
+            addr = [tok for tok in tokens if not tok.startswith("2>")][-1]
+            out.append(pings.get((iface, addr), ""))
+        elif line.startswith("_dns_t0="):
+            env["_dns_t0"] = "1000"
+        elif line.startswith("timeout "):
+            tokens = [tok for tok in shlex.split(line) if not tok.startswith((">", "2>"))]
+            assert tokens[0] == "timeout" and tokens[1] == str(probes.DNS_TIMEOUT_S), line
+            assert tokens[2] == "nslookup" and len(tokens) == 4, line
+            rc, elapsed_ms = dns_results.get(tokens[3], (1, 0))
+            env["_dns_rc"] = str(rc)
+            pending_dns = (rc, elapsed_ms)
+        elif line == "_dns_rc=$?":
+            env["_dns_rc"] = str(pending_dns[0])
+        elif line.startswith("_dns_t1="):
+            env["_dns_t1"] = str(int(env["_dns_t0"]) + pending_dns[1] // 10)
+        elif line.startswith("curl "):
+            tokens = shlex.split(line)
+            fmt = tokens[tokens.index("-w") + 1]
+            iface = tokens[tokens.index("--interface") + 1]
+            code, seconds = http_results.get(iface, ("000", 0.0))
+            rendered = fmt.replace("%{http_code}", code).replace("%{time_total}", f"{seconds:.6f}")
+            # curl -w interprets backslash escapes and adds no newline of its own.
+            out.append(rendered.replace("\\n", "\n").replace("\\t", "\t"))
+        elif line == "cat /proc/net/dev":
+            out.append(netdev)
+        else:
+            raise AssertionError(f"unhandled script line: {line!r}")
+    return "".join(out)
+
+
+def _stub_stdout(
+    cmd: str,
+    *,
+    wan: str = "8.8.8.8",
+    netdev: str | None = None,
+    http_results: dict[str, tuple[str, float]] | None = None,
+    dns_results: dict[str, tuple[int, int]] | None = None,
+) -> str:
+    """Run ``cmd`` for the standard two-client fleet: phy1-sta0 + wcl0."""
+    return _run_generated_script(
+        cmd,
+        stations={"phy1-sta0": _station_dump()},
+        pings={
+            ("phy1-sta0", "aa:bb:cc:dd:ee:ff"): _ping_ok("2.345"),
+            ("phy1-sta0", wan): _ping_loss(),
+            ("wcl0", "192.168.1.1"): _ping_ok("1.0"),
+            ("wcl0", wan): _ping_loss(),
+        },
+        dns_results=dns_results if dns_results is not None else {"www.baidu.com": (0, 20)},
+        http_results=http_results
+        if http_results is not None
+        else {"phy1-sta0": ("200", 0.123456), "wcl0": ("204", 0.05)},
+        netdev=_NETDEV_TEXT if netdev is None else netdev,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -331,15 +444,17 @@ def test_build_batch_command_contains_probes_and_quotes_values():
     assert "ping -I phy1-sta0 -c 1 -W 1 aa:bb:cc:dd:ee:ff 2>/dev/null" in lines
     assert "ping -I phy1-sta0 -c 1 -W 1 8.8.8.8 2>/dev/null" in lines
     assert "ping -I wcl0 -c 1 -W 1 192.168.1.100 2>/dev/null" in lines
-    # One DNS lookup per client iface, the domain resolved by the default resolver.
-    dns_lines = [line for line in lines if line.startswith("nslookup ")]
-    assert dns_lines == ["nslookup example.com >/dev/null 2>&1"] * 2
+    # One bounded DNS lookup per client iface, the domain resolved by the default resolver.
+    dns_lines = [line for line in lines if "nslookup " in line]
+    assert dns_lines == [f"timeout {probes.DNS_TIMEOUT_S} nslookup example.com >/dev/null 2>&1"] * 2
 
-    # One HTTP probe per client interface, bound to that interface.
+    # One HTTP probe per client interface, bound to that interface. The -w
+    # format ends with \n: curl does not append a newline by itself, so without
+    # it the next marker would be glued onto the HTTP result line.
     curl_lines = [line for line in lines if line.startswith("curl ")]
     assert len(curl_lines) == 2
     curl = next(line for line in curl_lines if "--interface phy1-sta0" in line)
-    assert "-w '%{http_code} %{time_total}'" in curl
+    assert "-w '%{http_code} %{time_total}\\n'" in curl
     assert "--max-time 3" in curl
     assert "http://example.com/health" in curl
     assert any("--interface wcl0" in line for line in curl_lines)
@@ -356,7 +471,7 @@ def test_build_batch_command_quotes_shell_metacharacters():
     assert f"echo {shlex.quote('@@' + hostile_iface)}" in cmd
     assert f"iw dev {q_iface} station dump" in cmd
     assert f"ping -I {q_iface} -c 1 -W 1 {q_addr}" in cmd
-    assert f"nslookup {shlex.quote('dns.example; id')}" in cmd
+    assert f"timeout {probes.DNS_TIMEOUT_S} nslookup {shlex.quote('dns.example; id')}" in cmd
     assert f"--interface {q_iface}" in cmd
     assert shlex.quote("http://x/'; id '") in cmd
     # The dangerous fragments only ever appear inside their shell quotes.
@@ -368,6 +483,7 @@ def test_build_batch_command_omits_optional_dns_and_http():
     targets = ProbeTargets(dns="", http_url="")
     cmd = build_batch_command(targets, [("wcl0", "10.0.0.1")])
     assert "nslookup" not in cmd
+    assert "timeout" not in cmd
     assert "curl" not in cmd
     assert "echo '#DNS'" not in cmd
     assert "echo '#HTTP'" not in cmd
@@ -383,11 +499,24 @@ def test_probe_targets_default_dns_is_domain_resolved_without_server_arg():
     assert targets.dut == "" and targets.wan == "223.5.5.5" and targets.http_url == ""
 
     cmd = build_batch_command(targets, [("wcl0", "10.0.0.1")])
-    dns_lines = [line for line in cmd.splitlines() if line.startswith("nslookup ")]
+    dns_lines = [line for line in cmd.splitlines() if "nslookup " in line]
     assert len(dns_lines) == 1
     # Exactly one operand (the domain): no second host/DNS-server argument.
     args = [tok for tok in shlex.split(dns_lines[0]) if not tok.startswith((">", "2>"))]
-    assert args == ["nslookup", "www.baidu.com"]
+    assert args == ["timeout", str(probes.DNS_TIMEOUT_S), "nslookup", "www.baidu.com"]
+
+
+def test_build_batch_command_bounds_dns_lookup_with_timeout():
+    # A stalled resolver must not run past the per-client budget that
+    # probe_device's SSH timeout estimate assumes (DNS_TIMEOUT_S == 3 s).
+    assert probes.DNS_TIMEOUT_S == 3
+    assert probes.HTTP_TIMEOUT_S == 3
+    targets = ProbeTargets(dns="stalled.example", http_url="http://example.com/health")
+    cmd = build_batch_command(targets, [("wcl0", "10.0.0.1")])
+    dns_lines = [line for line in cmd.splitlines() if "nslookup " in line]
+    assert dns_lines == [f"timeout {probes.DNS_TIMEOUT_S} nslookup stalled.example >/dev/null 2>&1"]
+    curl_line = next(line for line in cmd.splitlines() if line.startswith("curl "))
+    assert f"--max-time {probes.HTTP_TIMEOUT_S}" in curl_line
 
 
 def test_parse_batch_output_attributes_each_layer():
@@ -492,6 +621,56 @@ def test_probe_device_returns_empty_dict_on_any_failure(monkeypatch):
 
     monkeypatch.setattr(probes, "ssh_exec", failed)
     assert probes.probe_device("h", "u", [("wcl0", "10.0.0.1")], ProbeTargets()) == {}
+
+
+def test_builder_parser_roundtrip_with_http_url_configured(monkeypatch):
+    """Regression: curl -w output must end its line before the next marker.
+
+    stdout is derived from the real generated script (stub binaries, real shell
+    framing) with ``http_url`` configured. The HTTP result must not swallow the
+    next ``@@iface`` / ``##NETDEV`` marker: every iface keeps its http fields
+    and the netdev block still yields rx/tx bytes.
+    """
+    targets = ProbeTargets(wan="8.8.8.8", http_url="http://example.com/health")
+    clients = [("phy1-sta0", "aa:bb:cc:dd:ee:ff"), ("wcl0", "192.168.1.1")]
+    script = build_batch_command(targets, clients)
+    stdout = _stub_stdout(script)
+
+    # Framing: the HTTP result owns its line, followed by the next marker.
+    assert "200 0.123456\n@@wcl0\n" in stdout
+    assert "204 0.050000\n##NETDEV\n" in stdout
+    assert "##NETDEV" in stdout.splitlines()
+
+    parsed = parse_batch_output(stdout)
+    assert set(parsed) == {"phy1-sta0", "wcl0"}
+    assert parsed["phy1-sta0"]["http_code"] == 200
+    assert parsed["phy1-sta0"]["http_ms"] == pytest.approx(123.456)
+    assert parsed["wcl0"]["http_code"] == 204
+    assert parsed["wcl0"]["http_ms"] == pytest.approx(50.0)
+
+    monkeypatch.setattr(
+        probes,
+        "ssh_exec",
+        lambda *args, **kwargs: SimpleNamespace(stdout=stdout, stderr="", returncode=0),
+    )
+    result = probes.probe_device("192.168.1.1", "root", clients, targets)
+    assert set(result) == {"phy1-sta0", "wcl0"}
+    wireless = result["phy1-sta0"]
+    wired = result["wcl0"]
+    # HTTP parsed for every interface (previously None for all of them).
+    assert wireless["http_code"] == 200 and wireless["http_ms"] == pytest.approx(123.456)
+    assert wired["http_code"] == 204 and wired["http_ms"] == pytest.approx(50.0)
+    # Sections stay separate: each iface keeps its own ping/DNS/station data.
+    assert wireless["ping_dut_rtt"] == pytest.approx(2.345)
+    assert wired["ping_dut_rtt"] == pytest.approx(1.0)
+    assert wireless["ping_wan_loss"] == 1.0 and wired["ping_wan_loss"] == 1.0
+    assert wireless["dns_ok"] is True and wireless["dns_ms"] == pytest.approx(20.0)
+    assert wired["dns_ok"] is True and wired["dns_ms"] == pytest.approx(20.0)
+    assert wireless["tx_rate"] == pytest.approx(866.7) and wireless["rssi"] == -52
+    assert wired["tx_rate"] is None and wired["rssi"] is None
+    # ##NETDEV was still found after the HTTP lines: bytes were not lost.
+    assert (wireless["rx_bytes"], wireless["tx_bytes"]) == (5000, 7000)
+    assert (wired["rx_bytes"], wired["tx_bytes"]) == (8000, 9000)
 
 
 # ---------------------------------------------------------------------------
@@ -1004,13 +1183,79 @@ def test_sampler_default_probe_uses_ssh_batch(store, monkeypatch):
     row = rows[0]
     assert captured["host"] == "192.168.1.1" and captured["username"] == "root"
     assert "-I phy1-sta0 -c 1 -W 1 aa:bb:cc:dd:ee:ff" in captured["cmd"]
-    # The default config resolves a real domain through the router's resolver.
-    assert "nslookup www.baidu.com >/dev/null 2>&1" in captured["cmd"].splitlines()
+    # The default config resolves a real domain through the router's resolver,
+    # with the lookup bounded by BusyBox `timeout`.
+    assert (
+        f"timeout {probes.DNS_TIMEOUT_S} nslookup www.baidu.com >/dev/null 2>&1"
+        in captured["cmd"].splitlines()
+    )
     assert row["ping_dut_rtt"] == pytest.approx(2.345)
     assert row["ping_wan_loss"] == 1.0
     assert row["rssi"] == -52 and row["tx_rate"] == pytest.approx(866.7)
     assert row["rx_bytes"] == 5000 and row["tx_bytes"] == 7000
     assert row["state"] == "online"
+
+
+def test_sampler_default_probe_with_http_url_keeps_http_and_bandwidth(store, monkeypatch):
+    """End-to-end framing: real builder script + stub router shell + sampler.
+
+    With ``http_url`` configured both clients must keep their HTTP fields, and
+    the netdev block after the HTTP lines must still feed rx_bps/tx_bps.
+    """
+    events = _RecordingBus()
+    session = _FakeSession(
+        "a",
+        vif_statuses=[_vif_status(0)],
+        wired_statuses=[_wired_status(0)],
+        netdevs={0: "phy1-sta0"},
+    )
+    fleet = _FakeFleet(
+        events,
+        {"a": session},
+        records={"a": _FakeRecord("a", "192.168.1.1", "A")},
+    )
+    targets = ProbeTargets(wan="8.8.8.8", http_url="http://example.com/health")
+    expected_cmd = build_batch_command(
+        targets, [("phy1-sta0", "aa:bb:cc:dd:ee:ff"), ("wcl0", "192.168.1.1")]
+    )
+    counters = iter([(5000, 7000, 8000, 9000), (6000, 8000, 8500, 9500)])
+
+    def fake_ssh(host, username, cmd, timeout=15):
+        assert host == "192.168.1.1" and username == "root"
+        assert cmd == expected_cmd
+        phy_rx, phy_tx, wcl_rx, wcl_tx = next(counters)
+        netdev = _netdev_text((phy_rx, phy_tx), (wcl_rx, wcl_tx))
+        stdout = _stub_stdout(cmd, netdev=netdev)
+        return SimpleNamespace(stdout=stdout, stderr="", returncode=0)
+
+    monkeypatch.setattr(probes, "ssh_exec", fake_ssh)
+    sampler = MonitorSampler(fleet, store)  # default probe_fn == probes.probe_device
+    sampler.targets = targets
+
+    first_rows = sampler.sample_once(1000.0)
+    second_rows = sampler.sample_once(1005.0)
+    assert len(first_rows) == 2 and len(second_rows) == 2
+    first = {(r["client_type"], r["index"]): r for r in first_rows}
+    second = {(r["client_type"], r["index"]): r for r in second_rows}
+
+    wireless = second[("wireless", 0)]
+    wired = second[("wired", 0)]
+    # HTTP parsed for both interfaces even though http_url is configured.
+    assert wireless["http_code"] == 200 and wireless["http_ms"] == pytest.approx(123.456)
+    assert wired["http_code"] == 204 and wired["http_ms"] == pytest.approx(50.0)
+    assert wireless["dns_ok"] is True and wireless["dns_ms"] == pytest.approx(20.0)
+    assert wired["dns_ok"] is True and wired["dns_ms"] == pytest.approx(20.0)
+    # Netdev block still found: cumulative bytes and delta-derived rates for both.
+    assert (wireless["rx_bytes"], wireless["tx_bytes"]) == (6000, 8000)
+    assert (wired["rx_bytes"], wired["tx_bytes"]) == (8500, 9500)
+    assert first[("wireless", 0)]["rx_bps"] is None
+    assert first[("wired", 0)]["rx_bps"] is None
+    assert wireless["rx_bps"] == pytest.approx(200.0)  # (6000-5000)/5s
+    assert wireless["tx_bps"] == pytest.approx(200.0)  # (8000-7000)/5s
+    assert wired["rx_bps"] == pytest.approx(100.0)  # (8500-8000)/5s
+    assert wired["tx_bps"] == pytest.approx(100.0)  # (9500-9000)/5s
+    assert wireless["state"] == "online" and wired["state"] == "online"
+    assert wireless["ping_wan_loss"] == 1.0  # unreachable WAN never changes state
 
 
 def test_sampler_does_not_publish_when_store_insert_fails(store, monkeypatch):

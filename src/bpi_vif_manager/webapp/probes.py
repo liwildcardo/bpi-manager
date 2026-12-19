@@ -23,6 +23,10 @@ Wire format (all on stdout, one SSH call per device)::
     ...
     ##NETDEV
     <cat /proc/net/dev>
+
+Every output block is newline-terminated: in particular the curl ``-w`` format
+ends with ``\\n`` (curl itself does not append one), otherwise the next
+``@@<iface>`` / ``##NETDEV`` marker would be glued onto the HTTP result line.
 """
 
 from __future__ import annotations
@@ -44,6 +48,12 @@ _RX_RATE_RE = re.compile(r"^\s*rx bitrate:\s*([\d.]+)\s*MBit/s", re.M)
 _SIGNAL_RE = re.compile(r"^\s*signal:\s*(-?\d+)", re.M)
 _DNS_RESULT_RE = re.compile(r"^\s*DNS\s+(\d+)\s+(\d+(?:\.\d+)?)\s*$", re.M)
 _HTTP_RESULT_RE = re.compile(r"^\s*(\d{3})\s+(\d+(?:\.\d+)?)\s*$", re.M)
+
+# Hard upper bound for one DNS lookup on the router (BusyBox ``timeout``).
+# Mirrors the per-client 3 s DNS budget in probe_device's SSH timeout estimate.
+DNS_TIMEOUT_S = 3
+# Hard upper bound for one HTTP request on the router (curl --max-time).
+HTTP_TIMEOUT_S = 3
 
 
 @dataclass(frozen=True)
@@ -135,18 +145,25 @@ def build_batch_command(targets: ProbeTargets, clients: list[tuple[str, str]]) -
             lines.append(f"echo {shlex.quote('#DNS')}")
             # targets.dns is a domain name resolved through the router's default
             # resolver: ``nslookup <domain>`` with no explicit server argument.
+            # A stalled resolver must not blow the SSH budget: bound the lookup
+            # with BusyBox ``timeout`` (a timed-out lookup exits non-zero -> dns_ok False).
             # Time it with /proc/uptime centiseconds (no date %N needed).
             lines.append("_dns_t0=$(cut -d' ' -f1 /proc/uptime | tr -d '.')")
-            lines.append(f"nslookup {shlex.quote(targets.dns)} >/dev/null 2>&1")
+            lines.append(
+                f"timeout {DNS_TIMEOUT_S} nslookup {shlex.quote(targets.dns)} >/dev/null 2>&1"
+            )
             lines.append("_dns_rc=$?")
             lines.append("_dns_t1=$(cut -d' ' -f1 /proc/uptime | tr -d '.')")
             lines.append('echo "DNS $_dns_rc $(( (_dns_t1 - _dns_t0) * 10 ))"')
 
         if targets.http_url:
             lines.append(f"echo {shlex.quote('#HTTP')}")
+            # curl -w does NOT append a newline: without the trailing \n in the
+            # format the next @@iface / ##NETDEV marker would be glued to this
+            # line and corrupt every later section of the batch output.
             lines.append(
-                f"curl -s -o /dev/null -w '%{{http_code}} %{{time_total}}' "
-                f"--interface {q_iface} --max-time 3 "
+                f"curl -s -o /dev/null -w '%{{http_code}} %{{time_total}}\\n' "
+                f"--interface {q_iface} --max-time {HTTP_TIMEOUT_S} "
                 f"{shlex.quote(targets.http_url)} 2>/dev/null"
             )
     lines.append(f"echo {shlex.quote('##NETDEV')}")
@@ -256,10 +273,16 @@ def probe_device(
     """
     try:
         cmd = build_batch_command(targets, clients)
-        # Worst case per client: two 1 s pings plus optional DNS/HTTP probes
-        # (3 s each). A fixed 15 s timeout would turn a large, all-unreachable
-        # batch into {} and lose the per-client loss == 1.0 readings.
-        per_client = 2.0 + (3.0 if targets.dns else 0.0) + (3.0 if targets.http_url else 0.0)
+        # Worst case per client: two 1 s pings plus the optional probes, which
+        # the script itself bounds (``timeout DNS_TIMEOUT_S nslookup`` and
+        # ``curl --max-time HTTP_TIMEOUT_S``). A fixed 15 s timeout would turn
+        # a large, all-unreachable batch into {} and lose the per-client
+        # loss == 1.0 readings.
+        per_client = (
+            2.0
+            + (float(DNS_TIMEOUT_S) if targets.dns else 0.0)
+            + (float(HTTP_TIMEOUT_S) if targets.http_url else 0.0)
+        )
         timeout = int(max(15.0, per_client * len(clients) + 10.0))
         result = ssh_exec(host, username, cmd, timeout=timeout)
         text = result.stdout or ""

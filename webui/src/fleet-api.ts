@@ -277,7 +277,15 @@ export interface DeviceRecord {
   online: boolean;
 }
 
-/** Device state as pushed by `GET /api/fleet/state`: session snapshot + inventory. */
+/**
+ * Device state as pushed by `GET /api/fleet/state`: session snapshot + inventory.
+ *
+ * The inventory fields win over the session snapshot (`id`, `name`, `host`,
+ * `username`, `online`). In particular `username` is always the stored record
+ * username: the session's own username is "" until the first connect and
+ * keeps the previous login name after an edit. Edit/Test prefill still reads
+ * the canonical record from `GET /api/devices` itself.
+ */
 export interface DeviceState extends AppState, DeviceRecord {
   /** Present on the wire (session snapshot key); equals `id`. */
   device_id?: string;

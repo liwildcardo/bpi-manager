@@ -154,7 +154,9 @@ export default function DeviceDetail({ deviceId }: DeviceDetailProps): JSX.Eleme
   // ── LAN IP ──
   const onLanApply = async () => {
     const ip = lanIp.trim();
-    if (!ip || lanBusy) return;
+    // Pressing Enter in the input must respect the same disabled state as the
+    // Apply button: no LAN operation while the session is disconnected.
+    if (!connected || !ip || lanBusy) return;
     if (captureRunning || lanLocked) {
       message.warning(t('lan_ip_busy'));
       return;
@@ -178,12 +180,10 @@ export default function DeviceDetail({ deviceId }: DeviceDetailProps): JSX.Eleme
       await refresh();
       await loadSys();
     } catch (e) {
-      const err = e instanceof ApiError ? e : new ApiError(String(e));
-      if (err.stage === 'reconnect') {
-        message.error(t('lan_ip_reconnect_error', { ip, error: err.message }), 12);
-      } else {
-        message.error(t('lan_ip_write_error', { error: err.message }), 8);
-      }
+      // Job errors only carry `message` (no `stage` in the fleet backend), so
+      // the old `stage === 'reconnect'` branch was unreachable dead code.
+      const detail = e instanceof ApiError ? e.message : String(e);
+      message.error(t('lan_ip_write_error', { error: detail }), 8);
     } finally {
       setLanBusy(false);
     }
@@ -241,9 +241,16 @@ export default function DeviceDetail({ deviceId }: DeviceDetailProps): JSX.Eleme
               {t('dev_sys_loading')}
             </span>
           ) : null}
-          {connected && sysError && !sys ? (
-            <span className="devdetail__note devdetail__note--warn" role="status" aria-live="polite">
-              {t('dev_sys_unavailable')}
+          {connected && sysError ? (
+            <span
+              className="devdetail__note devdetail__note--warn"
+              role="status"
+              aria-live="polite"
+              data-detail-sys-note={sys ? 'stale' : 'unavailable'}
+            >
+              {/* A failed poll after a good frame keeps the last readings — say
+                  so, or stale numbers would look live. */}
+              {sys ? t('dev_sys_stale') : t('dev_sys_unavailable')}
             </span>
           ) : null}
         </div>

@@ -259,6 +259,12 @@ class FleetManager:
                     "id": rec.id,
                     "name": rec.name,
                     "host": rec.host,
+                    # Inventory credentials are canonical. The session's
+                    # username is "" until _on_connected and keeps the old
+                    # login name after an inventory edit, so let the record
+                    # win (same as host/name above) — the Devices UI prefills
+                    # Edit/Test and builds PATCH bodies from this row.
+                    "username": rec.username,
                     "online": online,
                 }
             )

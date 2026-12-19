@@ -497,6 +497,31 @@ def test_state_snapshot_reports_offline_devices(world):
     assert [r["online"] for r in rows] == [False, False]
 
 
+def test_state_snapshot_uses_inventory_username(world):
+    """The inventory record's username wins over the session snapshot.
+
+    A freshly added / never-connected device has ``session.username == ""``
+    (the real DeviceSession default) until ``_on_connected``; a connected
+    session can also keep the previous login name after the stored username
+    changes. The Devices UI prefills Edit/Test from this snapshot, so the
+    canonical record username must always be the one exposed.
+    """
+    fleet = world.fleet
+    rec = fleet.add_device("10.0.0.3", "admin", "pw-admin", name="gamma")
+    session = fleet.session(rec.id)
+    assert session.manager is None  # never connected
+    original = session.state_snapshot
+    session.state_snapshot = lambda: {**original(), "username": "stale-session-user"}  # type: ignore[method-assign]
+
+    row = next(r for r in fleet.state_snapshot()["devices"] if r["id"] == rec.id)
+    assert row["username"] == "admin"
+
+    # Rotating the stored username shows up immediately, before any reconnect.
+    fleet.update_device(rec.id, username="operator")
+    row = next(r for r in fleet.state_snapshot()["devices"] if r["id"] == rec.id)
+    assert row["username"] == "operator"
+
+
 def test_state_snapshot_cold_cache_never_probes_and_returns_promptly(world):
     fleet = world.fleet
     assert world.probe_calls == []

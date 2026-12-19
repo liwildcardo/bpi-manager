@@ -474,6 +474,15 @@ export const translations: Translations = {
     zh: '主机或凭据的修改在下次连接时生效（先断开，再在通道条上重新连接）。',
   },
   dev_host_required: { en: 'Enter a host or IP address.', zh: '请填写主机地址或 IP。' },
+  dev_username_required: { en: 'Enter a username.', zh: '请填写用户名。' },
+  dev_prefill_failed: {
+    en: 'Could not load the saved router record: {error}',
+    zh: '无法读取已保存的设备记录：{error}',
+  },
+  dev_prefill_missing: {
+    en: 'The router record is no longer in the inventory; refresh and try again.',
+    zh: '设备清单中找不到该记录，请刷新后重试。',
+  },
   dev_name: { en: 'Name', zh: '名称' },
   dev_name_optional: { en: 'Name (optional)', zh: '备注名（可选）' },
   dev_name_placeholder: { en: 'e.g. Living-room router', zh: '例如：客厅主路由' },
@@ -506,6 +515,10 @@ export const translations: Translations = {
   dev_sys_unavailable: {
     en: 'System info unavailable — retrying every 5 s.',
     zh: '系统信息不可用，每 5 秒自动重试。',
+  },
+  dev_sys_stale: {
+    en: 'System info refresh failed — showing the last reading; retrying every 5 s.',
+    zh: '系统信息刷新失败——显示上次读数，每 5 秒自动重试。',
   },
   dev_col_lamp: { en: 'Lamp', zh: '灯' },
   dev_col_clients: { en: 'Clients', zh: '客户端数' },

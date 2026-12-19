@@ -14,9 +14,16 @@
  * Credentials only ever travel browser → backend on add/edit/test. The stored
  * password is never returned by the API, so testing an existing row asks for
  * the password again in the test modal instead of reading it back.
+ *
+ * Edit/test prefill comes from the canonical inventory record
+ * (`GET /api/devices`), never from `fleet.devices[].username`: that field is
+ * the live session snapshot, which is empty before the first connect and may
+ * still hold the old login name after an edit. Edit Save sends only the
+ * fields the user actually changed, so an untouched username can never
+ * overwrite the stored credential.
  */
 
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   Alert,
   App as AntdApp,
@@ -31,9 +38,11 @@ import {
   ApiError,
   apiAddDevice,
   apiDisconnect,
+  apiListDevices,
   apiRemoveDevice,
   apiTestConnection,
   apiUpdateDevice,
+  type DeviceRecord,
   type DeviceState,
   type UpdateDeviceInput,
 } from '../fleet-api';
@@ -46,11 +55,18 @@ type FormMode = 'add' | 'edit' | 'test';
 
 interface FormState {
   mode: FormMode;
-  device: DeviceState | null;
+  /** Canonical inventory row (from GET /api/devices), never the session snapshot. */
+  record: DeviceRecord | null;
 }
 
 function targetLabel(device: { name?: string; host: string }): string {
   return device.name ? `${device.name} (${device.host})` : device.host;
+}
+
+function indexRecords(list: DeviceRecord[]): Record<string, DeviceRecord> {
+  const out: Record<string, DeviceRecord> = {};
+  for (const rec of list) out[rec.id] = rec;
+  return out;
 }
 
 function lampFor(device: DeviceState, simRunning: boolean): 'on' | 'sim' | 'off' {
@@ -62,22 +78,22 @@ function lampFor(device: DeviceState, simRunning: boolean): 'on' | 'sim' | 'off'
 
 interface DeviceFormModalProps {
   mode: FormMode;
-  device: DeviceState | null;
+  record: DeviceRecord | null;
   onClose: () => void;
-  /** Re-fetch fleet state after a successful add/edit. */
-  onSaved: () => Promise<void>;
+  /** Cache the saved inventory row, then re-fetch fleet state. */
+  onSaved: (record?: DeviceRecord) => Promise<void>;
 }
 
-function DeviceFormModal({ mode, device, onClose, onSaved }: DeviceFormModalProps): JSX.Element {
+function DeviceFormModal({ mode, record, onClose, onSaved }: DeviceFormModalProps): JSX.Element {
   const { t } = useI18n();
   const { message } = AntdApp.useApp();
 
-  const [host, setHost] = useState(mode === 'add' ? '' : (device?.host ?? ''));
+  const [host, setHost] = useState(mode === 'add' ? '' : (record?.host ?? ''));
   const [username, setUsername] = useState(
-    mode === 'add' ? 'root' : (device?.username ?? 'root')
+    mode === 'add' ? 'root' : (record?.username ?? '')
   );
   const [password, setPassword] = useState('');
-  const [name, setName] = useState(mode === 'add' ? '' : (device?.name ?? ''));
+  const [name, setName] = useState(mode === 'add' ? '' : (record?.name ?? ''));
   const [busy, setBusy] = useState<'test' | 'save' | null>(null);
   const [formError, setFormError] = useState<string | null>(null);
   const [testResult, setTestResult] = useState<{ ok: boolean; text: string } | null>(null);
@@ -94,8 +110,15 @@ function DeviceFormModal({ mode, device, onClose, onSaved }: DeviceFormModalProp
       setTestResult(null);
       return null;
     }
-    // Same fallback the old connect form used: an empty username means root.
-    return { host: cleanHost, username: username.trim() || 'root' };
+    const cleanUsername = username.trim();
+    if (!cleanUsername) {
+      // Never silently turn an emptied field into "root": on an existing
+      // non-root device that would silently rewrite the stored credential.
+      setFormError(t('dev_username_required'));
+      setTestResult(null);
+      return null;
+    }
+    return { host: cleanHost, username: cleanUsername };
   };
 
   const handleTest = async () => {
@@ -144,18 +167,27 @@ function DeviceFormModal({ mode, device, onClose, onSaved }: DeviceFormModalProp
           name: name.trim(),
         });
         message.success(t('dev_add_ok', { host: rec.host || target.host }), 5);
-      } else if (device) {
-        const changes: UpdateDeviceInput = {
-          host: target.host,
-          username: target.username,
-          name: name.trim(),
-        };
+        await onSaved(rec);
+      } else if (record) {
+        // Diff against the canonical record: only fields the user actually
+        // changed are PATCHed. An untouched (or prefilled) username is never
+        // sent, so a session-snapshot mismatch cannot corrupt the inventory.
+        const cleanName = name.trim();
+        const changes: UpdateDeviceInput = {};
+        if (target.host !== record.host) changes.host = target.host;
+        if (target.username !== record.username) changes.username = target.username;
+        if (cleanName !== record.name) changes.name = cleanName;
         // Optional on edit: only send the password when a new one was typed.
         if (password) changes.password = password;
-        const rec = await apiUpdateDevice(device.id, changes);
+        if (Object.keys(changes).length === 0) {
+          // Nothing to save (e.g. user pressed Save without editing).
+          onClose();
+          return;
+        }
+        const rec = await apiUpdateDevice(record.id, changes);
         message.success(t('dev_edit_ok', { host: rec.host || target.host }), 5);
+        await onSaved(rec);
       }
-      await onSaved();
       onClose();
     } catch (e) {
       const detail = e instanceof ApiError ? e.message : String(e);
@@ -297,10 +329,13 @@ function DeviceFormModal({ mode, device, onClose, onSaved }: DeviceFormModalProp
             disabled={busy !== null}
           />
         </label>
-        <p className="devmodal__hint">
-          {mode === 'edit' ? t('dev_password_keep') : t('dev_password_hint')}
-        </p>
-        {mode === 'edit' ? <p className="devmodal__hint">{t('dev_edit_hint')}</p> : null}
+        {mode === 'add' ? <p className="devmodal__hint">{t('dev_password_hint')}</p> : null}
+        {mode === 'edit' ? (
+          <>
+            <p className="devmodal__hint">{t('dev_password_keep')}</p>
+            <p className="devmodal__hint">{t('dev_edit_hint')}</p>
+          </>
+        ) : null}
       </div>
     </Modal>
   );
@@ -315,13 +350,32 @@ export default function DevicesTab(): JSX.Element {
 
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [formState, setFormState] = useState<FormState | null>(null);
-  const [disconnectingId, setDisconnectingId] = useState<string | null>(null);
+  const [disconnectingIds, setDisconnectingIds] = useState<string[]>([]);
   const [removingId, setRemovingId] = useState<string | null>(null);
   const [refreshing, setRefreshing] = useState(false);
   const [opError, setOpError] = useState<string | null>(null);
+  // Canonical inventory rows (GET /api/devices), used to prefill Edit/Test.
+  // `fleet.devices[].username` is the session snapshot and may be empty/stale.
+  const inventoryRef = useRef<Record<string, DeviceRecord>>({});
+  const disconnectingRef = useRef<Set<string>>(new Set());
 
   const devices = fleet.devices;
   const onlineCount = devices.filter((d) => d.online || d.connected).length;
+
+  // Warm the cache on mount; opening Edit/Test re-fetches the list anyway.
+  useEffect(() => {
+    let live = true;
+    void apiListDevices()
+      .then((list) => {
+        if (live) inventoryRef.current = indexRecords(list);
+      })
+      .catch(() => {
+        /* on-demand openEdit/openTest retries and reports the error */
+      });
+    return () => {
+      live = false;
+    };
+  }, []);
 
   // A removed (or externally pruned) row must not leave a dangling selection.
   useEffect(() => {
@@ -344,23 +398,55 @@ export default function DevicesTab(): JSX.Element {
 
   const openAdd = () => {
     setOpError(null);
-    setFormState({ mode: 'add', device: null });
+    setFormState({ mode: 'add', record: null });
   };
 
-  const openEdit = (d: DeviceState) => {
-    setOpError(null);
-    setFormState({ mode: 'edit', device: d });
+  // Prefill for Edit/Test always comes from the canonical inventory record
+  // (fresh GET /api/devices, falling back to the last cached list). The row's
+  // session `username` is not trustworthy: "" before the first connect and
+  // the previous login after an edit.
+  const loadRecord = async (id: string): Promise<DeviceRecord | null> => {
+    try {
+      inventoryRef.current = indexRecords(await apiListDevices());
+    } catch (e) {
+      const cached = inventoryRef.current[id];
+      if (cached) return cached;
+      const detail = e instanceof ApiError ? e.message : String(e);
+      message.error(t('dev_prefill_failed', { error: detail }), 8);
+      return null;
+    }
+    const rec = inventoryRef.current[id];
+    if (!rec) {
+      message.error(t('dev_prefill_missing'), 8);
+      return null;
+    }
+    return rec;
   };
 
-  const openTest = (d: DeviceState) => {
+  const openEdit = async (d: DeviceState) => {
     setOpError(null);
-    setFormState({ mode: 'test', device: d });
+    const record = await loadRecord(d.id);
+    if (record) setFormState({ mode: 'edit', record });
+  };
+
+  const openTest = async (d: DeviceState) => {
+    setOpError(null);
+    const record = await loadRecord(d.id);
+    if (record) setFormState({ mode: 'test', record });
+  };
+
+  const handleSaved = async (record?: DeviceRecord): Promise<void> => {
+    if (record) inventoryRef.current[record.id] = record;
+    await refresh();
   };
 
   const handleDisconnect = async (d: DeviceState) => {
-    if (disconnectingId) return;
+    // Per-device guard: other rows stay clickable and each in-flight row is
+    // disabled on its own, so a click never silently does nothing.
+    if (disconnectingRef.current.has(d.id)) return;
+    disconnectingRef.current.add(d.id);
+    setDisconnectingIds(Array.from(disconnectingRef.current));
     setOpError(null);
-    setDisconnectingId(d.id);
     try {
       await apiDisconnect(d.id);
       message.success(t('dev_disconnect_ok', { target: targetLabel(d) }), 4);
@@ -371,7 +457,8 @@ export default function DevicesTab(): JSX.Element {
       setOpError(text);
       message.error(text, 8);
     } finally {
-      setDisconnectingId(null);
+      disconnectingRef.current.delete(d.id);
+      setDisconnectingIds(Array.from(disconnectingRef.current));
     }
   };
 
@@ -396,6 +483,7 @@ export default function DevicesTab(): JSX.Element {
           // Resolves only after the cleanup + delete job finishes; a failed
           // cleanup rejects here and the backend keeps the inventory record.
           await apiRemoveDevice(d.id);
+          delete inventoryRef.current[d.id];
           setSelectedId((prev) => (prev === d.id ? null : prev));
           await refresh();
           message.success(t('dev_remove_ok'), 5);
@@ -489,7 +577,7 @@ export default function DevicesTab(): JSX.Element {
         const expanded = selectedId === d.id;
         const isSolo =
           scope.restore !== null && scope.ids.length === 1 && scope.ids[0] === d.id;
-        const disconnecting = disconnectingId === d.id;
+        const disconnecting = disconnectingIds.includes(d.id);
         const removing = removingId === d.id;
         return (
           <div className="devices__actions" onClick={(e) => e.stopPropagation()}>
@@ -506,7 +594,7 @@ export default function DevicesTab(): JSX.Element {
               type="button"
               className="devices__act"
               data-action="dev-test"
-              onClick={() => openTest(d)}
+              onClick={() => void openTest(d)}
             >
               {t('dev_test')}
             </button>
@@ -514,7 +602,7 @@ export default function DevicesTab(): JSX.Element {
               type="button"
               className="devices__act"
               data-action="dev-edit"
-              onClick={() => openEdit(d)}
+              onClick={() => void openEdit(d)}
             >
               {t('dev_edit')}
             </button>
@@ -641,11 +729,11 @@ export default function DevicesTab(): JSX.Element {
 
       {formState ? (
         <DeviceFormModal
-          key={`${formState.mode}-${formState.device?.id ?? 'new'}`}
+          key={`${formState.mode}-${formState.record?.id ?? 'new'}`}
           mode={formState.mode}
-          device={formState.device}
+          record={formState.record}
           onClose={() => setFormState(null)}
-          onSaved={refresh}
+          onSaved={handleSaved}
         />
       ) : null}
     </div>

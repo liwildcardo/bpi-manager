@@ -24,6 +24,9 @@ BASE = ""
 
 def make_client(monkeypatch, tmp_path) -> TestClient:
     global BASE
+    # Isolate the persisted language/last-host config before FleetManager
+    # __init__ reads it (i18n.load_language).
+    monkeypatch.setattr(web_i18n, "config_path", lambda: tmp_path / "bpi-vif-manager.json")
     events = EventBus()
     jobs = JobManager(events)
     store = DeviceStore(
@@ -32,7 +35,6 @@ def make_client(monkeypatch, tmp_path) -> TestClient:
         decrypt=lambda cipher: cipher.removeprefix("enc:"),
     )
     fleet = FleetManager(events, jobs, store, probe=lambda host: False)
-    monkeypatch.setattr(web_i18n, "config_path", lambda: tmp_path / "bpi-vif-manager.json")
     monkeypatch.setattr(session_mod, "WirelessManager", FakeWirelessManager)
     monkeypatch.setattr(session_mod, "WiredManager", FakeWiredManager)
     monkeypatch.setattr(session_mod, "UbusClient", FakeUbusClient)

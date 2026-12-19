@@ -317,7 +317,10 @@ def test_device_test_route_returns_job(api):
 
 
 def test_unknown_device_404_envelope(api):
+    # The "404" is the envelope's not_found code; like the unknown-job route,
+    # the HTTP status stays 200 and the failure is carried in the envelope.
     resp = api.client.get("/api/devices/nope/state")
+    assert resp.status_code == 200
     body = resp.json()
     assert body["ok"] is False
     assert body["error"]["code"] == "not_found"
@@ -378,6 +381,25 @@ def test_unknown_device_not_found_on_inventory_mutations(api, method, kwargs):
     body = resp.json()
     assert body["ok"] is False, body
     assert body["error"]["code"] == "not_found", body
+
+
+@pytest.mark.parametrize(
+    ("method", "path", "kwargs"),
+    [
+        ("get", "/api/state", {}),
+        ("post", "/api/connect", {}),
+        ("post", "/api/disconnect", {}),
+        ("get", "/api/system/info", {}),
+        ("get", "/api/vifs/status", {}),
+        ("post", "/api/vifs/delete", {"json": {"indices": [0]}}),
+        ("get", "/api/simulation/status", {}),
+        ("post", "/api/simulation/start", {"json": {"url": "http://mirror/f"}}),
+    ],
+)
+def test_old_unprefixed_device_routes_are_gone(api, method, path, kwargs):
+    """The old single-device URLs moved under /api/devices/{id}; none are served."""
+    resp = getattr(api.client, method)(path, **kwargs)
+    assert resp.status_code in (404, 405), (path, resp.status_code)
 
 
 def test_connect_uses_stored_credentials(api):

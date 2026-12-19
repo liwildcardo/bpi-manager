@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import sys
 
+from bpi_vif_manager.webapp import i18n as web_i18n
 from bpi_vif_manager.webapp import launcher
+from bpi_vif_manager.webapp.devices import DeviceStore
+from bpi_vif_manager.webapp.fleet import FleetManager
 
 
 def test_reuse_opens_browser_and_skips_server(monkeypatch):
@@ -59,14 +62,35 @@ def test_sweep_only_when_frozen(monkeypatch, tmp_path):
     assert sweeps == []
 
 
-def test_no_instance_starts_server(monkeypatch):
+def test_no_instance_starts_server(monkeypatch, tmp_path):
     probe_calls = []
     runs = []
     created = []
+    fleet_probe_hosts: list[str] = []
+    stores: list[DeviceStore] = []
 
     def _probe(host):
         probe_calls.append(host)
         return None
+
+    def _offline_probe(host):
+        # Never dial a real router from this unit test; the tmp inventory is empty.
+        fleet_probe_hosts.append(host)
+        return False
+
+    def _tmp_store():
+        # Isolated inventory: the test must never read the user's real
+        # ~/.bpi-fleet/devices.json (or a corrupt one) nor probe its hosts.
+        store = DeviceStore(
+            path=tmp_path / "devices.json",
+            encrypt=lambda password: "enc:" + password,
+            decrypt=lambda cipher: cipher.removeprefix("enc:"),
+        )
+        stores.append(store)
+        return store
+
+    def _tmp_fleet(events, jobs, store):
+        return FleetManager(events, jobs, store, probe=_offline_probe)
 
     class FakeServer:
         def __init__(self, config):
@@ -75,6 +99,9 @@ def test_no_instance_starts_server(monkeypatch):
         def run(self):
             runs.append(self)
 
+    monkeypatch.setattr(web_i18n, "config_path", lambda: tmp_path / "bpi-vif-manager.json")
+    monkeypatch.setattr(launcher, "DeviceStore", _tmp_store)
+    monkeypatch.setattr(launcher, "FleetManager", _tmp_fleet)
     monkeypatch.setattr(launcher, "find_running_instance", _probe)
     monkeypatch.setattr(launcher.uvicorn, "Server", FakeServer)
     monkeypatch.setattr(launcher, "find_free_port", lambda host, start, tries=20: start)
@@ -84,3 +111,7 @@ def test_no_instance_starts_server(monkeypatch):
     assert probe_calls == ["127.0.0.1"]
     assert len(created) == 1
     assert len(runs) == 1
+    # The fleet was wired to the tmp inventory and never probed any host.
+    assert len(stores) == 1
+    assert stores[0].path == tmp_path / "devices.json"
+    assert fleet_probe_hosts == []

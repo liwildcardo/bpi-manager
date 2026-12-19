@@ -15,11 +15,12 @@
  * import from `fleet-api`. The old API functions in `api.ts` are not used by
  * the new shell.
  *
- * NOTE for inventory callers: `POST /api/devices` and `PATCH /api/devices/{id}`
- * return the backend's lightweight inventory view (`id`, `host`, `username`,
- * `name`, `online` only). They are typed `DeviceState` per the task interface,
- * but callers must not read session fields (`connected`, `radios`, …) from
- * those responses — use `useFleet().fleet.devices` for full device state.
+ * Inventory vs. fleet state: `GET /api/devices`, `POST /api/devices` and
+ * `PATCH /api/devices/{id}` return only the backend's lightweight inventory
+ * view (`id`, `host`, `username`, `name`, `online`) — typed `DeviceRecord`, no
+ * session fields. Full live state (`connected`, `radios`, `locks`, …) comes
+ * from `GET /api/fleet/state` (`DeviceState` = `AppState` + `DeviceRecord`) or
+ * `useFleet().fleet.devices`.
  */
 
 import {
@@ -187,11 +188,21 @@ function devicePath(deviceId: string, suffix: string): string {
 
 // ────────────────────────────── Fleet state & scope ──
 
-/** Device state as pushed by `GET /api/fleet/state`: session snapshot + inventory. */
-export interface DeviceState extends AppState {
+/**
+ * Inventory row returned by `GET/POST/PATCH /api/devices` (never contains a
+ * password, never session state). This is what the device CRUD routes really
+ * return; `DeviceState` adds the live session snapshot on top of it.
+ */
+export interface DeviceRecord {
   id: string;
+  host: string;
+  username: string;
   name: string;
   online: boolean;
+}
+
+/** Device state as pushed by `GET /api/fleet/state`: session snapshot + inventory. */
+export interface DeviceState extends AppState, DeviceRecord {
   /** Present on the wire (session snapshot key); equals `id`. */
   device_id?: string;
 }
@@ -200,15 +211,6 @@ export interface FleetState {
   devices: DeviceState[];
   scope: string[];
   language: 'en' | 'zh';
-}
-
-/** Inventory row returned by the device CRUD routes (never contains a password). */
-export interface DeviceInventory {
-  id: string;
-  host: string;
-  username: string;
-  name: string;
-  online: boolean;
 }
 
 export interface AddDeviceInput {
@@ -243,16 +245,18 @@ export function apiSetScope(ids: string[]): Promise<string[]> {
 // ────────────────────────────── Device inventory ──
 
 /** List inventory rows (`GET /api/devices`); full live state comes from fleet state. */
-export function apiListDevices(): Promise<DeviceInventory[]> {
-  return get<DeviceInventory[]>('/api/devices');
+export function apiListDevices(): Promise<DeviceRecord[]> {
+  return get<DeviceRecord[]>('/api/devices');
 }
 
-export function apiAddDevice(input: AddDeviceInput): Promise<DeviceState> {
-  return post<DeviceState>('/api/devices', input);
+/** Add a device; resolves with the inventory row (no session fields). */
+export function apiAddDevice(input: AddDeviceInput): Promise<DeviceRecord> {
+  return post<DeviceRecord>('/api/devices', input);
 }
 
-export function apiUpdateDevice(id: string, changes: UpdateDeviceInput): Promise<DeviceState> {
-  return patch<DeviceState>(`/api/devices/${encodeURIComponent(id)}`, changes);
+/** Update a device; resolves with the inventory row (no session fields). */
+export function apiUpdateDevice(id: string, changes: UpdateDeviceInput): Promise<DeviceRecord> {
+  return patch<DeviceRecord>(`/api/devices/${encodeURIComponent(id)}`, changes);
 }
 
 export function apiTestConnection(input: TestConnectionInput): Promise<JobInfo> {

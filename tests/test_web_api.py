@@ -7,22 +7,47 @@ import time
 from fastapi.testclient import TestClient
 
 from bpi_vif_manager.models import ApInfo
+from bpi_vif_manager.webapp import i18n as web_i18n
 from bpi_vif_manager.webapp import session as session_mod
 from bpi_vif_manager.webapp.app import create_app
+from bpi_vif_manager.webapp.devices import DeviceStore
 from bpi_vif_manager.webapp.events import EventBus
+from bpi_vif_manager.webapp.fleet import FleetManager
 from bpi_vif_manager.webapp.jobs import JobManager
 from tests.web_fakes import FakeUbusClient, FakeWiredManager, FakeWirelessManager
 
+# The device fixed by make_client(); every device-level URL below is built from
+# it. Global routes (/api/jobs, /api/events, /api/language, /api/fs/dirs, ...)
+# stay unprefixed.
+BASE = ""
 
-def make_client(monkeypatch) -> TestClient:
+
+def make_client(monkeypatch, tmp_path) -> TestClient:
+    global BASE
     events = EventBus()
-    s = session_mod.DeviceSession(events, JobManager(events))
-    s.language = "en"
+    jobs = JobManager(events)
+    store = DeviceStore(
+        path=tmp_path / "devices.json",
+        encrypt=lambda password: "enc:" + password,
+        decrypt=lambda cipher: cipher.removeprefix("enc:"),
+    )
+    fleet = FleetManager(events, jobs, store, probe=lambda host: False)
+    monkeypatch.setattr(web_i18n, "config_path", lambda: tmp_path / "bpi-vif-manager.json")
     monkeypatch.setattr(session_mod, "WirelessManager", FakeWirelessManager)
     monkeypatch.setattr(session_mod, "WiredManager", FakeWiredManager)
     monkeypatch.setattr(session_mod, "UbusClient", FakeUbusClient)
-    app = create_app(s)
+    app = create_app(fleet)
     client = TestClient(app)
+    body = client.post(
+        "/api/devices", json={"host": "192.168.1.1", "username": "root", "password": "pw"}
+    ).json()
+    assert body["ok"] is True, body
+    device_id = body["data"]["id"]
+    BASE = f"/api/devices/{device_id}"
+    s = fleet.session(device_id)
+    s.language = "en"
+    client.device_id_under_test = device_id  # type: ignore[attr-defined]
+    client.base_url_under_test = BASE  # type: ignore[attr-defined]
     client.session_under_test = s  # type: ignore[attr-defined]
     return client
 
@@ -40,9 +65,9 @@ def wait_job(client: TestClient, job_id: str, timeout: float = 5.0) -> dict:
     raise AssertionError(f"job {job_id} stuck: {data}")
 
 
-def test_state_envelope_shape(monkeypatch):
-    client = make_client(monkeypatch)
-    body = client.get("/api/state").json()
+def test_state_envelope_shape(monkeypatch, tmp_path):
+    client = make_client(monkeypatch, tmp_path)
+    body = client.get(f"{BASE}/state").json()
     assert body["ok"] is True
     snap = body["data"]
     assert snap["connected"] is False
@@ -52,98 +77,96 @@ def test_state_envelope_shape(monkeypatch):
     assert snap["default_save_dir"]
 
 
-def test_language_switch(monkeypatch):
-    client = make_client(monkeypatch)
+def test_language_switch(monkeypatch, tmp_path):
+    client = make_client(monkeypatch, tmp_path)
     body = client.post("/api/language", json={"lang": "zh"}).json()
     assert body["ok"] and body["data"]["language"] == "zh"
-    assert client.get("/api/state").json()["data"]["language"] == "zh"
+    assert client.get(f"{BASE}/state").json()["data"]["language"] == "zh"
 
 
-def test_connect_job_flow(monkeypatch):
-    client = make_client(monkeypatch)
-    body = client.post(
-        "/api/connect", json={"host": "192.168.1.1", "username": "root", "password": "pw"}
-    ).json()
+def test_connect_job_flow(monkeypatch, tmp_path):
+    client = make_client(monkeypatch, tmp_path)
+    body = client.post(f"{BASE}/connect").json()
     assert body["ok"]
     job = wait_job(client, body["data"]["job_id"])
     assert job["state"] == "done"
-    snap = client.get("/api/state").json()["data"]
+    snap = client.get(f"{BASE}/state").json()["data"]
     assert snap["connected"] is True
     assert snap["radios"][0]["display_name"] == "radio0 (2.4G ch6)"
 
 
-def test_system_info_after_connect(monkeypatch):
-    client = make_client(monkeypatch)
-    client.post("/api/connect", json={"host": "h", "username": "root", "password": "p"})
+def test_system_info_after_connect(monkeypatch, tmp_path):
+    client = make_client(monkeypatch, tmp_path)
+    client.post(f"{BASE}/connect")
     # job runs in a thread; poll until connected
     for _ in range(100):
-        if client.get("/api/state").json()["data"]["connected"]:
+        if client.get(f"{BASE}/state").json()["data"]["connected"]:
             break
         time.sleep(0.02)
-    body = client.get("/api/system/info").json()
+    body = client.get(f"{BASE}/system/info").json()
     assert body["ok"]
     assert body["data"]["board"]["model"] == "BPI-R3-Mini"
     assert body["data"]["temperatures"]["cpu"] == 45.0
     assert body["data"]["fan"]["visible"] is False
 
 
-def test_system_info_requires_connection(monkeypatch):
-    client = make_client(monkeypatch)
-    body = client.get("/api/system/info").json()
+def test_system_info_requires_connection(monkeypatch, tmp_path):
+    client = make_client(monkeypatch, tmp_path)
+    body = client.get(f"{BASE}/system/info").json()
     assert body["ok"] is False
     assert "Not connected" in body["error"]["message"]
 
 
-def test_vif_delete_validation(monkeypatch):
-    client = make_client(monkeypatch)
-    body = client.post("/api/vifs/delete", json={"indices": []}).json()
+def test_vif_delete_validation(monkeypatch, tmp_path):
+    client = make_client(monkeypatch, tmp_path)
+    body = client.post(f"{BASE}/vifs/delete", json={"indices": []}).json()
     assert body["ok"] is False
     assert body["error"]["code"] == "bad_request"
 
 
-def test_wired_vlan_invalid_job(monkeypatch):
-    client = make_client(monkeypatch)
+def test_wired_vlan_invalid_job(monkeypatch, tmp_path):
+    client = make_client(monkeypatch, tmp_path)
     s = client.session_under_test
     manager = FakeWirelessManager()
     s._on_connected(manager, manager.get_radios(), "h", "root", "pw")
-    body = client.post("/api/wired", json={"count": 1, "vlan_id": 5000}).json()
+    body = client.post(f"{BASE}/wired", json={"count": 1, "vlan_id": 5000}).json()
     assert body["ok"]
     job = wait_job(client, body["data"]["job_id"])
     assert job["state"] == "error"
     assert "VLAN ID" in job["error"]["message"]
 
 
-def test_capture_start_requires_connection(monkeypatch):
-    client = make_client(monkeypatch)
+def test_capture_start_requires_connection(monkeypatch, tmp_path):
+    client = make_client(monkeypatch, tmp_path)
     body = client.post(
-        "/api/capture/start",
+        f"{BASE}/capture/start",
         json={"save_dir": "", "bands": {"2g": {"channel": 1, "bandwidth": "HT20"}}},
     ).json()
     assert body["ok"] is False
 
 
-def test_fan_requires_connection(monkeypatch):
-    client = make_client(monkeypatch)
-    body = client.post("/api/system/fan", json={"mode": "auto"}).json()
+def test_fan_requires_connection(monkeypatch, tmp_path):
+    client = make_client(monkeypatch, tmp_path)
+    body = client.post(f"{BASE}/system/fan", json={"mode": "auto"}).json()
     assert body["ok"] is False
 
 
-def test_poll_interval(monkeypatch):
-    client = make_client(monkeypatch)
-    body = client.post("/api/poll/interval", json={"target": "vif", "seconds": 3}).json()
+def test_poll_interval(monkeypatch, tmp_path):
+    client = make_client(monkeypatch, tmp_path)
+    body = client.post(f"{BASE}/poll/interval", json={"target": "vif", "seconds": 3}).json()
     assert body["ok"] and body["data"] == {"vif_interval": 3.0, "wired_interval": 10.0}
     # clamped to >= 1 s
-    body = client.post("/api/poll/interval", json={"target": "vif", "seconds": 0.1}).json()
+    body = client.post(f"{BASE}/poll/interval", json={"target": "vif", "seconds": 0.1}).json()
     assert body["data"]["vif_interval"] == 1.0
 
 
-def test_unknown_job(monkeypatch):
-    client = make_client(monkeypatch)
+def test_unknown_job(monkeypatch, tmp_path):
+    client = make_client(monkeypatch, tmp_path)
     body = client.get("/api/jobs/nope").json()
     assert body["ok"] is False and body["error"]["code"] == "not_found"
 
 
-def test_packages_upload_starts_job(monkeypatch):
+def test_packages_upload_starts_job(monkeypatch, tmp_path):
     # Fake the ops-level ssh layer: the intent is "job ran and reported",
     # not a real upload — a real ssh subprocess here correlates with the
     # known TestClient-portal flake (see ledger).
@@ -156,27 +179,29 @@ def test_packages_upload_starts_job(monkeypatch):
     )
     monkeypatch.setattr(ops_mod, "upload_file", fake_cp)
     monkeypatch.setattr(ops_mod, "ssh_exec", fake_cp)
-    client = make_client(monkeypatch)
+    client = make_client(monkeypatch, tmp_path)
     s = client.session_under_test
     manager = FakeWirelessManager()
     s._on_connected(manager, manager.get_radios(), "h", "root", "pw")
     body = client.post(
-        "/api/system/packages",
+        f"{BASE}/system/packages",
         files=[("files", ("libpcap.apk", b"\x00\x01", "application/octet-stream"))],
     ).json()
     assert body["ok"] and body["data"]["files"] == ["libpcap.apk"]
     job = wait_job(client, body["data"]["job_id"])
     assert job["state"] == "done"
+    # The upload runs against the device resolved from the URL prefix.
+    assert job["device_id"] == client.device_id_under_test
 
 
-def test_shutdown_returns_ok(monkeypatch):
-    client = make_client(monkeypatch)
+def test_shutdown_returns_ok(monkeypatch, tmp_path):
+    client = make_client(monkeypatch, tmp_path)
     body = client.post("/api/shutdown").json()
     assert body["ok"] is True
 
 
-def test_sse_replays_history(monkeypatch):
-    client = make_client(monkeypatch)
+def test_sse_replays_history(monkeypatch, tmp_path):
+    client = make_client(monkeypatch, tmp_path)
     s = client.session_under_test
     s.log("INFO", "connecting_to", host="1.2.3.4")
     with client.stream("GET", "/api/events") as resp:
@@ -190,9 +215,9 @@ def test_sse_replays_history(monkeypatch):
     assert "Connecting to 1.2.3.4..." in first
 
 
-def test_sse_stream_counts_clients(monkeypatch):
+def test_sse_stream_counts_clients(monkeypatch, tmp_path):
     """The SSE generator must feed ShutdownGuard's client count (multi-tab guard)."""
-    client = make_client(monkeypatch)
+    client = make_client(monkeypatch, tmp_path)
     guard = client.app.state.shutdown_guard
     s = client.session_under_test
     s.log("INFO", "connecting_to", host="1.2.3.4")
@@ -211,12 +236,12 @@ def test_sse_stream_counts_clients(monkeypatch):
     assert guard.active_clients == 0
 
 
-def test_scan_job_result_is_ap_array(monkeypatch):
+def test_scan_job_result_is_ap_array(monkeypatch, tmp_path):
     """Regression: the scan job result must be ApInfo[] (contract), so the UI
     table fills. A wrapper object like {"aps": [...]} silently emptied it."""
     from tests.web_fakes import FakeWirelessManager
 
-    client = make_client(monkeypatch)
+    client = make_client(monkeypatch, tmp_path)
     s = client.session_under_test
     manager = FakeWirelessManager()
     manager.residuals = {"radio1": [0]}  # one VIF keeps scan below the limit
@@ -225,7 +250,7 @@ def test_scan_job_result_is_ap_array(monkeypatch):
         ApInfo("home", "aa:bb:cc:dd:ee:ff", 36, -45, "WPA2-PSK", 5180, "psk2"),
         ApInfo("office", "aa:bb:cc:dd:ee:00", 40, -60, "WPA2-PSK", 5200, "psk2"),
     ]
-    body = client.get("/api/scan?radio=radio1").json()
+    body = client.get(f"{BASE}/scan?radio=radio1").json()
     assert body["ok"]
     job = wait_job(client, body["data"]["job_id"])
     assert job["state"] == "done"
@@ -249,15 +274,15 @@ def test_scan_job_result_is_ap_array(monkeypatch):
 def test_state_default_save_dir_pair(monkeypatch, tmp_path):
     from bpi_vif_manager.webapp import localfs
 
-    client = make_client(monkeypatch)
+    client = make_client(monkeypatch, tmp_path)
     monkeypatch.setattr(localfs, "tool_folder", lambda: tmp_path)
-    snap = client.get("/api/state").json()["data"]
+    snap = client.get(f"{BASE}/state").json()["data"]
     assert snap["default_save_dir"] == "captures"
     assert snap["default_save_dir_resolved"] == str(tmp_path / "captures")
 
 
-def test_fs_dirs_roots(monkeypatch):
-    client = make_client(monkeypatch)
+def test_fs_dirs_roots(monkeypatch, tmp_path):
+    client = make_client(monkeypatch, tmp_path)
     body = client.get("/api/fs/dirs").json()
     assert body["ok"] and body["data"]["roots"]
     assert all(isinstance(r, str) for r in body["data"]["roots"])
@@ -267,7 +292,7 @@ def test_fs_dirs_lists_subdirs_only(monkeypatch, tmp_path):
     (tmp_path / "b_dir").mkdir()
     (tmp_path / "a_dir").mkdir()
     (tmp_path / "f.txt").write_text("x")
-    client = make_client(monkeypatch)
+    client = make_client(monkeypatch, tmp_path)
     body = client.get("/api/fs/dirs", params={"path": str(tmp_path)}).json()
     assert body["ok"]
     assert body["data"]["dirs"] == ["a_dir", "b_dir"]
@@ -277,7 +302,7 @@ def test_fs_dirs_lists_subdirs_only(monkeypatch, tmp_path):
 def test_fs_dirs_file_path_is_error(monkeypatch, tmp_path):
     f = tmp_path / "f.txt"
     f.write_text("x")
-    client = make_client(monkeypatch)
+    client = make_client(monkeypatch, tmp_path)
     resp = client.get("/api/fs/dirs", params={"path": str(f)})
     assert resp.status_code == 404
     assert resp.json()["ok"] is False
@@ -285,7 +310,7 @@ def test_fs_dirs_file_path_is_error(monkeypatch, tmp_path):
 
 
 def test_fs_dirs_missing_dir_is_error(monkeypatch, tmp_path):
-    client = make_client(monkeypatch)
+    client = make_client(monkeypatch, tmp_path)
     resp = client.get("/api/fs/dirs", params={"path": str(tmp_path / "nope")})
     assert resp.status_code == 404
     assert resp.json()["ok"] is False
@@ -294,7 +319,7 @@ def test_fs_dirs_missing_dir_is_error(monkeypatch, tmp_path):
 def test_capture_start_resolves_save_dir(monkeypatch, tmp_path):
     from bpi_vif_manager.webapp import localfs
 
-    client = make_client(monkeypatch)
+    client = make_client(monkeypatch, tmp_path)
     s = client.session_under_test
     s.manager = object()  # satisfy connected check
     monkeypatch.setattr(localfs, "tool_folder", lambda: tmp_path)
@@ -336,10 +361,10 @@ def _swap_guard(client, grace: float = 0.05):
     return fired, guard
 
 
-def test_ping_identity_cancels_pending(monkeypatch):
+def test_ping_identity_cancels_pending(monkeypatch, tmp_path):
     from bpi_vif_manager.webapp.single_instance import APP_ID
 
-    client = make_client(monkeypatch)
+    client = make_client(monkeypatch, tmp_path)
     fired, guard = _swap_guard(client)
 
     body = client.get("/api/ping").json()
@@ -351,8 +376,8 @@ def test_ping_identity_cancels_pending(monkeypatch):
     assert not fired.wait(timeout=0.2)
 
 
-def test_hello_cancels_pending(monkeypatch):
-    client = make_client(monkeypatch)
+def test_hello_cancels_pending(monkeypatch, tmp_path):
+    client = make_client(monkeypatch, tmp_path)
     fired, guard = _swap_guard(client)
 
     guard.schedule()
@@ -361,8 +386,8 @@ def test_hello_cancels_pending(monkeypatch):
     assert not fired.wait(timeout=0.2)
 
 
-def test_goodbye_schedules_fire(monkeypatch):
-    client = make_client(monkeypatch)
+def test_goodbye_schedules_fire(monkeypatch, tmp_path):
+    client = make_client(monkeypatch, tmp_path)
     fired, _ = _swap_guard(client)
 
     body = client.post("/api/goodbye").json()
@@ -371,10 +396,10 @@ def test_goodbye_schedules_fire(monkeypatch):
     assert fired.wait(timeout=1.0)
 
 
-def test_shutdown_route_still_stops(monkeypatch):
+def test_shutdown_route_still_stops(monkeypatch, tmp_path):
     from threading import Event
 
-    client = make_client(monkeypatch)
+    client = make_client(monkeypatch, tmp_path)
     stopped = Event()
     client.app.state.on_shutdown_hook = stopped.set
 
@@ -384,11 +409,11 @@ def test_shutdown_route_still_stops(monkeypatch):
     assert stopped.wait(timeout=1.0)
 
 
-def test_ping_reports_stopping_once_shutdown_started(monkeypatch):
+def test_ping_reports_stopping_once_shutdown_started(monkeypatch, tmp_path):
     """A dying instance must not be handed to a double-click as reusable."""
     from bpi_vif_manager.webapp.single_instance import APP_ID
 
-    client = make_client(monkeypatch)
+    client = make_client(monkeypatch, tmp_path)
     _, guard = _swap_guard(client)
 
     body = client.get("/api/ping").json()
@@ -401,10 +426,10 @@ def test_ping_reports_stopping_once_shutdown_started(monkeypatch):
     assert body["data"]["stopping"] is True
 
 
-def test_shutdown_route_marks_stopping(monkeypatch):
+def test_shutdown_route_marks_stopping(monkeypatch, tmp_path):
     from threading import Event
 
-    client = make_client(monkeypatch)
+    client = make_client(monkeypatch, tmp_path)
     guard = client.app.state.shutdown_guard
     stopped = Event()
     client.app.state.on_shutdown_hook = stopped.set

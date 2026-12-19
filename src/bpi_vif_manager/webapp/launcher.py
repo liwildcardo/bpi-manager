@@ -23,10 +23,11 @@ from pathlib import Path
 import uvicorn
 
 from bpi_vif_manager.webapp.app import create_app
+from bpi_vif_manager.webapp.devices import DeviceStore
 from bpi_vif_manager.webapp.events import EventBus
+from bpi_vif_manager.webapp.fleet import FleetManager
 from bpi_vif_manager.webapp.jobs import JobManager
 from bpi_vif_manager.webapp.localfs import tool_folder
-from bpi_vif_manager.webapp.session import DeviceSession
 from bpi_vif_manager.webapp.single_instance import (
     find_running_instance,
     sweep_stale_mei_dirs,
@@ -138,10 +139,18 @@ def main(argv: list[str] | None = None) -> None:
 
     events = EventBus()
     jobs = JobManager(events)
-    session = DeviceSession(events, jobs)
-    session.log("INFO", "app_started")
+    store = DeviceStore()
+    fleet = FleetManager(events, jobs, store)
 
-    app = create_app(session)
+    app = create_app(fleet)
+
+    # Start the reconnect lifeline and warm the online-probe cache off the
+    # startup path: state_snapshot() and GET /api/devices only read that cache
+    # (online stays false until the first refresh finishes).
+    fleet.start_lifeline()
+    threading.Thread(
+        target=fleet.refresh_online, name="fleet-online-warm", daemon=True
+    ).start()
 
     config = uvicorn.Config(
         app,
@@ -160,7 +169,7 @@ def main(argv: list[str] | None = None) -> None:
     def _cleanup_at_exit() -> None:
         # Covers console close / interpreter exit paths that skip /api/shutdown.
         try:
-            session.shutdown()
+            fleet.shutdown_all()
         except Exception:  # noqa: BLE001
             pass
 

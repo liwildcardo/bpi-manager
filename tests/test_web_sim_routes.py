@@ -8,9 +8,23 @@ import pytest
 
 from bpi_vif_manager.models import WiredClientStatus
 from bpi_vif_manager.webapp.session import SessionError
-from tests.test_web_api import make_client, wait_job  # noqa: F401
+from tests.test_web_api import make_client as _web_make_client
+from tests.test_web_api import wait_job
 from tests.test_web_simulation import FakeSsh, poll_output
 from tests.web_fakes import FakeWirelessManager
+
+# The device fixed by make_client(); every device-level URL below is built from
+# it. Global routes (/api/jobs, /api/events, /api/language, ...) stay unprefixed.
+BASE = ""
+
+
+def make_client(monkeypatch, tmp_path):
+    """Wrap test_web_api.make_client and pick up the device id it fixed."""
+    global BASE
+    client = _web_make_client(monkeypatch, tmp_path)
+    BASE = client.base_url_under_test  # type: ignore[attr-defined]
+    return client
+
 
 # Every session that connected during a test is registered here so the
 # teardown can kill its simulation poll thread even after monkeypatch
@@ -34,12 +48,10 @@ def _stop_simulations_after_test():
 
 
 def connect(client) -> None:
-    body = client.post(
-        "/api/connect", json={"host": "h", "username": "root", "password": "p"}
-    ).json()
+    body = client.post(f"{BASE}/connect").json()
     assert body["ok"]
     for _ in range(200):
-        if client.get("/api/state").json()["data"]["connected"]:
+        if client.get(f"{BASE}/state").json()["data"]["connected"]:
             _sessions.append(client.session_under_test)
             return
         time.sleep(0.01)
@@ -76,16 +88,16 @@ SIM_URL = "http://mirror/f"
 def sim_start(client, **extra):
     payload = {"type": "download", "url": SIM_URL, "rate_limit_mbps": 1, "indices": "all"}
     payload.update(extra)
-    return client.post("/api/simulation/start", json=payload).json()
+    return client.post(f"{BASE}/simulation/start", json=payload).json()
 
 
-def test_start_all_resolves_targets(monkeypatch):
-    client = make_client(monkeypatch)
+def test_start_all_resolves_targets(monkeypatch, tmp_path):
+    client = make_client(monkeypatch, tmp_path)
     connect(client)
     use_fake_ssh(monkeypatch)
     give_wired_clients(client, [(0, "10.0.0.2"), (1, ""), (2, "10.0.0.4")])
     body = client.post(
-        "/api/simulation/start",
+        f"{BASE}/simulation/start",
         json={"type": "download", "url": SIM_URL, "rate_limit_mbps": 1, "indices": "all"},
     ).json()
     assert body["ok"]
@@ -93,43 +105,43 @@ def test_start_all_resolves_targets(monkeypatch):
     assert body["data"]["skipped"] == 1
 
 
-def test_start_while_running_rejected(monkeypatch):
-    client = make_client(monkeypatch)
+def test_start_while_running_rejected(monkeypatch, tmp_path):
+    client = make_client(monkeypatch, tmp_path)
     connect(client)
     use_fake_ssh(monkeypatch)
     give_wired_clients(client, [(0, "10.0.0.2")])
     payload = {"type": "download", "url": SIM_URL, "rate_limit_mbps": 1, "indices": "all"}
-    assert client.post("/api/simulation/start", json=payload).json()["ok"]
-    second = client.post("/api/simulation/start", json=payload).json()
+    assert client.post(f"{BASE}/simulation/start", json=payload).json()["ok"]
+    second = client.post(f"{BASE}/simulation/start", json=payload).json()
     assert second["ok"] is False
     assert second["error"]["code"] == "sim_busy"
 
 
-def test_unknown_type_rejected(monkeypatch):
-    client = make_client(monkeypatch)
+def test_unknown_type_rejected(monkeypatch, tmp_path):
+    client = make_client(monkeypatch, tmp_path)
     connect(client)
     use_fake_ssh(monkeypatch)
     give_wired_clients(client, [(0, "10.0.0.2")])
     body = client.post(
-        "/api/simulation/start",
+        f"{BASE}/simulation/start",
         json={"type": "video", "url": SIM_URL, "rate_limit_mbps": 1, "indices": "all"},
     ).json()
     assert body["ok"] is False
     assert body["error"]["code"] == "sim_unknown_type"
 
 
-def test_simulation_status_endpoint(monkeypatch):
-    client = make_client(monkeypatch)
+def test_simulation_status_endpoint(monkeypatch, tmp_path):
+    client = make_client(monkeypatch, tmp_path)
     connect(client)
     fake = use_fake_ssh(monkeypatch)
     give_wired_clients(client, [(0, "10.0.0.2")])
-    status = client.get("/api/simulation/status").json()["data"]
+    status = client.get(f"{BASE}/simulation/status").json()["data"]
     assert status == {"running": False, "rows": []}
     client.post(
-        "/api/simulation/start",
+        f"{BASE}/simulation/start",
         json={"type": "download", "url": SIM_URL, "rate_limit_mbps": 1, "indices": "all"},
     )
-    status = client.get("/api/simulation/status").json()["data"]
+    status = client.get(f"{BASE}/simulation/status").json()["data"]
     assert status["running"] is True
     row = status["rows"][0]
     assert set(row) == {"index", "iface", "mac", "ip", "state", "bytes", "speed_bps"}
@@ -138,63 +150,63 @@ def test_simulation_status_endpoint(monkeypatch):
     assert row["state"] == "running"
     fake.poll_output = poll_output({"wcl0": 10}, {0: 0})
     client.session_under_test.simulation._tick(now=100.0)
-    status = client.get("/api/simulation/status").json()["data"]
+    status = client.get(f"{BASE}/simulation/status").json()["data"]
     assert status["running"] is False
     assert status["rows"][0]["state"] == "success"
 
 
-def test_sim_started_log_in_history(monkeypatch):
-    client = make_client(monkeypatch)
+def test_sim_started_log_in_history(monkeypatch, tmp_path):
+    client = make_client(monkeypatch, tmp_path)
     connect(client)
     use_fake_ssh(monkeypatch)
     give_wired_clients(client, [(0, "10.0.0.2")])
     client.post(
-        "/api/simulation/start",
+        f"{BASE}/simulation/start",
         json={"type": "download", "url": SIM_URL, "rate_limit_mbps": 1, "indices": "all"},
     )
     texts = [e["text"] for e in client.session_under_test.events.history()]
     assert any("Simulation started" in t for t in texts)
 
 
-def test_stop_endpoint(monkeypatch):
-    client = make_client(monkeypatch)
+def test_stop_endpoint(monkeypatch, tmp_path):
+    client = make_client(monkeypatch, tmp_path)
     connect(client)
     fake = use_fake_ssh(monkeypatch)
     give_wired_clients(client, [(0, "10.0.0.2"), (1, "10.0.0.3")])
     client.post(
-        "/api/simulation/start",
+        f"{BASE}/simulation/start",
         json={"type": "download", "url": SIM_URL, "rate_limit_mbps": 1, "indices": "all"},
     )
-    body = client.post("/api/simulation/stop").json()
+    body = client.post(f"{BASE}/simulation/stop").json()
     assert body["ok"] and body["data"]["stopped"] == 2
     assert any(c.startswith("while read") for c in fake.calls)
 
 
-def test_internal_error_returns_envelope(monkeypatch):
+def test_internal_error_returns_envelope(monkeypatch, tmp_path):
     """Unexpected SSH failures must not surface as bare HTTP 500."""
-    client = make_client(monkeypatch)
+    client = make_client(monkeypatch, tmp_path)
     connect(client)
     fake = use_fake_ssh(monkeypatch)
     fake.fail_launch = True
     give_wired_clients(client, [(0, "10.0.0.2")])
     body = client.post(
-        "/api/simulation/start",
+        f"{BASE}/simulation/start",
         json={"type": "download", "url": SIM_URL, "rate_limit_mbps": 1, "indices": "all"},
     ).json()
     assert body["ok"] is False
     assert body["error"]["message"]
 
 
-def test_reconnect_stops_running_simulation(monkeypatch):
+def test_reconnect_stops_running_simulation(monkeypatch, tmp_path):
     """A second _on_connected (LAN-IP-change success path) must stop the old
     simulation before replacing it — otherwise its poll thread and device
     downloads become unstoppable while it keeps publishing phantom progress."""
-    client = make_client(monkeypatch)
+    client = make_client(monkeypatch, tmp_path)
     connect(client)
     use_fake_ssh(monkeypatch)
     give_wired_clients(client, [(0, "10.0.0.2")])
     client.post(
-        "/api/simulation/start",
+        f"{BASE}/simulation/start",
         json={"type": "download", "url": SIM_URL, "rate_limit_mbps": 1, "indices": "all"},
     )
     s = client.session_under_test
@@ -207,13 +219,13 @@ def test_reconnect_stops_running_simulation(monkeypatch):
     assert s.simulation.running is False
 
 
-def test_lan_ip_refused_while_simulation_running(monkeypatch):
-    client = make_client(monkeypatch)
+def test_lan_ip_refused_while_simulation_running(monkeypatch, tmp_path):
+    client = make_client(monkeypatch, tmp_path)
     connect(client)
     use_fake_ssh(monkeypatch)
     give_wired_clients(client, [(0, "10.0.0.2")])
     client.post(
-        "/api/simulation/start",
+        f"{BASE}/simulation/start",
         json={"type": "download", "url": SIM_URL, "rate_limit_mbps": 1, "indices": "all"},
     )
     s = client.session_under_test
@@ -225,56 +237,57 @@ def test_last_host_persisted_and_returned(monkeypatch, tmp_path):
     """The last-entered BPi address is remembered (feedback #1)."""
     from bpi_vif_manager.webapp import i18n as web_i18n
 
-    monkeypatch.setattr(web_i18n, "config_path", lambda: tmp_path / "cfg.json")
-    client = make_client(monkeypatch)
-    body = client.post(
-        "/api/connect", json={"host": "192.168.199.1", "username": "root", "password": ""}
-    ).json()
+    client = make_client(monkeypatch, tmp_path)
+    # Connect uses the stored credentials: point the device record at the new
+    # address first, then connect without a request body.
+    patched = client.patch(BASE, json={"host": "192.168.199.1"}).json()
+    assert patched["ok"], patched
+    body = client.post(f"{BASE}/connect").json()
     wait_job(client, body["data"]["job_id"])
-    state = client.get("/api/state").json()["data"]
+    state = client.get(f"{BASE}/state").json()["data"]
     assert state["last_host"] == "192.168.199.1"
     # persisted: a fresh session instance reads it back from the config file
     assert web_i18n.load_last_host() == "192.168.199.1"
 
 
-def test_delete_finished_row(monkeypatch):
+def test_delete_finished_row(monkeypatch, tmp_path):
     """Terminal rows can be removed from the progress table (feedback #2)."""
-    client = make_client(monkeypatch)
+    client = make_client(monkeypatch, tmp_path)
     connect(client)
     fake = use_fake_ssh(monkeypatch)
     give_wired_clients(client, [(0, "10.0.0.2")])
     client.post(
-        "/api/simulation/start",
+        f"{BASE}/simulation/start",
         json={"type": "download", "url": SIM_URL, "rate_limit_mbps": 1, "indices": "all"},
     )
     fake.poll_output = poll_output({"wcl0": 10}, {0: 0})
     client.session_under_test.simulation._tick(now=100.0)  # -> success
-    body = client.post("/api/simulation/row/delete", json={"index": 0}).json()
+    body = client.post(f"{BASE}/simulation/row/delete", json={"index": 0}).json()
     assert body["ok"] and body["data"]["deleted"] is True
-    assert client.get("/api/simulation/status").json()["data"]["rows"] == []
+    assert client.get(f"{BASE}/simulation/status").json()["data"]["rows"] == []
 
 
-def test_delete_running_row_refused(monkeypatch):
-    client = make_client(monkeypatch)
+def test_delete_running_row_refused(monkeypatch, tmp_path):
+    client = make_client(monkeypatch, tmp_path)
     connect(client)
     use_fake_ssh(monkeypatch)
     give_wired_clients(client, [(0, "10.0.0.2")])
     client.post(
-        "/api/simulation/start",
+        f"{BASE}/simulation/start",
         json={"type": "download", "url": SIM_URL, "rate_limit_mbps": 1, "indices": "all"},
     )
-    body = client.post("/api/simulation/row/delete", json={"index": 0}).json()
+    body = client.post(f"{BASE}/simulation/row/delete", json={"index": 0}).json()
     assert body["ok"] and body["data"]["deleted"] is False
-    assert len(client.get("/api/simulation/status").json()["data"]["rows"]) == 1
+    assert len(client.get(f"{BASE}/simulation/status").json()["data"]["rows"]) == 1
 
 
-def test_simulation_start_ensures_policy_routes(monkeypatch):
-    client = make_client(monkeypatch)
+def test_simulation_start_ensures_policy_routes(monkeypatch, tmp_path):
+    client = make_client(monkeypatch, tmp_path)
     connect(client)
     use_fake_ssh(monkeypatch)
     give_wired_clients(client, [(0, "10.0.0.2")])
     body = client.post(
-        "/api/simulation/start",
+        f"{BASE}/simulation/start",
         json={"type": "download", "url": SIM_URL, "rate_limit_mbps": 1, "indices": "all"},
     ).json()
     assert body["ok"]
@@ -283,15 +296,15 @@ def test_simulation_start_ensures_policy_routes(monkeypatch):
     assert s.manager.policy_route_calls == 0  # wireless pre-flight untouched
 
 
-def test_simulation_start_survives_policy_route_error(monkeypatch):
-    client = make_client(monkeypatch)
+def test_simulation_start_survives_policy_route_error(monkeypatch, tmp_path):
+    client = make_client(monkeypatch, tmp_path)
     connect(client)
     use_fake_ssh(monkeypatch)
     wm = client.session_under_test.wired_manager
     wm.policy_route_error = RuntimeError("boom")
     give_wired_clients(client, [(0, "10.0.0.2")])
     body = client.post(
-        "/api/simulation/start",
+        f"{BASE}/simulation/start",
         json={"type": "download", "url": SIM_URL, "rate_limit_mbps": 1, "indices": "all"},
     ).json()
     assert body["ok"]
@@ -303,13 +316,13 @@ def test_simulation_start_survives_policy_route_error(monkeypatch):
 # ---------------------------------------------------------------------------
 
 
-def test_sim_targets_wireless_requires_association_ip_and_netdev(monkeypatch):
+def test_sim_targets_wireless_requires_association_ip_and_netdev(monkeypatch, tmp_path):
     """`sim_targets("wireless", "all")` resolves real payloads only for
     clients that are RF associated, hold a valid IPv4 lease and resolve to
     a netdev. Ineligible clients come back with an empty ``ip`` so the
     runner counts them as skipped (spec §5.2) and never launches them;
     non-existent clients are dropped entirely."""
-    client = make_client(monkeypatch)
+    client = make_client(monkeypatch, tmp_path)
     connect(client)
     s = client.session_under_test
     s.vif_indices = {"radio0": [0, 1, 2, 3, 4, 5]}
@@ -359,8 +372,8 @@ def test_sim_targets_wireless_requires_association_ip_and_netdev(monkeypatch):
     assert status_calls == [0, 5]
 
 
-def test_sim_targets_wireless_explicit_list_filters_by_index(monkeypatch):
-    client = make_client(monkeypatch)
+def test_sim_targets_wireless_explicit_list_filters_by_index(monkeypatch, tmp_path):
+    client = make_client(monkeypatch, tmp_path)
     connect(client)
     s = client.session_under_test
     s.vif_indices = {"radio0": [0, 1]}
@@ -380,10 +393,10 @@ def test_sim_targets_wireless_explicit_list_filters_by_index(monkeypatch):
     ]
 
 
-def test_sim_targets_wired_resolution_unchanged(monkeypatch):
+def test_sim_targets_wired_resolution_unchanged(monkeypatch, tmp_path):
     """Wired keeps its exact semantics: wclN iface, no-IP clients kept
     (the runner counts them as skipped), list selects by index."""
-    client = make_client(monkeypatch)
+    client = make_client(monkeypatch, tmp_path)
     connect(client)
     give_wired_clients(client, [(0, "10.0.0.2"), (1, "")])
     s = client.session_under_test
@@ -398,15 +411,15 @@ def test_sim_targets_wired_resolution_unchanged(monkeypatch):
     assert [(t.index, t.iface, t.ip) for t in picked] == [(1, "wcl1", "")]
 
 
-def test_sim_targets_rejects_unknown_client_type(monkeypatch):
-    client = make_client(monkeypatch)
+def test_sim_targets_rejects_unknown_client_type(monkeypatch, tmp_path):
+    client = make_client(monkeypatch, tmp_path)
     connect(client)
     with pytest.raises(SessionError):
         client.session_under_test.sim_targets("wifi", "all")
 
 
-def test_sim_targets_wireless_requires_connection(monkeypatch):
-    client = make_client(monkeypatch)
+def test_sim_targets_wireless_requires_connection(monkeypatch, tmp_path):
+    client = make_client(monkeypatch, tmp_path)
     with pytest.raises(SessionError, match="Not connected"):
         client.session_under_test.sim_targets("wireless", "all")
 
@@ -416,9 +429,9 @@ def test_sim_targets_wireless_requires_connection(monkeypatch):
 # ---------------------------------------------------------------------------
 
 
-def test_start_defaults_to_wired_session(monkeypatch):
+def test_start_defaults_to_wired_session(monkeypatch, tmp_path):
     """An old payload without client_type drives the wired session only."""
-    client = make_client(monkeypatch)
+    client = make_client(monkeypatch, tmp_path)
     connect(client)
     use_fake_ssh(monkeypatch)
     give_wired_clients(client, [(0, "10.0.0.2")])
@@ -430,8 +443,8 @@ def test_start_defaults_to_wired_session(monkeypatch):
     assert s.wireless_simulation.running is False
 
 
-def test_start_wireless_dispatches_to_wireless_session(monkeypatch):
-    client = make_client(monkeypatch)
+def test_start_wireless_dispatches_to_wireless_session(monkeypatch, tmp_path):
+    client = make_client(monkeypatch, tmp_path)
     connect(client)
     use_fake_ssh(monkeypatch)
     give_wireless_clients(client, [(0, "10.0.1.2")])
@@ -442,8 +455,8 @@ def test_start_wireless_dispatches_to_wireless_session(monkeypatch):
     assert s.wired_simulation.running is False
 
 
-def test_stop_is_scoped_to_one_client_type(monkeypatch):
-    client = make_client(monkeypatch)
+def test_stop_is_scoped_to_one_client_type(monkeypatch, tmp_path):
+    client = make_client(monkeypatch, tmp_path)
     connect(client)
     use_fake_ssh(monkeypatch)
     give_wired_clients(client, [(0, "10.0.0.2")])
@@ -453,19 +466,19 @@ def test_stop_is_scoped_to_one_client_type(monkeypatch):
     s = client.session_under_test
     assert s.wired_simulation.running and s.wireless_simulation.running
 
-    body = client.post("/api/simulation/stop", json={"client_type": "wired"}).json()
+    body = client.post(f"{BASE}/simulation/stop", json={"client_type": "wired"}).json()
     assert body["ok"] and body["data"]["stopped"] == 1
     assert s.wired_simulation.running is False
     assert s.wireless_simulation.running is True  # untouched
 
-    body = client.post("/api/simulation/stop", json={"client_type": "wireless"}).json()
+    body = client.post(f"{BASE}/simulation/stop", json={"client_type": "wireless"}).json()
     assert body["ok"] and body["data"]["stopped"] == 1
     assert s.wireless_simulation.running is False
 
 
-def test_stop_without_body_stops_wired_only(monkeypatch):
+def test_stop_without_body_stops_wired_only(monkeypatch, tmp_path):
     """Old clients post /api/simulation/stop with no body: default = wired."""
-    client = make_client(monkeypatch)
+    client = make_client(monkeypatch, tmp_path)
     connect(client)
     use_fake_ssh(monkeypatch)
     give_wired_clients(client, [(0, "10.0.0.2")])
@@ -473,14 +486,14 @@ def test_stop_without_body_stops_wired_only(monkeypatch):
     assert sim_start(client, client_type="wired")["ok"]
     assert sim_start(client, client_type="wireless")["ok"]
     s = client.session_under_test
-    body = client.post("/api/simulation/stop").json()
+    body = client.post(f"{BASE}/simulation/stop").json()
     assert body["ok"] and body["data"]["stopped"] == 1
     assert s.wired_simulation.running is False
     assert s.wireless_simulation.running is True
 
 
-def test_status_scoped_by_client_type(monkeypatch):
-    client = make_client(monkeypatch)
+def test_status_scoped_by_client_type(monkeypatch, tmp_path):
+    client = make_client(monkeypatch, tmp_path)
     connect(client)
     use_fake_ssh(monkeypatch)
     give_wired_clients(client, [(0, "10.0.0.2")])
@@ -488,19 +501,19 @@ def test_status_scoped_by_client_type(monkeypatch):
     assert sim_start(client, client_type="wired")["ok"]
     assert sim_start(client, client_type="wireless")["ok"]
 
-    wireless = client.get("/api/simulation/status", params={"client_type": "wireless"}).json()[
+    wireless = client.get(f"{BASE}/simulation/status", params={"client_type": "wireless"}).json()[
         "data"
     ]
     assert wireless["running"] is True
     assert {r["iface"] for r in wireless["rows"]} == {"phy1-sta0"}
 
-    wired = client.get("/api/simulation/status").json()["data"]  # default = wired
+    wired = client.get(f"{BASE}/simulation/status").json()["data"]  # default = wired
     assert wired["running"] is True
     assert {r["iface"] for r in wired["rows"]} == {"wcl0"}
 
 
-def test_row_delete_scoped_by_client_type(monkeypatch):
-    client = make_client(monkeypatch)
+def test_row_delete_scoped_by_client_type(monkeypatch, tmp_path):
+    client = make_client(monkeypatch, tmp_path)
     connect(client)
     fake = use_fake_ssh(monkeypatch)
     give_wired_clients(client, [(0, "10.0.0.2")])
@@ -513,22 +526,22 @@ def test_row_delete_scoped_by_client_type(monkeypatch):
     s.wireless_simulation._tick(now=100.0)
 
     body = client.post(
-        "/api/simulation/row/delete", json={"index": 0, "client_type": "wired"}
+        f"{BASE}/simulation/row/delete", json={"index": 0, "client_type": "wired"}
     ).json()
     assert body["ok"] and body["data"]["deleted"] is True
 
-    wired = client.get("/api/simulation/status", params={"client_type": "wired"}).json()["data"]
+    wired = client.get(f"{BASE}/simulation/status", params={"client_type": "wired"}).json()["data"]
     assert wired["rows"] == []
-    wireless = client.get("/api/simulation/status", params={"client_type": "wireless"}).json()[
+    wireless = client.get(f"{BASE}/simulation/status", params={"client_type": "wireless"}).json()[
         "data"
     ]
     assert [r["iface"] for r in wireless["rows"]] == ["phy1-sta0"]  # untouched
 
 
-def test_wireless_start_ensures_wireless_policy_routes(monkeypatch):
+def test_wireless_start_ensures_wireless_policy_routes(monkeypatch, tmp_path):
     """Wireless starts pre-flight the WirelessManager routes (table 2000+N),
     never the wired manager's."""
-    client = make_client(monkeypatch)
+    client = make_client(monkeypatch, tmp_path)
     connect(client)
     use_fake_ssh(monkeypatch)
     give_wireless_clients(client, [(0, "10.0.1.2")])
@@ -539,9 +552,9 @@ def test_wireless_start_ensures_wireless_policy_routes(monkeypatch):
     assert s.wired_manager.policy_route_calls == 0
 
 
-def test_wireless_start_survives_policy_route_error(monkeypatch):
+def test_wireless_start_survives_policy_route_error(monkeypatch, tmp_path):
     """A failing pre-flight only warns: it must never block the start."""
-    client = make_client(monkeypatch)
+    client = make_client(monkeypatch, tmp_path)
     connect(client)
     use_fake_ssh(monkeypatch)
     wm = client.session_under_test.manager
@@ -552,10 +565,10 @@ def test_wireless_start_survives_policy_route_error(monkeypatch):
     assert wm.policy_route_calls == 1
 
 
-def test_sim_progress_events_carry_client_type(monkeypatch):
+def test_sim_progress_events_carry_client_type(monkeypatch, tmp_path):
     """Both sessions publish sim-progress on the shared bus, each event
     tagged with its own client_type (SSE panels filter on it)."""
-    client = make_client(monkeypatch)
+    client = make_client(monkeypatch, tmp_path)
     connect(client)
     use_fake_ssh(monkeypatch)
     give_wired_clients(client, [(0, "10.0.0.2")])
@@ -582,11 +595,11 @@ def test_sim_progress_events_carry_client_type(monkeypatch):
     assert wireless_events[-1]["running"] is True
 
 
-def test_reconnect_stops_both_simulations(monkeypatch):
+def test_reconnect_stops_both_simulations(monkeypatch, tmp_path):
     """A second _on_connected (LAN-IP-change success path) must stop BOTH
     old sessions before replacing them — no orphaned poll thread or
     phantom progress from either client type."""
-    client = make_client(monkeypatch)
+    client = make_client(monkeypatch, tmp_path)
     connect(client)
     use_fake_ssh(monkeypatch)
     give_wired_clients(client, [(0, "10.0.0.2")])

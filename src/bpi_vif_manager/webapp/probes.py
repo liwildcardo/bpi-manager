@@ -1,0 +1,280 @@
+"""Per-client probe commands and parsers for the fleet monitor.
+
+The sampler turns a device's clients into one SSH batch: for every client
+interface it dumps the wireless station info, pings the DUT/AP and the WAN
+target, optionally runs a DNS lookup and an HTTP request, and finally dumps
+``/proc/net/dev`` for the byte counters. Everything is parsed from plain text
+so a failed probe is data (``None`` fields / ``loss == 1.0``), never an
+exception reaching the sampler.
+
+Wire format (all on stdout, one SSH call per device)::
+
+    @@<iface>                 section start for one client interface
+    <iw dev <iface> station dump>
+    #DUT
+    <ping output for the client -> DUT/AP link>
+    #WAN
+    <ping output for the client -> WAN link>
+    #DNS                      only when targets.dns is set
+    DNS <nslookup exit code> <elapsed ms>
+    #HTTP                     only when targets.http_url is set
+    <curl http_code> <time_total seconds>
+    ...
+    ##NETDEV
+    <cat /proc/net/dev>
+"""
+
+from __future__ import annotations
+
+import re
+import shlex
+from dataclasses import dataclass
+
+from bpi_vif_manager.ssh_utils import ssh_exec
+
+# Sub-section markers inside one ``@@<iface>`` section. ``#DUT``/``#WAN`` are
+# quoted in the shell script: an unquoted ``#`` would start a shell comment.
+_SUBMARK_RE = re.compile(r"^#(DUT|WAN|DNS|HTTP)\s*$")
+_IFACE_HEADER_RE = re.compile(r"^@@(\S+)\s*$")
+_RTT_RE = re.compile(r"(?:rtt|round-trip)\s+min/avg/max(?:/mdev)?\s*=\s*([\d.]+)/([\d.]+)/([\d.]+)")
+_LOSS_RE = re.compile(r"(\d+(?:\.\d+)?)%\s+packet loss")
+_TX_RATE_RE = re.compile(r"^\s*tx bitrate:\s*([\d.]+)\s*MBit/s", re.M)
+_RX_RATE_RE = re.compile(r"^\s*rx bitrate:\s*([\d.]+)\s*MBit/s", re.M)
+_SIGNAL_RE = re.compile(r"^\s*signal:\s*(-?\d+)", re.M)
+_DNS_RESULT_RE = re.compile(r"^\s*DNS\s+(\d+)\s+(\d+(?:\.\d+)?)\s*$", re.M)
+_HTTP_RESULT_RE = re.compile(r"^\s*(\d{3})\s+(\d+(?:\.\d+)?)\s*$", re.M)
+
+
+@dataclass(frozen=True)
+class ProbeTargets:
+    """Probe destinations; ``dut == ""`` means "the client's own DUT/AP"."""
+
+    dut: str = ""  # "" -> wireless: client bssid (DUT/AP); wired: device host
+    wan: str = "223.5.5.5"
+    dns: str = "223.5.5.5"
+    http_url: str = ""
+
+
+def parse_ping(text: str) -> tuple[float | None, float | None]:
+    """Return ``(avg_rtt_ms, loss_fraction)`` parsed from ping output.
+
+    Handles iputils (``rtt min/avg/max/mdev = ...``) and BusyBox
+    (``round-trip min/avg/max = ...``). Missing lines yield ``None``; total
+    loss has no RTT line and therefore returns ``(None, 1.0)``.
+    """
+    rtt_match = _RTT_RE.search(text or "")
+    avg_rtt = float(rtt_match.group(2)) if rtt_match else None
+    loss_match = _LOSS_RE.search(text or "")
+    loss: float | None = None
+    if loss_match:
+        loss = min(1.0, max(0.0, float(loss_match.group(1)) / 100.0))
+    return avg_rtt, loss
+
+
+def parse_netdev(text: str) -> dict[str, tuple[int, int]]:
+    """Parse ``/proc/net/dev`` into ``iface -> (rx_bytes, tx_bytes)``."""
+    out: dict[str, tuple[int, int]] = {}
+    for line in (text or "").splitlines():
+        if ":" not in line:
+            continue
+        iface, _, rest = line.partition(":")
+        fields = rest.split()
+        if len(fields) < 9:
+            continue
+        try:
+            rx_bytes = int(fields[0])
+            tx_bytes = int(fields[8])
+        except ValueError:
+            continue
+        out[iface.strip()] = (rx_bytes, tx_bytes)
+    return out
+
+
+def parse_station_dump(text: str) -> dict[str, float | int | None]:
+    """Parse ``iw dev <iface> station dump`` into link metrics for one client.
+
+    ``signal`` (not ``signal avg``) becomes ``rssi`` in dBm; ``tx bitrate`` and
+    ``rx bitrate`` become ``tx_rate``/``rx_rate`` in MBit/s. Missing fields are
+    ``None`` (e.g. a wired interface has no station dump).
+    """
+    tx_match = _TX_RATE_RE.search(text or "")
+    rx_match = _RX_RATE_RE.search(text or "")
+    signal_match = _SIGNAL_RE.search(text or "")
+    return {
+        "tx_rate": float(tx_match.group(1)) if tx_match else None,
+        "rx_rate": float(rx_match.group(1)) if rx_match else None,
+        "rssi": int(signal_match.group(1)) if signal_match else None,
+    }
+
+
+def build_batch_command(targets: ProbeTargets, clients: list[tuple[str, str]]) -> str:
+    """Build one POSIX shell script probing every client from one SSH call.
+
+    ``clients`` is ``[(iface, dut_addr)]``. Every interface gets its own
+    ``@@<iface>`` section: station dump, DUT ping, WAN ping and the optional
+    DNS/HTTP probes. The script always ends with ``##NETDEV`` +
+    ``cat /proc/net/dev``. All external values go through :func:`shlex.quote`.
+    """
+    lines: list[str] = []
+    for iface, dut in clients:
+        q_iface = shlex.quote(iface)
+        lines.append(f"echo {shlex.quote('@@' + iface)}")
+        # Harmless on wired interfaces (iw errors on stderr, suppressed): only
+        # wireless ifaces have a station entry, and wired rows ignore the fields.
+        lines.append(f"iw dev {q_iface} station dump 2>/dev/null")
+
+        lines.append(f"echo {shlex.quote('#DUT')}")
+        if dut:
+            lines.append(f"ping -I {q_iface} -c 1 -W 1 {shlex.quote(dut)} 2>/dev/null")
+        lines.append(f"echo {shlex.quote('#WAN')}")
+        if targets.wan:
+            lines.append(f"ping -I {q_iface} -c 1 -W 1 {shlex.quote(targets.wan)} 2>/dev/null")
+
+        if targets.dns:
+            lines.append(f"echo {shlex.quote('#DNS')}")
+            # Time nslookup with /proc/uptime centiseconds (no date %N needed).
+            lines.append("_dns_t0=$(cut -d' ' -f1 /proc/uptime | tr -d '.')")
+            lines.append(f"nslookup {shlex.quote(targets.dns)} >/dev/null 2>&1")
+            lines.append("_dns_rc=$?")
+            lines.append("_dns_t1=$(cut -d' ' -f1 /proc/uptime | tr -d '.')")
+            lines.append('echo "DNS $_dns_rc $(( (_dns_t1 - _dns_t0) * 10 ))"')
+
+        if targets.http_url:
+            lines.append(f"echo {shlex.quote('#HTTP')}")
+            lines.append(
+                f"curl -s -o /dev/null -w '%{{http_code}} %{{time_total}}' "
+                f"--interface {q_iface} --max-time 3 "
+                f"{shlex.quote(targets.http_url)} 2>/dev/null"
+            )
+    lines.append(f"echo {shlex.quote('##NETDEV')}")
+    lines.append("cat /proc/net/dev")
+    return "\n".join(lines)
+
+
+def _split_sections(text: str) -> tuple[dict[str, str], str]:
+    """Split batch stdout into ``{iface: body}`` and the netdev text."""
+    normalized = (text or "").replace("\r\n", "\n").replace("\r", "\n")
+    lines = normalized.split("\n")
+    cut = len(lines)
+    for index, line in enumerate(lines):
+        if line.strip() == "##NETDEV":
+            cut = index
+            break
+    body_lines = lines[:cut]
+    netdev_text = "\n".join(lines[cut + 1 :])
+
+    sections: dict[str, str] = {}
+    current: str | None = None
+    buffer: list[str] = []
+    for line in body_lines:
+        header = _IFACE_HEADER_RE.match(line)
+        if header:
+            if current is not None:
+                sections[current] = "\n".join(buffer)
+            current = header.group(1)
+            buffer = []
+        elif current is not None:
+            buffer.append(line)
+    if current is not None:
+        sections[current] = "\n".join(buffer)
+    return sections, netdev_text
+
+
+def _subblocks(body: str) -> dict[str, str]:
+    """Split one iface section into station/dut/wan/dns/http text blocks."""
+    blocks: dict[str, str] = {"station": "", "dut": "", "wan": "", "dns": "", "http": ""}
+    current = "station"
+    for line in body.split("\n"):
+        marker = _SUBMARK_RE.match(line)
+        if marker:
+            current = marker.group(1).lower()
+            continue
+        blocks[current] += line + "\n"
+    return blocks
+
+
+def _parse_dns(block: str) -> tuple[bool | None, float | None]:
+    match = _DNS_RESULT_RE.search(block)
+    if not match:
+        return None, None
+    return match.group(1) == "0", float(match.group(2))
+
+
+def _parse_http(block: str) -> tuple[int | None, float | None]:
+    match = _HTTP_RESULT_RE.search(block)
+    if not match:
+        return None, None
+    code = int(match.group(1))
+    elapsed_ms = round(float(match.group(2)) * 1000.0, 3)
+    # curl reports "000" when no HTTP response was received: not a status code.
+    return (code if code != 0 else None), elapsed_ms
+
+
+def parse_batch_output(text: str) -> dict[str, dict]:
+    """Parse batch stdout into ``iface -> probe fields``.
+
+    Each interface maps to ``ping_dut_rtt``, ``ping_dut_loss``,
+    ``ping_wan_rtt``, ``ping_wan_loss``, ``dns_ok``, ``dns_ms``, ``http_code``
+    and ``http_ms``. Missing sections/fields are ``None``; no exception is
+    raised for malformed output.
+    """
+    sections, _ = _split_sections(text)
+    out: dict[str, dict] = {}
+    for iface, body in sections.items():
+        blocks = _subblocks(body)
+        dut_rtt, dut_loss = parse_ping(blocks["dut"])
+        wan_rtt, wan_loss = parse_ping(blocks["wan"])
+        dns_ok, dns_ms = _parse_dns(blocks["dns"])
+        http_code, http_ms = _parse_http(blocks["http"])
+        out[iface] = {
+            "ping_dut_rtt": dut_rtt,
+            "ping_dut_loss": dut_loss,
+            "ping_wan_rtt": wan_rtt,
+            "ping_wan_loss": wan_loss,
+            "dns_ok": dns_ok,
+            "dns_ms": dns_ms,
+            "http_code": http_code,
+            "http_ms": http_ms,
+        }
+    return out
+
+
+def probe_device(
+    host: str,
+    username: str,
+    clients: list[tuple[str, str]],
+    targets: ProbeTargets,
+) -> dict[str, dict]:
+    """Run one SSH probe batch against a device; never raise.
+
+    Returns ``iface -> {8 probe fields, tx_rate, rx_rate, rssi, rx_bytes,
+    tx_bytes}``. Any failure (SSH error, timeout, empty output) returns ``{}``
+    so the caller records ``None`` probe fields.
+    """
+    try:
+        cmd = build_batch_command(targets, clients)
+        # Worst case per client: two 1 s pings plus optional DNS/HTTP probes
+        # (3 s each). A fixed 15 s timeout would turn a large, all-unreachable
+        # batch into {} and lose the per-client loss == 1.0 readings.
+        per_client = 2.0 + (3.0 if targets.dns else 0.0) + (3.0 if targets.http_url else 0.0)
+        timeout = int(max(15.0, per_client * len(clients) + 10.0))
+        result = ssh_exec(host, username, cmd, timeout=timeout)
+        text = result.stdout or ""
+        sections, netdev_text = _split_sections(text)
+        parsed = parse_batch_output(text)
+        netdev = parse_netdev(netdev_text)
+        out: dict[str, dict] = {}
+        for iface, metrics in parsed.items():
+            station = parse_station_dump(_subblocks(sections.get(iface, ""))["station"])
+            rx_tx = netdev.get(iface)
+            out[iface] = {
+                **metrics,
+                "tx_rate": station["tx_rate"],
+                "rx_rate": station["rx_rate"],
+                "rssi": station["rssi"],
+                "rx_bytes": rx_tx[0] if rx_tx is not None else None,
+                "tx_bytes": rx_tx[1] if rx_tx is not None else None,
+            }
+        return out
+    except Exception:  # noqa: BLE001 - probe failure is recorded as None fields
+        return {}

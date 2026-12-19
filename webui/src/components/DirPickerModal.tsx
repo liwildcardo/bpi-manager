@@ -6,7 +6,7 @@
 
 import { useCallback, useEffect, useState } from 'react';
 import { Button, Modal, Space, Typography } from 'antd';
-import { ApiError, apiGetDirRoots, apiListDir } from '../api';
+import { ApiError, apiGetDirRoots, apiListDir } from '../fleet-api';
 import { useI18n } from '../i18n';
 
 const { Text } = Typography;
@@ -28,7 +28,7 @@ export interface DirPickerBodyProps {
   onCancel: () => void;
 }
 
-/** Presentational body of the picker (kept separate for render-smoke). */
+/** Presentational body of the picker (kept separate so it can be SSR-smoked). */
 export function DirPickerBody({
   path,
   roots,

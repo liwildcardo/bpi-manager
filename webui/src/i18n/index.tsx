@@ -1,6 +1,6 @@
 /**
  * React i18n context. Language is persisted in localStorage and mirrored
- * to the backend via POST /api/language (see SideRail).
+ * to the backend via POST /api/language (see NavRail).
  */
 
 import React, { createContext, useCallback, useContext, useMemo, useState } from 'react';

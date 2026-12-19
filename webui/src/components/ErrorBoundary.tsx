@@ -4,7 +4,7 @@
  * errors on its own and this app has no other boundary.
  *
  * Note: React never invokes error boundaries during server-side rendering,
- * so render-smoke cannot exercise this class; it is client-side defence
+ * so an SSR smoke cannot exercise this class; it is client-side defence
  * for failures the fixed optional chaining (and future code) may hit.
  */
 

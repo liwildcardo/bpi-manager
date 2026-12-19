@@ -18,7 +18,16 @@
  *   {type:"fleet"}
  */
 
-import { notifyJobEvent, type AppState, type ApInfo, type CaptureState, type JobInfo, type SimClientType, type SimRow, type VifStatus, type WiredClientStatus } from './api';
+import type {
+  AppState,
+  ApInfo,
+  CaptureState,
+  JobInfo,
+  SimClientType,
+  SimRow,
+  VifStatus,
+  WiredClientStatus,
+} from './api';
 
 export interface LogEvent {
   type: 'log';
@@ -135,17 +144,6 @@ export function on<T extends SseEvent['type']>(
 }
 
 function dispatch(event: SseEvent): void {
-  // Keep the job registry in api.ts up to date so waitForJob resolves instantly.
-  if (event.type === 'job') {
-    notifyJobEvent({
-      id: event.job_id,
-      kind: event.kind,
-      state: event.state,
-      result: event.result,
-      error: event.error,
-      progress: event.progress,
-    });
-  }
   const set = handlers.get(event.type);
   if (set) {
     for (const fn of set) fn(event);

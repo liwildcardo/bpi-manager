@@ -7,15 +7,9 @@
  *
  * The channel strip is rendered exactly once here (above every function
  * page); the active page is local state mirrored to the URL hash. The
- * overview, devices, wireless, wired, simulation, monitor and capture pages
- * are real components (Tasks 9–12); the remaining `logs` page renders a
- * `data-placeholder="logs"` placeholder until Task 13 replaces it via
- * `renderPage`.
- *
- * The old single-device components (SideRail, SystemTab, …) are intentionally
- * left on disk and still compile, but nothing in this shell renders or imports
- * them. `LogItem` stays exported because the untouched old `LogPanel.tsx`
- * still imports that type from here.
+ * overview, devices, wireless, wired, simulation, monitor, capture and logs
+ * pages are all real components (Tasks 9–13); every page key has a component,
+ * so there is no placeholder left.
  */
 
 import { useCallback, useEffect, useState } from 'react';
@@ -23,11 +17,10 @@ import { App as AntdApp, ConfigProvider } from 'antd';
 import enUS from 'antd/locale/en_US';
 import zhCN from 'antd/locale/zh_CN';
 import { I18nProvider, useI18n } from './i18n';
-import { FleetProvider, useFleet } from './fleet-context';
-import type { LogEntry } from './fleet-api';
+import { FleetProvider } from './fleet-context';
 import ErrorBoundary from './components/ErrorBoundary';
 import TopBar from './components/TopBar';
-import NavRail, { PAGE_KEYS, PAGE_LABELS, type PageKey } from './components/NavRail';
+import NavRail, { PAGE_KEYS, type PageKey } from './components/NavRail';
 import ChannelStrip from './components/ChannelStrip';
 import FleetLogPanel from './components/FleetLogPanel';
 import CloseHintBanner from './components/CloseHintBanner';
@@ -38,12 +31,8 @@ import WiredTab from './components/WiredTab';
 import SimulationTab from './components/SimulationTab';
 import CaptureTab from './components/CaptureTab';
 import MonitorTab from './components/MonitorTab';
+import LogsTab from './components/LogsTab';
 import { buildTheme, type ThemeMode } from './theme';
-
-/** Kept for the untouched legacy LogPanel (`import type { LogItem } from '../App'`). */
-export interface LogItem extends LogEntry {
-  id: number;
-}
 
 const THEME_KEY = 'bpi-vif-manager-theme';
 
@@ -81,71 +70,7 @@ function readPageFromHash(): PageKey {
   return (PAGE_KEYS as readonly string[]).includes(raw) ? (raw as PageKey) : 'overview';
 }
 
-interface PagePlaceholderProps {
-  page: PageKey;
-  onNavigate: (page: PageKey) => void;
-}
-
-/**
- * Task 8 page body: an identifiable placeholder per page. Every page except
- * `devices` shows the spec's empty state when no router is managed yet.
- */
-function PagePlaceholder({ page, onNavigate }: PagePlaceholderProps): JSX.Element {
-  const { t } = useI18n();
-  const { fleet, loading, error, refresh } = useFleet();
-  // Overview and Devices are real pages now; every remaining placeholder is a
-  // fleet-wide page that shows the "no routers yet" empty state.
-  const noDevices = fleet.devices.length === 0;
-
-  let body: JSX.Element;
-  if (loading) {
-    // Don't claim "no routers yet" while the first fleet-state fetch is still
-    // in flight (context exposes `loading` for exactly this).
-    body = (
-      <div className="page-empty page-empty--loading" role="status" aria-live="polite">
-        <p className="page-empty__text">{t('shell_loading')}</p>
-      </div>
-    );
-  } else if (error) {
-    // First load failed: surface the error and offer a refresh instead of the
-    // misleading "no routers" empty state.
-    body = (
-      <div className="page-empty page-empty--error" role="alert">
-        <p className="page-empty__text">{t('shell_load_failed', { error })}</p>
-        <button type="button" className="btn-amber" onClick={() => void refresh()}>
-          {t('refresh')}
-        </button>
-      </div>
-    );
-  } else if (noDevices) {
-    body = (
-      <div className="page-empty">
-        <p className="page-empty__text">{t('empty_no_devices')}</p>
-        <button
-          type="button"
-          className="btn-amber"
-          onClick={() => onNavigate('devices')}
-        >
-          {t('empty_go_devices')}
-        </button>
-      </div>
-    );
-  } else {
-    body = <p className="page-placeholder__hint">{t('page_placeholder')}</p>;
-  }
-
-  return (
-    <div className="page-placeholder" data-placeholder={page}>
-      <header className="page-placeholder__head">
-        <h1 className="page-placeholder__title">{t(PAGE_LABELS[page])}</h1>
-        <span className="page-placeholder__rule" aria-hidden="true" />
-      </header>
-      {body}
-    </div>
-  );
-}
-
-/** Route the active page to its component (Tasks 9–12; logs is a placeholder). */
+/** Route the active page to its component (Tasks 9–13; every page is real). */
 function renderPage(page: PageKey, onNavigate: (page: PageKey) => void): JSX.Element {
   if (page === 'overview') return <OverviewTab onNavigate={onNavigate} />;
   if (page === 'devices') return <DevicesTab />;
@@ -154,7 +79,7 @@ function renderPage(page: PageKey, onNavigate: (page: PageKey) => void): JSX.Ele
   if (page === 'simulation') return <SimulationTab onNavigate={onNavigate} />;
   if (page === 'monitor') return <MonitorTab onNavigate={onNavigate} />;
   if (page === 'capture') return <CaptureTab onNavigate={onNavigate} />;
-  return <PagePlaceholder page={page} onNavigate={onNavigate} />;
+  return <LogsTab onNavigate={onNavigate} />;
 }
 
 function LocalizedApp(): JSX.Element {

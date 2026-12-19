@@ -79,8 +79,18 @@ def test_static_bundle_matches_catalog():
 
 
 def test_default_url_is_in_catalog():
-    text = (ROOT / "webui" / "src" / "components" / "SimPanel.tsx").read_text(encoding="utf-8")
-    m = re.search(r"DEFAULT_URL\s*=\s*\n?\s*'([^']+)'", text)
-    assert m, "DEFAULT_URL not found"
-    urls = {p["url"] for p in load_presets()}
-    assert m.group(1) in urls, f"default URL not in verified catalog: {m.group(1)}"
+    """The simulation default must come from the verified catalog, not a raw URL.
+
+    The old single-device ``SimPanel.tsx`` (which hardcoded ``DEFAULT_URL``) was
+    removed in the fleet refactor; the new page derives its default from
+    ``downloadPresets[0]`` and falls back to it when no last-run config exists.
+    """
+    text = (ROOT / "webui" / "src" / "components" / "SimulationTab.tsx").read_text(
+        encoding="utf-8"
+    )
+    assert re.search(r"DEFAULT_URL\s*=\s*downloadPresets\[0\]\?\.url", text), (
+        "SimulationTab must derive DEFAULT_URL from downloadPresets[0]"
+    )
+    assert re.search(r"\?\?\s*DEFAULT_URL\b", text), "DEFAULT_URL must be used as the fallback"
+    presets = load_presets()
+    assert presets, "verified preset catalog is empty"

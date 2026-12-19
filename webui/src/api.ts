@@ -1,11 +1,11 @@
 /**
- * REST API client and shared data types for the BPi VIF Manager web UI.
+ * Shared web-UI data types and small helpers.
  *
- * Contract: every REST response is wrapped as
- *   { ok: true,  data: T }
- *   { ok: false, error: { stage?: string, message: string } }
- * Slow operations return data = { job_id } and are tracked via GET /api/jobs/{id}
- * and SSE `job` events.
+ * The device-dimension REST client lives in `fleet-api.ts`; pages import from
+ * there. This module keeps the snake_case data types that mirror the backend
+ * models (re-exported by `fleet-api.ts`), the `ApiError` class and the shared
+ * job-error mapping, plus the two page-lifecycle beacons (`apiHello` /
+ * `apiGoodbye`) which are not part of the fleet REST client.
  */
 
 // ────────────────────────────── Data types (snake_case, mirrors backend models.py) ──
@@ -131,6 +131,47 @@ export interface LogEntry {
   text: string;
 }
 
+/** Payload of `POST /api/devices/{id}/vifs` (create wireless clients). */
+export interface CreateVifsPayload {
+  radio_name: string;
+  ssid: string;
+  bssid: string;
+  encryption: string;
+  key: string;
+  count: number;
+}
+
+export interface CaptureBandConfig {
+  channel: number;
+  bandwidth: string;
+}
+
+export type SimClientType = 'wired' | 'wireless';
+
+export type SimState = 'queued' | 'running' | 'success' | 'failed' | 'stopped';
+
+export interface SimRow {
+  index: number;
+  iface: string;
+  mac: string;
+  ip: string;
+  state: SimState;
+  bytes: number;
+  speed_bps: number;
+}
+
+export interface SimStatus {
+  running: boolean;
+  rows: SimRow[];
+}
+
+/** `GET /api/fs/dirs` listing (local filesystem browser for the capture picker). */
+export interface DirListing {
+  path: string;
+  parent: string | null;
+  dirs: string[];
+}
+
 // ────────────────────────────── Error handling ──
 
 export class ApiError extends Error {
@@ -145,6 +186,7 @@ export class ApiError extends Error {
   }
 }
 
+/** Turn a failed job's `error` (string or `{message, stage}`) into an `ApiError`. */
 export function jobErrorToApiError(job: JobInfo): ApiError {
   const err = job.error;
   if (typeof err === 'string') return new ApiError(err);
@@ -152,7 +194,7 @@ export function jobErrorToApiError(job: JobInfo): ApiError {
   return new ApiError('Job failed');
 }
 
-// ────────────────────────────── Core request ──
+// ────────────────────────────── Lifecycle beacons ──
 
 interface Envelope<T> {
   ok: boolean;
@@ -191,222 +233,6 @@ function post<T>(path: string, payload?: unknown): Promise<T> {
   });
 }
 
-// ────────────────────────────── Jobs ──
-
-interface JobRef {
-  job_id: string;
-}
-
-export function getJob(jobId: string): Promise<JobInfo> {
-  return request<JobInfo>(`/api/jobs/${encodeURIComponent(jobId)}`);
-}
-
-type JobListener = (job: JobInfo) => void;
-
-const jobListeners = new Set<JobListener>();
-const finishedJobs = new Map<string, JobInfo>();
-
-/** Called by the SSE layer for every `job` event. */
-export function notifyJobEvent(job: JobInfo): void {
-  const terminal = job.state === 'done' || job.state === 'error' || job.state === 'cancelled';
-  if (terminal) finishedJobs.set(job.id, job);
-  for (const fn of jobListeners) fn(job);
-}
-
-/**
- * Wait for a job to reach a terminal state via SSE `job` events,
- * with polling of GET /api/jobs/{id} as a fallback.
- * Resolves with the JobInfo on success, rejects with ApiError otherwise.
- */
-export function waitForJob(jobId: string, timeoutMs = 600_000): Promise<JobInfo> {
-  return new Promise<JobInfo>((resolve, reject) => {
-    let settled = false;
-
-    const finish = (job: JobInfo) => {
-      if (settled) return;
-      settled = true;
-      jobListeners.delete(onEvent);
-      clearInterval(poll);
-      clearTimeout(timer);
-      if (job.state === 'done') resolve(job);
-      else reject(jobErrorToApiError(job));
-    };
-
-    const onEvent: JobListener = (job) => {
-      if (job.id === jobId) finish(job);
-    };
-
-    const poll = setInterval(() => {
-      getJob(jobId)
-        .then((job) => {
-          if (job.state === 'done' || job.state === 'error' || job.state === 'cancelled') finish(job);
-        })
-        .catch(() => {
-          /* transient polling failure – keep waiting */
-        });
-    }, 1000);
-
-    const timer = setTimeout(() => {
-      if (settled) return;
-      settled = true;
-      jobListeners.delete(onEvent);
-      clearInterval(poll);
-      reject(new ApiError('Job timed out'));
-    }, timeoutMs);
-
-    // The SSE event may already have arrived before we started listening.
-    const seen = finishedJobs.get(jobId);
-    if (seen) {
-      finish(seen);
-      return;
-    }
-    jobListeners.add(onEvent);
-  });
-}
-
-/** Run a slow operation: start it and wait for its job to complete. */
-async function runJob(
-  start: () => Promise<JobRef>,
-  onProgress?: (job: JobInfo) => void
-): Promise<JobInfo> {
-  const ref = await start();
-  if (onProgress) {
-    const listener: JobListener = (job) => {
-      if (job.id === ref.job_id) onProgress(job);
-    };
-    jobListeners.add(listener);
-    try {
-      return await waitForJob(ref.job_id);
-    } finally {
-      jobListeners.delete(listener);
-    }
-  }
-  return waitForJob(ref.job_id);
-}
-
-// ────────────────────────────── Endpoints ──
-
-export function apiConnect(host: string, username: string, password: string): Promise<JobInfo> {
-  return runJob(() => post<JobRef>('/api/connect', { host, username, password }));
-}
-
-export function apiDisconnect(): Promise<unknown> {
-  return post('/api/disconnect');
-}
-
-export function apiGetState(): Promise<AppState> {
-  return request<AppState>('/api/state');
-}
-
-export function apiGetSystemInfo(): Promise<SystemInfoData> {
-  return request<SystemInfoData>('/api/system/info');
-}
-
-export function apiSetFan(mode: 'auto' | 'on' | 'off'): Promise<unknown> {
-  return post('/api/system/fan', { mode });
-}
-
-export function apiSetLanIp(ip: string): Promise<JobInfo> {
-  return runJob(() => post<JobRef>('/api/system/lan-ip', { ip }));
-}
-
-export function apiInstallPackages(
-  files: File[],
-  onProgress?: (job: JobInfo) => void
-): Promise<JobInfo> {
-  const form = new FormData();
-  for (const f of files) form.append('files', f, f.name);
-  return runJob(() => request<JobRef>('/api/system/packages', { method: 'POST', body: form }), onProgress);
-}
-
-export function apiScan(radioName: string): Promise<JobInfo> {
-  return runJob(() => request<JobRef>(`/api/scan?radio=${encodeURIComponent(radioName)}`));
-}
-
-export interface CreateVifsPayload {
-  radio_name: string;
-  ssid: string;
-  bssid: string;
-  encryption: string;
-  key: string;
-  count: number;
-}
-
-export function apiCreateVifs(payload: CreateVifsPayload): Promise<JobInfo> {
-  return runJob(() => post<JobRef>('/api/vifs', payload));
-}
-
-export function apiDeleteVifs(payload: { indices: number[] } | { all: true }): Promise<JobInfo> {
-  return runJob(() => post<JobRef>('/api/vifs/delete', payload));
-}
-
-export function apiReconnectVifs(indices: number[]): Promise<JobInfo> {
-  return runJob(() => post<JobRef>('/api/vifs/reconnect', { indices }));
-}
-
-export function apiRefreshVifs(): Promise<{ vif_indices: Record<string, number[]> }> {
-  return post<{ vif_indices: Record<string, number[]> }>('/api/vifs/refresh');
-}
-
-export function apiGetVifStatus(): Promise<VifStatus[]> {
-  return request<VifStatus[]>('/api/vifs/status');
-}
-
-export function apiCreateWired(count: number, vlanId?: number): Promise<JobInfo> {
-  return runJob(() => post<JobRef>('/api/wired', vlanId === undefined ? { count } : { count, vlan_id: vlanId }));
-}
-
-export function apiDeleteWired(payload: { indices: number[] } | { all: true }): Promise<JobInfo> {
-  return runJob(() => post<JobRef>('/api/wired/delete', payload));
-}
-
-export function apiRefreshWired(): Promise<WiredClientStatus[]> {
-  return post<WiredClientStatus[]>('/api/wired/refresh');
-}
-
-export function apiGetWiredStatus(): Promise<WiredClientStatus[]> {
-  return request<WiredClientStatus[]>('/api/wired/status');
-}
-
-export function apiSetPollInterval(target: 'vif' | 'wired', seconds: number): Promise<unknown> {
-  return post('/api/poll/interval', { target, seconds });
-}
-
-export interface CaptureBandConfig {
-  channel: number;
-  bandwidth: string;
-}
-
-export function apiStartCapture(
-  saveDir: string,
-  bands: { '2g'?: CaptureBandConfig; '5g'?: CaptureBandConfig }
-): Promise<{ ifaces: string[] }> {
-  return post<{ ifaces: string[] }>('/api/capture/start', { save_dir: saveDir, bands });
-}
-
-export function apiStopCapture(payload: { iface: string } | { all: true }): Promise<unknown> {
-  return post('/api/capture/stop', payload);
-}
-
-export function apiGetCaptureStatus(): Promise<CaptureStatus[]> {
-  return request<CaptureStatus[]>('/api/capture/status');
-}
-
-export function apiSetLanguage(lang: 'en' | 'zh'): Promise<unknown> {
-  return post('/api/language', { lang });
-}
-
-export async function apiShutdown(): Promise<void> {
-  try {
-    await post('/api/shutdown');
-  } catch (e) {
-    // The server closes the connection while shutting down; a dropped
-    // response means cleanup + shutdown already started.
-    if (e instanceof ApiError && e.network) return;
-    throw e;
-  }
-}
-
 /** Announce a (re)loaded page; cancels any pending auto-shutdown. */
 export function apiHello(): Promise<unknown> {
   return post('/api/hello');
@@ -420,63 +246,4 @@ export function apiGoodbye(): void {
     /* fall through to fetch */
   }
   void fetch('/api/goodbye', { method: 'POST', keepalive: true }).catch(() => undefined);
-}
-
-// ────────────────────────────── Business simulation ──
-
-export type SimClientType = 'wired' | 'wireless';
-
-export type SimState = 'queued' | 'running' | 'success' | 'failed' | 'stopped';
-
-export interface SimRow {
-  index: number;
-  iface: string;
-  mac: string;
-  ip: string;
-  state: SimState;
-  bytes: number;
-  speed_bps: number;
-}
-
-export interface SimStatus {
-  running: boolean;
-  rows: SimRow[];
-}
-
-export function apiStartSimulation(payload: {
-  type: string;
-  url: string;
-  rate_limit_mbps: number;
-  indices: number[] | 'all';
-  client_type: SimClientType;
-}): Promise<{ started: number; queued: number; skipped: number }> {
-  return post('/api/simulation/start', payload);
-}
-
-export function apiStopSimulation(clientType: SimClientType): Promise<{ stopped: number }> {
-  return post('/api/simulation/stop', { client_type: clientType });
-}
-
-export function apiGetSimulationStatus(clientType: SimClientType): Promise<SimStatus> {
-  return request<SimStatus>(`/api/simulation/status?client_type=${encodeURIComponent(clientType)}`);
-}
-
-export function apiDeleteSimulationRow(index: number, clientType: SimClientType): Promise<{ deleted: boolean }> {
-  return post('/api/simulation/row/delete', { index, client_type: clientType });
-}
-
-// ────────────────────────────── Local filesystem browsing ──
-
-export interface DirListing {
-  path: string;
-  parent: string | null;
-  dirs: string[];
-}
-
-export function apiGetDirRoots(): Promise<{ roots: string[] }> {
-  return request('/api/fs/dirs');
-}
-
-export function apiListDir(path: string): Promise<DirListing> {
-  return request(`/api/fs/dirs?path=${encodeURIComponent(path)}`);
 }

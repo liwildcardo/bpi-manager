@@ -53,10 +53,6 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
     "connected": {"en": "Connected", "zh": "已连接"},
     "language": {"en": "Language:", "zh": "语言:"},
     # MainWindow log messages
-    "app_started": {
-        "en": "Application started. Enter BPi address and password to connect.",
-        "zh": "应用已启动。请输入 BPi 地址和密码进行连接。",
-    },
     "connecting_to": {"en": "Connecting to {host}...", "zh": "正在连接 {host}..."},
     "connected_found_radios": {
         "en": "Connected. Found {count} radio(s).",

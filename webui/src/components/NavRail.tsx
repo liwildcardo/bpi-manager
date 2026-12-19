@@ -48,7 +48,7 @@ export const PAGE_KEYS: readonly PageKey[] = [
   'logs',
 ];
 
-/** i18n key for each page's display label (shared with the App placeholder). */
+/** i18n key for each page's display label. */
 export const PAGE_LABELS: Record<PageKey, string> = {
   overview: 'nav_overview',
   devices: 'nav_devices',

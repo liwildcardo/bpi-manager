@@ -25,10 +25,6 @@ export const translations: Translations = {
   theme_light: { en: 'Switch to light theme', zh: '切换到白天主题' },
   theme_dark: { en: 'Switch to dark theme', zh: '切换到深色主题' },
   // MainWindow log messages
-  app_started: {
-    en: 'Application started. Enter BPi address and password to connect.',
-    zh: '应用已启动。请输入 BPi 地址和密码进行连接。',
-  },
   connecting_to: { en: 'Connecting to {host}...', zh: '正在连接 {host}...' },
   connected_found_radios: {
     en: 'Connected. Found {count} radio(s).',
@@ -438,10 +434,6 @@ export const translations: Translations = {
     zh: '加载设备状态失败：{error}',
   },
   shell_load_failed_short: { en: 'Fleet state unavailable', zh: '设备状态加载失败' },
-  page_placeholder: {
-    en: 'This page will be implemented in a later step.',
-    zh: '该页面将在后续任务中实现。',
-  },
   empty_no_devices: {
     en: 'No routers yet — add your first one on the Devices page.',
     zh: '还没有路由器——去设备页添加第一台。',
@@ -943,4 +935,95 @@ export const translations: Translations = {
     en: 'Trace height = client throughput · colour = health at that sample · click a device bracket to toggle scope',
     zh: '轨迹高度 = 客户端吞吐速率 · 颜色 = 采样时健康度 · 点击设备括号切换作用域',
   },
+
+  // ── Fleet refactor: logs & export page (Task 13) ──
+  logs_export_title: { en: 'Export logs', zh: '导出日志' },
+  logs_scope_hint: {
+    en: 'Export range = current scope. Currently {devices} device(s) are in scope; adjust the scope in the channel strip.',
+    zh: '导出范围 = 当前作用域。当前作用域内有 {devices} 台设备，可在通道条中调整。',
+  },
+  logs_scope_empty_hint: {
+    en: 'No devices are in scope — add at least one device to scope to enable export.',
+    zh: '当前作用域为空——请先将至少一台设备加入作用域后再导出。',
+  },
+  logs_kind_label: { en: 'Export type', zh: '导出类型' },
+  logs_kind_samples: {
+    en: 'Sample details (with client summary)',
+    zh: '采样明细（含客户端汇总）',
+  },
+  logs_kind_events: { en: 'Event log', zh: '事件流水' },
+  logs_kind_samples_hint: {
+    en: 'Writes one sample-detail CSV plus a sibling client-summary CSV.',
+    zh: '生成一份采样明细 CSV，并同时生成一份客户端汇总 CSV。',
+  },
+  logs_kind_events_hint: {
+    en: 'Writes one CSV of log events recorded for the scoped devices.',
+    zh: '生成一份作用域内设备日志事件的 CSV。',
+  },
+  logs_range_label: { en: 'Time range (local time)', zh: '时间范围（本机时间）' },
+  logs_from_label: { en: 'From', zh: '开始时间' },
+  logs_to_label: { en: 'To', zh: '结束时间' },
+  logs_range_hint: {
+    en: 'Defaults to the last 30 minutes. Both ends are inclusive.',
+    zh: '默认最近 30 分钟，起止时间均包含在内。',
+  },
+  logs_range_invalid: {
+    en: 'Enter a valid start and end time.',
+    zh: '请填写有效的开始与结束时间。',
+  },
+  logs_range_order: {
+    en: 'The start time must not be later than the end time.',
+    zh: '开始时间不能晚于结束时间。',
+  },
+  logs_client_type: { en: 'Client type', zh: '客户端类型' },
+  logs_client_all: { en: 'All', zh: '全部' },
+  logs_client_wired: { en: 'Wired', zh: '有线' },
+  logs_client_wireless: { en: 'Wireless', zh: '无线' },
+  logs_events_client_hint: {
+    en: 'Event exports include all client types; this filter only applies to sample details.',
+    zh: '事件流水包含全部客户端类型；该筛选仅对采样明细生效。',
+  },
+  logs_action_hint: {
+    en: 'One export covers the whole scope and writes the CSV on this PC.',
+    zh: '一次导出覆盖整个作用域，CSV 文件写入本机。',
+  },
+  logs_export_btn: { en: 'Export CSV', zh: '导出 CSV' },
+  logs_exporting: { en: 'Exporting…', zh: '正在导出…' },
+  logs_export_wait: {
+    en: 'Building the export — this can take a moment…',
+    zh: '正在生成导出文件，请稍候…',
+  },
+  logs_export_failed: { en: 'Export failed: {error}', zh: '导出失败：{error}' },
+  logs_result_invalid: {
+    en: 'The export finished but returned no file path.',
+    zh: '导出已完成，但未返回文件路径。',
+  },
+  logs_result_title: { en: 'Last export', zh: '最近一次导出' },
+  logs_result_empty: {
+    en: 'No export has run yet. Pick a range and export to see the file paths here.',
+    zh: '尚未执行导出。选择时间范围并导出后，文件路径会显示在这里。',
+  },
+  logs_result_at: { en: 'Finished at {time}', zh: '完成于 {time}' },
+  logs_result_meta: {
+    en: '{kind} · {clients} · {devices} device(s) · {range}',
+    zh: '{kind} · {clients} · {devices} 台设备 · {range}',
+  },
+  logs_result_meta_events: {
+    en: '{kind} · {devices} device(s) · {range}',
+    zh: '{kind} · {devices} 台设备 · {range}',
+  },
+  logs_result_rows: { en: 'Rows written', zh: '写入行数' },
+  logs_result_file: { en: 'Export file', zh: '导出文件' },
+  logs_result_summary: { en: 'Client summary', zh: '客户端汇总' },
+  logs_result_no_summary: {
+    en: 'Event exports do not produce a client summary.',
+    zh: '事件流水不生成客户端汇总。',
+  },
+  logs_result_saved_hint: {
+    en: 'Files are written on this PC; the paths above are local absolute paths.',
+    zh: '文件保存在本机，以上路径均为本机绝对路径。',
+  },
+  logs_copy: { en: 'Copy', zh: '复制' },
+  logs_copied: { en: 'Copied', zh: '已复制' },
+  logs_copy_failed: { en: 'Copy failed', zh: '复制失败' },
 };

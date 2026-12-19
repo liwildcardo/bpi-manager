@@ -59,10 +59,12 @@ class SimulationSession:
         status_path: str = _STATUS_PATH,
         pid_path: str = _PID_PATH,
         client_type: str = "wired",
+        device_id: str = "",
     ) -> None:
         self.host = host
         self.username = username
         self.events = events
+        self.device_id = device_id
         self._log = log
         self._poll_interval = poll_interval
         self._status_path = status_path
@@ -303,6 +305,7 @@ class SimulationSession:
         self.events.publish(
             {
                 "type": "sim-progress",
+                "device_id": self.device_id,
                 "client_type": self._client_type,
                 "running": self._running,
                 "rows": self.rows(),

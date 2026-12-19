@@ -129,6 +129,7 @@ class DeviceSession:
         self._vif_statuses: list[dict] = []
         self._wired_statuses: list[dict] = []
         self._shutdown_done = False
+        self._ever_connected = False
 
     # ------------------------------------------------------------------
     # Helpers
@@ -146,6 +147,11 @@ class DeviceSession:
     @property
     def wireless_simulation(self) -> SimulationSession | None:
         return self.simulations.get("wireless")
+
+    @property
+    def ever_connected(self) -> bool:
+        """True once a login succeeded (used by fleet removal decisions)."""
+        return self._ever_connected
 
     def _stop_simulation(self, client_type: str) -> None:
         """Stop one type's simulation when it runs (spec §5.6 lifecycle).
@@ -325,12 +331,12 @@ class DeviceSession:
         tracked = set(self.all_vif_indices())
         items = [row for row in items if row["index"] in tracked]
         self._vif_statuses = items
-        self.events.publish({"type": "vifs", "items": items})
+        self.events.publish({"type": "vifs", "items": items, "device_id": self.device_id})
 
     def publish_wired_statuses(self, statuses: list) -> None:
         items = [_dc(s) for s in statuses]
         self._wired_statuses = items
-        self.events.publish({"type": "wired", "items": items})
+        self.events.publish({"type": "wired", "items": items, "device_id": self.device_id})
 
     def cached_vif_statuses(self) -> list[dict]:
         return list(self._vif_statuses)
@@ -346,7 +352,7 @@ class DeviceSession:
         tracked = set(self.all_vif_indices())
         items = [row for row in self._vif_statuses if row["index"] in tracked]
         self._vif_statuses = items
-        self.events.publish({"type": "vifs", "items": items})
+        self.events.publish({"type": "vifs", "items": items, "device_id": self.device_id})
 
     def cached_wired_statuses(self) -> list[dict]:
         return list(self._wired_statuses)
@@ -399,6 +405,7 @@ class DeviceSession:
         self._stop_all_simulations()
         with self._lock:
             self.manager = manager
+            self._ever_connected = True
             self.radios = radios
             self.host = host
             self.username = username
@@ -463,6 +470,7 @@ class DeviceSession:
                 status_path="/tmp/bpi-sim-wired-status",
                 pid_path="/tmp/bpi-sim-wired-pids",
                 client_type="wired",
+                device_id=self.device_id,
             ),
             "wireless": SimulationSession(
                 self.host,
@@ -472,6 +480,7 @@ class DeviceSession:
                 status_path="/tmp/bpi-sim-wireless-status",
                 pid_path="/tmp/bpi-sim-wireless-pids",
                 client_type="wireless",
+                device_id=self.device_id,
             ),
         }
         self._start_polling()
@@ -497,8 +506,8 @@ class DeviceSession:
         self.next_vif_index = 0
         self._vif_statuses = []
         self._wired_statuses = []
-        self.events.publish({"type": "vifs", "items": []})
-        self.events.publish({"type": "wired", "items": []})
+        self.events.publish({"type": "vifs", "items": [], "device_id": self.device_id})
+        self.events.publish({"type": "wired", "items": [], "device_id": self.device_id})
         self.log("INFO", "disconnected_log")
         self.publish_state()
 
@@ -526,7 +535,14 @@ class DeviceSession:
             self.log("ERROR", "scan_failed", error=e)
             raise SessionError(self.tr("scan_failed", error=e)) from e
         self.log("INFO", "scan_complete", count=len(aps))
-        self.events.publish({"type": "scan", "radio": radio_name, "aps": [_dc(a) for a in aps]})
+        self.events.publish(
+            {
+                "type": "scan",
+                "radio": radio_name,
+                "aps": [_dc(a) for a in aps],
+                "device_id": self.device_id,
+            }
+        )
         # Contract: job result is ApInfo[] (an array), not a wrapper object.
         return [_dc(a) for a in aps]
 
@@ -1151,6 +1167,7 @@ class DeviceSession:
                 "state": state,
                 "packets": packets,
                 "size_bytes": size_bytes,
+                "device_id": self.device_id,
             }
         )
 
@@ -1178,9 +1195,32 @@ class DeviceSession:
             if self._shutdown_done:
                 return
             self._shutdown_done = True
-        # A LAN IP change may be in flight: cancel it first (the probe loop
-        # aborts within one attempt) and skip exit cleanup when the address
-        # being changed to makes the old manager unreachable.
+        self._cleanup(for_removal=False)
+
+    def cleanup_for_removal(self) -> None:
+        """Clean the device before its fleet inventory record is deleted.
+
+        Runs the exact same cleanup as :meth:`shutdown` (same residual guard and
+        LAN-IP-in-flight handling), but reports failure as :class:`SessionError`
+        instead of swallowing it, so the fleet can keep the record.
+        """
+        self._cleanup(for_removal=True)
+
+    def _cleanup(self, *, for_removal: bool) -> None:
+        """Shared exit/removal cleanup (ports closeEvent cleanup semantics).
+
+        A LAN IP change may be in flight: cancel it first (the probe loop aborts
+        within one attempt) and skip device cleanup when the address being
+        changed to may make the old manager unreachable. Local workers always
+        stop. Device cleanup only runs when residuals actually exist (wireless
+        VIFs, wired clients or the WAN marker) — ``cleanup_all_vifs`` and
+        ``cleanup_all`` are not idempotent no-ops on the device.
+
+        ``for_removal=False`` is exit cleanup: failures are swallowed and a
+        skipped cleanup only logs a warning. ``for_removal=True`` raises
+        :class:`SessionError` (``not_connected`` / ``cleanup_failed`` /
+        ``cleanup_skipped_lan_change``) so removal keeps the inventory record.
+        """
         lan_change_in_flight = self._lan_ip_active
         if lan_change_in_flight and self._lan_ip_job is not None:
             self._lan_ip_job.cancel()
@@ -1188,45 +1228,6 @@ class DeviceSession:
                 if self._lan_ip_job.state not in ("queued", "running"):
                     break
                 time.sleep(0.1)
-        self._stop_polling()
-        self._stop_wired_polling()
-        for run in self.captures.values():
-            run.cancel()
-        self.captures.clear()
-        self._stop_all_simulations()
-        # Exit cleanup covers both kinds of residuals: wireless VIFs and wired
-        # clients. A failing wired probe must never abort shutdown.
-        try:
-            wired_residuals = bool(self.wired_manager and self.wired_manager.discover_existing())
-            marker_present = bool(self.wired_manager and self.wired_manager.has_wan_marker())
-        except Exception:  # noqa: BLE001
-            wired_residuals = False
-            marker_present = False
-        needs_cleanup = bool(self.manager and self.vif_indices) or wired_residuals or marker_present
-        if needs_cleanup and not lan_change_in_flight:
-            self.log("INFO", "cleanup_vifs")
-            try:
-                if self.manager:
-                    self.manager.cleanup_all_vifs()
-            except Exception:  # noqa: BLE001
-                pass
-            if self.wired_manager is not None:
-                try:
-                    self.wired_manager.cleanup_all()
-                except Exception:  # noqa: BLE001
-                    pass
-        elif needs_cleanup:
-            self.log("WARN", "cleanup_skipped_lan_change")
-
-    def cleanup_for_removal(self) -> None:
-        """Clean the device before its fleet inventory record is deleted.
-
-        Stops local workers first (poller threads, simulations, captures), then
-        runs the same device cleanup as exit. Unlike :meth:`shutdown`, failures
-        are surfaced as :class:`SessionError` (and a missing connection raises
-        ``not_connected``) so the caller can keep the inventory record when the
-        device could not be cleaned.
-        """
         self._stop_polling()
         self._stop_wired_polling()
         for run in list(self.captures.values()):
@@ -1237,24 +1238,38 @@ class DeviceSession:
         self.captures.clear()
         self._stop_all_simulations()
         manager = self.manager
-        if manager is None:
+        if for_removal and lan_change_in_flight:
+            # A LAN change is still settling: the old manager may be unreachable
+            # and cleanup could hit the wrong address. Refuse the removal.
+            self.log("WARN", "cleanup_skipped_lan_change")
+            raise SessionError(self.tr("cleanup_skipped_lan_change"))
+        if for_removal and manager is None:
             raise SessionError(self.tr("not_connected"))
-        self.log("INFO", "cleanup_vifs")
+        # Cleanup covers both kinds of residuals: wireless VIFs and wired
+        # clients. A failing wired probe must never abort shutdown.
         try:
-            manager.cleanup_all_vifs()
-        except SessionError:
-            raise
-        except Exception as e:  # noqa: BLE001 - removal must report the failure
-            raise SessionError(self.tr("cleanup_failed", error=e)) from e
-        wired = self.wired_manager
-        if wired is not None:
-            self.log("INFO", "cleanup_wired")
-            try:
-                wired.cleanup_all()
-            except SessionError:
-                raise
-            except Exception as e:  # noqa: BLE001 - removal must report the failure
-                raise SessionError(self.tr("cleanup_failed", error=e)) from e
+            wired_residuals = bool(self.wired_manager and self.wired_manager.discover_existing())
+            marker_present = bool(self.wired_manager and self.wired_manager.has_wan_marker())
+        except Exception:  # noqa: BLE001
+            wired_residuals = False
+            marker_present = False
+        needs_cleanup = bool(manager and self.vif_indices) or wired_residuals or marker_present
+        if needs_cleanup and not lan_change_in_flight:
+            self.log("INFO", "cleanup_vifs")
+            if manager:
+                try:
+                    manager.cleanup_all_vifs()
+                except Exception as e:  # noqa: BLE001 - exit swallows, removal reports
+                    if for_removal:
+                        raise SessionError(self.tr("cleanup_failed", error=e)) from e
+            if self.wired_manager is not None:
+                try:
+                    self.wired_manager.cleanup_all()
+                except Exception as e:  # noqa: BLE001 - exit swallows, removal reports
+                    if for_removal:
+                        raise SessionError(self.tr("cleanup_failed", error=e)) from e
+        elif needs_cleanup:
+            self.log("WARN", "cleanup_skipped_lan_change")
 
 
 def _dc(obj: Any) -> dict:

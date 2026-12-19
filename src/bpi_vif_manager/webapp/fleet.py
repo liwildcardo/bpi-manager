@@ -73,6 +73,7 @@ class FleetManager:
         self._online_cache: dict[str, tuple[float, bool]] = {}
         self._ever_online: set[str] = set()
         self._ever_connected: set[str] = set()
+        self._manual_off: set[str] = set()
         # Per-device reconnect state for the lifeline.
         self._reconnect_attempts: dict[str, int] = {}
         self._next_retry_at: dict[str, float] = {}
@@ -118,6 +119,7 @@ class FleetManager:
         self._online_cache.pop(device_id, None)
         self._ever_online.discard(device_id)
         self._ever_connected.discard(device_id)
+        self._manual_off.discard(device_id)
         self._reconnect_attempts.pop(device_id, None)
         self._next_retry_at.pop(device_id, None)
         self._connect_jobs.pop(device_id, None)
@@ -143,6 +145,12 @@ class FleetManager:
             if ok:
                 self._ever_online.add(device_id)
         return ok
+
+    def online_cached(self, device_id: str) -> bool:
+        """Last probed online state (never probes; False until a probe ran)."""
+        with self._lock:
+            cached = self._online_cache.get(device_id)
+        return bool(cached[1]) if cached is not None else False
 
     def refresh_online(self) -> None:
         """Probe every record with bounded concurrency (at most four sockets)."""
@@ -174,7 +182,9 @@ class FleetManager:
         for rec in self.records():
             try:
                 session = self.session(rec.id)
-                online = self.online(rec.id)
+                # Never probe synchronously here: one offline device would cost
+                # up to 1 s per state request. refresh_online() fills the cache.
+                online = self.online_cached(rec.id)
             except DeviceNotFound:
                 # Removed between records() and this row: drop it from the view.
                 continue
@@ -261,6 +271,8 @@ class FleetManager:
 
     def connect_device(self, device_id: str) -> Job:
         rec = self.get(device_id)
+        with self._lock:
+            self._manual_off.discard(device_id)  # an explicit connect re-enables the lifeline
         session = self.session(device_id)
         password = self.store.password_of(rec)
         job = session.connect(rec.host, rec.username, password)
@@ -274,13 +286,44 @@ class FleetManager:
             self._note_connected(device_id)
         return job
 
+    def disconnect_device(self, device_id: str) -> None:
+        """User-initiated disconnect: the lifeline must not auto-reconnect it.
+
+        Marks the device manual-off, then tears the session down through the
+        normal ``disconnect()`` path when one exists. An explicit
+        :meth:`connect_device` clears the mark again.
+        """
+        self.get(device_id)
+        with self._lock:
+            session = self._sessions.get(device_id)
+            self._manual_off.add(device_id)
+            if session is not None and session.manager is not None:
+                self._ever_connected.add(device_id)  # it was connected before this
+            # A manual disconnect ends the current reconnect cycle.
+            self._reconnect_attempts.pop(device_id, None)
+            self._next_retry_at.pop(device_id, None)
+            self._connect_jobs.pop(device_id, None)
+        if session is not None:
+            session.disconnect()
+
     def remove_device(self, device_id: str) -> Job:
         """Clean the device first, then delete its record (cleanup failure keeps it)."""
         self.get(device_id)
 
         def _run(_job: Job) -> dict:
-            session = self.session(device_id)
-            session.cleanup_for_removal()
+            with self._lock:
+                session = self._sessions.get(device_id)
+                ever_connected = device_id in self._ever_connected
+            # Never connected → nothing on the device to clean: remove directly.
+            # Connected before (even if currently disconnected) → clean first;
+            # cleanup_for_removal raises not_connected while the manager is gone,
+            # which keeps the record.
+            if session is not None and (
+                session.manager is not None
+                or ever_connected
+                or bool(getattr(session, "ever_connected", False))
+            ):
+                session.cleanup_for_removal()
             self.store.remove(device_id)
             with self._lock:
                 self._forget_device(device_id)
@@ -357,11 +400,18 @@ class FleetManager:
     def lifeline_tick(self, now: float | None = None) -> None:
         """One lifeline cycle: refresh online state, then reconnect dropped devices.
 
-        A device is eligible when its session was online/connected before, its
-        manager is currently ``None`` and the probe says it is reachable. After
-        a failure the next attempt waits 5 → 10 → 20 → 40 → 60 s; five
-        consecutive failures stop automatic retries (manual connect still
-        works). Manual/automatic success resets the counter and backoff.
+        The refreshed probe is the source of truth for liveness:
+
+        * a session whose ``manager`` is still set but whose probe says offline
+          is treated as dropped — it goes through ``session.disconnect()`` and
+          schedules a reconnect with the usual backoff;
+        * a device manually disconnected via :meth:`disconnect_device` is never
+          auto-reconnected until an explicit :meth:`connect_device`;
+        * otherwise an online device with ``manager is None`` is eligible when
+          it was online/connected before. After a failure the next attempt waits
+          5 → 10 → 20 → 40 → 60 s; five consecutive failures stop automatic
+          retries (manual connect still works). Manual/automatic success resets
+          the counter and backoff.
         """
         now = self._clock() if now is None else float(now)
         self.refresh_online()
@@ -372,10 +422,35 @@ class FleetManager:
             with self._lock:
                 session = self._sessions.get(device_id)
                 last_job = self._connect_jobs.get(device_id)
+                manual_off = device_id in self._manual_off
             if session is None:
                 continue  # sessions are lazy: only devices already in use reconnect
+            if manual_off:
+                if session.manager is not None:
+                    # An in-flight connect finished after the user disconnected:
+                    # enforce the manual-off state instead of leaving it connected.
+                    try:
+                        session.disconnect()
+                    except Exception:  # noqa: BLE001 - a stale manager must still be dropped
+                        session.manager = None
+                continue  # user disconnected it: never auto-reconnect
             if session.manager is not None:
-                self._note_connected(device_id)
+                if self.online_cached(device_id):
+                    self._note_connected(device_id)
+                    continue
+                # Probe says offline while the session still holds a manager:
+                # the link dropped (pollers swallow transient errors, so the
+                # manager alone is not proof of a live connection). Tear the
+                # session down through the normal disconnect path and reconnect
+                # with the usual 5 s first backoff.
+                try:
+                    session.disconnect()
+                except Exception:  # noqa: BLE001 - a stale manager must still be dropped
+                    session.manager = None
+                with self._lock:
+                    self._reconnect_attempts.pop(device_id, None)
+                    self._next_retry_at[device_id] = now + RECONNECT_BACKOFF_S[0]
+                    self._connect_jobs.pop(device_id, None)
                 continue
             if last_job is not None:
                 if last_job.state in ("queued", "running"):
@@ -384,7 +459,7 @@ class FleetManager:
                     # The last connect succeeded at some point and the device
                     # dropped again since: a success resets the failure count.
                     self._note_connected(device_id)
-            if not self.online(device_id):
+            if not self.online_cached(device_id):
                 continue
             with self._lock:
                 attempts = self._reconnect_attempts.get(device_id, 0)

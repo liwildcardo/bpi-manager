@@ -268,6 +268,23 @@ def test_published_events_include_client_type(fake):
     assert events.progress()[-1]["client_type"] == "wireless"
 
 
+def test_progress_events_carry_device_id(fake):
+    """sim-progress events carry the owning device id (SSE per-device contract)."""
+    sim, events = _custom_session(fake, client_type="wireless", device_id="dev01")
+    sim.start([DownloadTarget(1, "phy1-sta0", "10.0.0.2")], "http://x/f", 1.0)
+    sim._tick(now=100.0)
+    sim.stop()
+    assert events.progress()
+    assert all(e["device_id"] == "dev01" for e in events.progress())
+    # Default constructor keeps device_id "" for backwards compatibility.
+    default_sim, default_events = make_session(fake)
+    assert default_sim.device_id == ""
+    default_sim.start([DownloadTarget(1, "wcl1", "10.0.0.2")], "http://x/f", 1.0)
+    default_sim.stop()
+    assert default_events.progress()
+    assert all(e["device_id"] == "" for e in default_events.progress())
+
+
 def test_default_session_is_backwards_compatible(fake):
     """Default constructor: default state paths + client_type 'wired'."""
     sim, events = make_session(fake)

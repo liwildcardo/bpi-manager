@@ -14,6 +14,7 @@ from pathlib import Path
 import pytest
 
 import bpi_vif_manager.webapp.fleet as fleet_mod
+from bpi_vif_manager.simulation import DownloadTarget
 from bpi_vif_manager.webapp import i18n
 from bpi_vif_manager.webapp import session as session_mod
 from bpi_vif_manager.webapp.devices import DeviceStore
@@ -21,6 +22,7 @@ from bpi_vif_manager.webapp.events import EventBus
 from bpi_vif_manager.webapp.fleet import DeviceNotFound, FleetError, FleetManager
 from bpi_vif_manager.webapp.jobs import Job, JobManager, UserError
 from bpi_vif_manager.webapp.session import DeviceSession, SessionError
+from tests.test_web_simulation import FakeSsh
 from tests.web_fakes import FakeUbusClient, FakeWiredManager, FakeWirelessManager
 
 # ---------------------------------------------------------------------------
@@ -75,7 +77,10 @@ class FakeSession:
         self.hold_connect = False
         self.last_connect_job: Job | None = None
         self.cleaned = False
+        self.cleanup_calls = 0
         self.cleanup_fails = False
+        self.ever_connected = False
+        self.disconnect_calls = 0
         self.shutdown_called = False
 
     def connect(self, host: str, username: str, password: str) -> Job:
@@ -91,13 +96,21 @@ class FakeSession:
             job.error = {"message": "connect failed"}
             return job
         self.manager = object()
+        self.ever_connected = True
         job.state = "done"
         return job
 
     def cleanup_for_removal(self) -> None:
+        self.cleanup_calls += 1
+        if self.manager is None:
+            raise SessionError("Not connected to a BPi device.")
         if self.cleanup_fails:
             raise SessionError("Cleanup failed: device unreachable")
         self.cleaned = True
+
+    def disconnect(self) -> None:
+        self.disconnect_calls += 1
+        self.manager = None
 
     def shutdown(self) -> None:
         self.shutdown_called = True
@@ -246,6 +259,7 @@ def test_set_scope_filters_unknown_ids(world):
 
 def test_remove_device_cleans_then_removes(world):
     fleet, store, a, fake_session = world.fleet, world.store, world.a, world.fake_a
+    fleet.connect_device(a)  # a connected device has residuals to clean up
     job = fleet.remove_device(a)
     wait_done(job)
     assert job.state == "done"
@@ -255,10 +269,42 @@ def test_remove_device_cleans_then_removes(world):
 
 def test_remove_device_keeps_record_when_cleanup_fails(world):
     fleet, store, a, fake_session = world.fleet, world.store, world.a, world.fake_a
+    fleet.connect_device(a)
     fake_session.cleanup_fails = True
     job = fleet.remove_device(a)
     wait_done(job)
     assert job.state == "error" and store.get(a) is not None
+
+
+def test_remove_device_never_connected_skips_cleanup_and_removes(world):
+    """Never connected → nothing on the device to clean → remove directly."""
+    fleet, store, a, fake_session = world.fleet, world.store, world.a, world.fake_a
+    assert fake_session.manager is None and fake_session.ever_connected is False
+    world.published.clear()
+    job = fleet.remove_device(a)
+    wait_done(job)
+    assert job.state == "done" and job.result == {"removed": a}
+    assert fake_session.cleanup_calls == 0 and fake_session.cleaned is False
+    assert store.get(a) is None and a not in fleet.scope()
+    assert wait_for(lambda: any(e.get("type") == "fleet" for e in world.published))
+
+
+def test_remove_device_previously_connected_but_dropped_keeps_record(world):
+    """A device that WAS connected must be cleanable; manager None → not_connected."""
+    fleet, store, a, fake_session = world.fleet, world.store, world.a, world.fake_a
+    fleet.lifeline_tick(now=100.0)  # auto-connect succeeds
+    assert fake_session.ever_connected is True and fake_session.manager is not None
+    world.probe_result["online"] = False
+    fleet.lifeline_tick(now=110.0)  # probe-offline drop clears the manager
+    assert fake_session.manager is None
+    world.published.clear()
+    job = fleet.remove_device(a)
+    wait_done(job)
+    assert job.state == "error"
+    assert "Not connected" in job.error["message"]
+    assert fake_session.cleanup_calls == 1 and fake_session.cleaned is False
+    assert store.get(a) is not None and a in fleet.scope()
+    assert fleet.session(a) is fake_session
 
 
 def test_shutdown_all_calls_shutdown_on_every_session(world):
@@ -422,6 +468,8 @@ def test_connect_device_never_leaks_password_into_events_or_state(world):
 
 def test_state_snapshot_merges_fleet_fields_over_session_snapshot(world):
     fleet = world.fleet
+    fleet.refresh_online()  # fills the cache; state_snapshot itself never probes
+    assert sorted(world.probe_calls) == ["10.0.0.1", "10.0.0.2"]
     snap = fleet.state_snapshot()
     assert set(snap) == {"devices", "scope", "language"}
     assert snap["scope"] == [world.a, world.b]
@@ -434,18 +482,51 @@ def test_state_snapshot_merges_fleet_fields_over_session_snapshot(world):
     assert row_a["device_id"] == world.a and row_a["language"] == "en"
     assert row_b["name"] == "beta" and row_b["host"] == "10.0.0.2"
     assert row_b["online"] is True
-    # Second snapshot reuses the 10 s online cache (no extra probes).
-    assert world.probe_calls == ["10.0.0.1", "10.0.0.2"]
+    # state_snapshot only reads the cache: no extra probes, even on repeat calls.
+    assert sorted(world.probe_calls) == ["10.0.0.1", "10.0.0.2"]
     fleet.state_snapshot()
-    assert world.probe_calls == ["10.0.0.1", "10.0.0.2"]
+    assert sorted(world.probe_calls) == ["10.0.0.1", "10.0.0.2"]
     # state_snapshot lazily creates the missing session for device b.
     assert [s.device_id for s in world.created] == [world.a, world.b]
 
 
 def test_state_snapshot_reports_offline_devices(world):
     world.probe_result["online"] = False
+    world.fleet.refresh_online()
     rows = world.fleet.state_snapshot()["devices"]
     assert [r["online"] for r in rows] == [False, False]
+
+
+def test_state_snapshot_cold_cache_never_probes_and_returns_promptly(world):
+    fleet = world.fleet
+    assert world.probe_calls == []
+    started = time.perf_counter()
+    snap = fleet.state_snapshot()
+    elapsed = time.perf_counter() - started
+    assert world.probe_calls == []  # cold cache: no synchronous probes at all
+    assert [r["online"] for r in snap["devices"]] == [False, False]
+    assert elapsed < 1.0  # nothing waited on a socket
+    # refresh_online() fills the cache; the next snapshot uses it without probing.
+    fleet.refresh_online()
+    assert sorted(world.probe_calls) == ["10.0.0.1", "10.0.0.2"]
+    snap = fleet.state_snapshot()
+    assert [r["online"] for r in snap["devices"]] == [True, True]
+    assert sorted(world.probe_calls) == ["10.0.0.1", "10.0.0.2"]
+
+
+def test_online_cached_reads_cache_without_probing(world):
+    fleet = world.fleet
+    assert fleet.online_cached(world.a) is False  # default False on a cold cache
+    assert fleet.online_cached("ghost") is False
+    assert world.probe_calls == []
+    fleet.refresh_online()
+    assert fleet.online_cached(world.a) is True
+    assert fleet.online_cached(world.b) is True
+    assert world.probe_calls and len(world.probe_calls) == 2
+    world.probe_result["online"] = False
+    assert fleet.online_cached(world.a) is True  # last known until refresh_online
+    fleet.refresh_online()
+    assert fleet.online_cached(world.a) is False
 
 
 def test_state_snapshot_skips_device_removed_mid_snapshot(world):
@@ -658,6 +739,7 @@ def test_remove_device_publishes_scope_and_fleet_and_drops_session(world):
         world.b,
         world.fake_a,
     )
+    fleet.connect_device(a)  # cleanup only runs for a device that was connected
     world.published.clear()
     job = fleet.remove_device(a)
     wait_done(job)
@@ -687,6 +769,7 @@ def test_remove_device_publishes_scope_and_fleet_and_drops_session(world):
 
 def test_remove_device_cleanup_failure_keeps_scope_and_session(world):
     fleet, store, a, fake_session = world.fleet, world.store, world.a, world.fake_a
+    fleet.connect_device(a)
     fake_session.cleanup_fails = True
     world.published.clear()
     job = fleet.remove_device(a)
@@ -710,6 +793,89 @@ def test_remove_device_cleanup_failure_keeps_scope_and_session(world):
 def test_remove_device_unknown_raises_device_not_found(world):
     with pytest.raises(DeviceNotFound):
         world.fleet.remove_device("ghost")
+
+
+def test_remove_device_real_session_never_connected_removes(tmp_path):
+    events = EventBus()
+    jobs = JobManager(events)
+    store = make_store(tmp_path)
+    a = store.add("10.0.0.1", "root", "pw", name="alpha").id
+    fleet = FleetManager(events, jobs, store, probe=lambda host: False)
+    session = fleet.session(a)
+    assert isinstance(session, DeviceSession)
+    assert session.manager is None and session.ever_connected is False
+    job = fleet.remove_device(a)
+    wait_done(job)
+    assert job.state == "done" and job.result == {"removed": a}
+    assert store.get(a) is None and fleet.scope() == []
+
+
+def test_remove_device_real_session_connected_before_keeps_record(monkeypatch, tmp_path):
+    events = EventBus()
+    jobs = JobManager(events)
+    store = make_store(tmp_path)
+    a = store.add("10.0.0.1", "root", "pw", name="alpha").id
+    monkeypatch.setattr(session_mod, "WirelessManager", FakeWirelessManager)
+    monkeypatch.setattr(session_mod, "WiredManager", FakeWiredManager)
+    monkeypatch.setattr(session_mod, "UbusClient", FakeUbusClient)
+    fleet = FleetManager(events, jobs, store, probe=lambda host: False)
+    session = fleet.session(a)
+    manager = FakeWirelessManager()
+    manager.residuals = {"radio0": [0]}
+    session._on_connected(manager, manager.get_radios(), "h", "root", "pw")
+    assert session.ever_connected is True
+    session.disconnect()  # previously connected, manager now None
+    assert session.manager is None and session.ever_connected is True
+    job = fleet.remove_device(a)
+    wait_done(job)
+    assert job.state == "error" and "Not connected" in job.error["message"]
+    assert store.get(a) is not None and a in fleet.scope()
+    assert fleet.session(a) is session
+
+
+def test_remove_device_tracks_ever_connected_at_fleet_level(tmp_path):
+    """A minimal session fake without ever_connected still counts as connected before."""
+    events = EventBus()
+    jobs = JobManager(events)
+    store = make_store(tmp_path)
+    a = store.add("10.0.0.1", "root", "pw", name="alpha").id
+
+    class MinimalSession:
+        def __init__(self, device_id: str) -> None:
+            self.device_id = device_id
+            self.manager = None
+            self.cleaned = False
+
+        def connect(self, host, username, password):
+            self.manager = object()
+            job = Job("connect", device_id=self.device_id)
+            job.state = "done"
+            return job
+
+        def cleanup_for_removal(self) -> None:
+            if self.manager is None:
+                raise SessionError("Not connected to a BPi device.")
+            self.cleaned = True
+
+        def state_snapshot(self) -> dict:
+            return {"device_id": self.device_id, "connected": self.manager is not None}
+
+    fleet = FleetManager(
+        events,
+        jobs,
+        store,
+        probe=lambda host: False,
+        session_factory=lambda device_id, ev, jb: MinimalSession(device_id),
+    )
+    session = fleet.session(a)
+    job = fleet.connect_device(a)
+    wait_done(job)
+    assert session.manager is not None and session.cleaned is False
+    session.manager = None  # dropped; the fake has no ever_connected attribute
+    job = fleet.remove_device(a)
+    wait_done(job)
+    assert job.state == "error" and "Not connected" in job.error["message"]
+    assert store.get(a) is not None and a in fleet.scope()
 
 
 # ---------------------------------------------------------------------------
@@ -886,6 +1052,109 @@ def test_lifeline_tick_after_shutdown_does_not_reconnect(world):
     assert fake_session.connect_calls == 0
 
 
+def test_lifeline_detects_drop_via_offline_probe_and_reconnects(world):
+    """A connected session whose probe goes offline is a drop (real trigger)."""
+    fleet, fake_session = world.fleet, world.fake_a
+    fleet.lifeline_tick(now=100.0)
+    assert fake_session.connect_calls == 1 and fake_session.manager is not None
+    assert fake_session.disconnect_calls == 0
+    # Link lost: pollers swallow errors, so manager is still set.
+    world.probe_result["online"] = False
+    fleet.lifeline_tick(now=110.0)
+    assert fake_session.manager is None  # dropped through the normal disconnect path
+    assert fake_session.disconnect_calls == 1
+    assert fake_session.connect_calls == 1  # nothing to reconnect to while offline
+    world.probe_result["online"] = True
+    fleet.lifeline_tick(now=114.0)  # first backoff slot is 5 s: not due yet
+    assert fake_session.connect_calls == 1
+    fleet.lifeline_tick(now=115.0)  # 110 + 5 = 115
+    assert fake_session.connect_calls == 2
+    assert fake_session.manager is not None
+
+
+def test_lifeline_drop_starts_a_fresh_five_attempt_cycle(world):
+    fleet, fake_session = world.fleet, world.fake_a
+    fleet.lifeline_tick(now=100.0)  # connect succeeds
+    world.probe_result["online"] = False
+    fleet.lifeline_tick(now=110.0)  # probe-offline drop
+    world.probe_result["online"] = True
+    fake_session.connect_fails = True
+    for t in (115.0, 125.0, 135.0, 155.0, 195.0):
+        fleet.lifeline_tick(now=t)
+    assert fake_session.connect_calls == 6  # initial connect + 5 failed retries
+    fleet.lifeline_tick(now=500.0)
+    assert fake_session.connect_calls == 6  # gave up after five consecutive failures
+    assert fake_session.manager is None
+
+
+def test_manual_disconnect_stays_disconnected_across_ticks(world):
+    fleet, fake_session = world.fleet, world.fake_a
+    fleet.lifeline_tick(now=100.0)
+    assert fake_session.manager is not None
+    fleet.disconnect_device(world.a)
+    assert fake_session.manager is None and fake_session.disconnect_calls == 1
+    for t in (105.0, 115.0, 125.0, 200.0, 1000.0):
+        fleet.lifeline_tick(now=float(t))
+    assert fake_session.connect_calls == 1  # manual disconnect is never auto-undone
+    assert fake_session.manager is None
+
+
+def test_disconnect_device_without_session_marks_manual_off(world):
+    fleet, b = world.fleet, world.b
+    fleet.disconnect_device(b)
+    assert [s.device_id for s in world.created] == [world.a]  # no session created
+    fake_b = fleet.session(b)
+    for t in (100.0, 105.0, 115.0):
+        fleet.lifeline_tick(now=float(t))
+    assert fake_b.connect_calls == 0
+    assert fake_b.manager is None
+
+
+def test_disconnect_device_unknown_raises_device_not_found(world):
+    with pytest.raises(DeviceNotFound):
+        world.fleet.disconnect_device("ghost")
+
+
+def test_explicit_connect_reenables_auto_reconnect_after_manual_disconnect(world):
+    fleet, fake_session = world.fleet, world.fake_a
+    fleet.lifeline_tick(now=100.0)
+    fleet.disconnect_device(world.a)
+    fleet.lifeline_tick(now=110.0)
+    assert fake_session.connect_calls == 1
+    job = fleet.connect_device(world.a)  # explicit connect clears the manual-off mark
+    wait_done(job)
+    assert fake_session.connect_calls == 2 and fake_session.manager is not None
+    # A later drop is auto-reconnected again (manual-off was cleared).
+    world.probe_result["online"] = False
+    fleet.lifeline_tick(now=120.0)
+    assert fake_session.manager is None
+    world.probe_result["online"] = True
+    fleet.lifeline_tick(now=125.0)
+    assert fake_session.connect_calls == 3
+    assert fake_session.manager is not None
+
+
+def test_manual_disconnect_wins_over_in_flight_connect_job(world):
+    fleet, fake_session = world.fleet, world.fake_a
+    fake_session.hold_connect = True
+    fleet.lifeline_tick(now=100.0)  # auto connect job is still running
+    job = fake_session.last_connect_job
+    assert job is not None and job.state == "running" and fake_session.manager is None
+    fleet.disconnect_device(world.a)
+    assert fake_session.connect_calls == 1
+    # The in-flight connect completes after the user disconnected: the lifeline
+    # enforces manual-off instead of leaving the device connected.
+    job.state = "done"
+    fake_session.manager = object()
+    fake_session.hold_connect = False
+    fleet.lifeline_tick(now=110.0)
+    assert fake_session.manager is None
+    assert fake_session.disconnect_calls >= 1
+    assert fake_session.connect_calls == 1
+    fleet.lifeline_tick(now=200.0)
+    assert fake_session.connect_calls == 1
+
+
 # ---------------------------------------------------------------------------
 # test_connection (same flow/messages as the old _job_connect)
 # ---------------------------------------------------------------------------
@@ -1008,6 +1277,82 @@ def test_session_jobs_and_logs_carry_device_id(monkeypatch):
     assert "s3cret" not in str(seen) and "s3cret" not in str(job.snapshot())
 
 
+def test_every_per_device_session_event_type_carries_device_id(monkeypatch):
+    """Every per-device SSE event type a DeviceSession publishes has device_id."""
+    events = EventBus()
+    jobs = JobManager(events)
+    seen: list[dict] = []
+    original = events.publish
+
+    def recording(event: dict) -> None:
+        seen.append(event)
+        original(event)
+
+    events.publish = recording  # type: ignore[method-assign]
+    s = DeviceSession(events, jobs, device_id="dev07")
+    s.language = "en"
+    manager = FakeWirelessManager()
+    s.manager = manager
+    s.radios = manager.get_radios()
+    s.vif_indices = {"radio0": [0]}
+    s.publish_state()  # state
+    s.poll_vif_statuses([0])  # vifs (poller tick)
+    s.publish_wired_statuses([])  # wired
+    s._on_capture_stats("mon0", "capturing", 3, 100)  # capture-stats
+    s._reconcile_vif_statuses()  # vifs (reconcile)
+    job = s.scan("radio0")  # scan + job + log
+    wait_done(job)
+    s.disconnect()  # vifs [] + wired [] + log + state
+
+    types = {e["type"] for e in seen}
+    expected = {"log", "state", "vifs", "wired", "scan", "capture-stats", "job"}
+    assert expected <= types, f"missing event types: {expected - types}"
+    for event in seen:
+        assert event.get("device_id") == "dev07", event
+    scan_event = [e for e in seen if e["type"] == "scan"][-1]
+    assert scan_event["radio"] == "radio0" and scan_event["aps"] == []
+    assert [e for e in seen if e["type"] == "vifs"][-1]["items"] == []
+    assert [e for e in seen if e["type"] == "wired"][-1]["items"] == []
+    capture = [e for e in seen if e["type"] == "capture-stats"][-1]
+    assert capture["iface"] == "mon0" and capture["packets"] == 3
+    assert [e for e in seen if e["type"] == "state"][-1]["device_id"] == "dev07"
+
+
+def test_session_simulation_progress_events_carry_device_id(monkeypatch):
+    """DeviceSession wires its id into both SimulationSessions' progress events."""
+    events = EventBus()
+    jobs = JobManager(events)
+    seen: list[dict] = []
+    original = events.publish
+
+    def recording(event: dict) -> None:
+        seen.append(event)
+        original(event)
+
+    events.publish = recording  # type: ignore[method-assign]
+    s = DeviceSession(events, jobs, device_id="dev08")
+    s.language = "en"
+    monkeypatch.setattr(session_mod, "WirelessManager", FakeWirelessManager)
+    monkeypatch.setattr(session_mod, "WiredManager", FakeWiredManager)
+    monkeypatch.setattr(session_mod, "UbusClient", FakeUbusClient)
+    manager = FakeWirelessManager()
+    s._on_connected(manager, manager.get_radios(), "h", "root", "pw")
+    monkeypatch.setattr("bpi_vif_manager.webapp.simulation.ssh_exec", FakeSsh())
+    for client_type, iface in (("wired", "wcl0"), ("wireless", "phy1-sta0")):
+        sim = s.simulations[client_type]
+        assert sim.device_id == "dev08"
+        sim.start(
+            [DownloadTarget(0, iface, "10.0.0.2", "02:00:00:00:00:01")],
+            "http://mirror/f",
+            1.0,
+        )
+        sim.stop()
+    progress = [e for e in seen if e["type"] == "sim-progress"]
+    assert {e["client_type"] for e in progress} == {"wired", "wireless"}
+    assert all(e["device_id"] == "dev08" for e in progress)
+    assert all(e["device_id"] == "dev08" for e in seen if e["type"] == "log")
+
+
 def test_every_session_job_submission_carries_device_id(monkeypatch):
     events = EventBus()
     s = DeviceSession(events, JobManager(events), device_id="dev09")
@@ -1058,6 +1403,7 @@ def test_cleanup_for_removal_requires_connected_manager(monkeypatch):
 def test_cleanup_for_removal_stops_workers_and_cleans_device(monkeypatch):
     s = make_real_session(monkeypatch)
     manager = FakeWirelessManager()
+    manager.residuals = {"radio0": [0]}  # residual VIF → cleanup is needed
     s._on_connected(manager, manager.get_radios(), "h", "root", "pw")
     stopped: list[str] = []
 
@@ -1093,6 +1439,7 @@ def test_cleanup_for_removal_wraps_vif_cleanup_errors(monkeypatch):
             raise RuntimeError("ssh broken")
 
     manager = FailingWireless()
+    manager.residuals = {"radio0": [0]}  # residual VIF → cleanup runs (and fails)
     s._on_connected(manager, manager.get_radios(), "h", "root", "pw")
     with pytest.raises(SessionError) as excinfo:
         s.cleanup_for_removal()
@@ -1103,6 +1450,7 @@ def test_cleanup_for_removal_wraps_vif_cleanup_errors(monkeypatch):
 def test_cleanup_for_removal_wraps_wired_cleanup_errors(monkeypatch):
     s = make_real_session(monkeypatch)
     manager = FakeWirelessManager()
+    manager.residuals = {"radio0": [0]}  # residual VIF → cleanup is needed
     s._on_connected(manager, manager.get_radios(), "h", "root", "pw")
 
     class FailingWired(FakeWiredManager):
@@ -1114,6 +1462,72 @@ def test_cleanup_for_removal_wraps_wired_cleanup_errors(monkeypatch):
         s.cleanup_for_removal()
     assert "wired broken" in str(excinfo.value)
     assert manager.cleanup_calls == 1  # VIF cleanup ran before wired failed
+
+
+def test_cleanup_for_removal_skips_device_cleanup_without_residuals(monkeypatch):
+    """No VIFs / wired clients / WAN marker: no cleanup commands are sent."""
+    s = make_real_session(monkeypatch)
+    manager = FakeWirelessManager()  # no residuals
+    s._on_connected(manager, manager.get_radios(), "h", "root", "pw")
+    assert s.vif_indices == {}
+    assert s.wired_manager is not None and s.wired_manager.residuals == {}
+    s.cleanup_for_removal()  # no error: nothing to clean
+    assert manager.cleanup_calls == 0
+    assert s.wired_manager.cleanup_calls == 0
+    logs = [e for e in s.events.history() if e["type"] == "log"]
+    assert not any("Cleaning up VIFs" in e["text"] for e in logs)
+
+
+def test_shutdown_skips_device_cleanup_without_residuals(monkeypatch):
+    """Exit cleanup keeps the same residual guard as removal cleanup."""
+    s = make_real_session(monkeypatch)
+    manager = FakeWirelessManager()  # no residuals
+    s._on_connected(manager, manager.get_radios(), "h", "root", "pw")
+    s.shutdown()
+    assert manager.cleanup_calls == 0
+    assert s.wired_manager is not None and s.wired_manager.cleanup_calls == 0
+
+
+def test_cleanup_for_removal_skips_and_errors_during_lan_change(monkeypatch):
+    """LAN IP change in flight: cancel/wait, skip cleanup, raise a clear error."""
+    s = make_real_session(monkeypatch)
+    manager = FakeWirelessManager()
+    manager.residuals = {"radio0": [0]}
+    s._on_connected(manager, manager.get_radios(), "h", "root", "pw")
+
+    class FakeLanJob:
+        def __init__(self) -> None:
+            self.state = "running"
+            self.cancelled = False
+
+        def cancel(self) -> None:
+            self.cancelled = True
+            self.state = "done"
+
+    lan_job = FakeLanJob()
+    s._lan_ip_active = True
+    s._lan_ip_job = lan_job
+    with pytest.raises(SessionError, match="LAN IP change") as excinfo:
+        s.cleanup_for_removal()
+    assert "Skipping VIF cleanup" in str(excinfo.value)
+    assert lan_job.cancelled is True  # cancelled and waited for
+    assert manager.cleanup_calls == 0  # cleanup skipped
+    assert s.wired_manager is not None and s.wired_manager.cleanup_calls == 0
+    logs = [e for e in s.events.history() if e["type"] == "log"]
+    assert any("Skipping VIF cleanup" in e["text"] for e in logs)
+
+
+def test_shutdown_still_skips_cleanup_during_lan_change_without_raising(monkeypatch):
+    """Exit cleanup keeps the shared LAN-IP-in-flight skip behavior (no raise)."""
+    s = make_real_session(monkeypatch)
+    manager = FakeWirelessManager()
+    manager.residuals = {"radio0": [0]}
+    s._on_connected(manager, manager.get_radios(), "h", "root", "pw")
+    s._lan_ip_active = True
+    s.shutdown()
+    assert manager.cleanup_calls == 0
+    logs = [e for e in s.events.history() if e["type"] == "log"]
+    assert any("Skipping VIF cleanup" in e["text"] for e in logs)
 
 
 def test_cleanup_for_removal_stops_local_workers_even_when_not_connected(monkeypatch):

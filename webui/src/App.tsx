@@ -7,9 +7,9 @@
  *
  * The channel strip is rendered exactly once here (above every function
  * page); the active page is local state mirrored to the URL hash. The
- * overview and devices pages are real components (Task 9); the remaining
- * pages render a `data-placeholder="<page>"` placeholder until Tasks 10–13
- * replace them one by one via `renderPage`.
+ * overview, devices, wireless and wired pages are real components (Tasks
+ * 9–10); the remaining pages render a `data-placeholder="<page>"` placeholder
+ * until Tasks 11–13 replace them one by one via `renderPage`.
  *
  * The old single-device components (SideRail, SystemTab, …) are intentionally
  * left on disk and still compile, but nothing in this shell renders or imports
@@ -32,6 +32,8 @@ import FleetLogPanel from './components/FleetLogPanel';
 import CloseHintBanner from './components/CloseHintBanner';
 import DevicesTab from './components/DevicesTab';
 import OverviewTab from './components/OverviewTab';
+import WirelessTab from './components/WirelessTab';
+import WiredTab from './components/WiredTab';
 import { buildTheme, type ThemeMode } from './theme';
 
 /** Kept for the untouched legacy LogPanel (`import type { LogItem } from '../App'`). */
@@ -139,10 +141,12 @@ function PagePlaceholder({ page, onNavigate }: PagePlaceholderProps): JSX.Elemen
   );
 }
 
-/** Route the active page to its component (overview/devices built in Task 9). */
+/** Route the active page to its component (Tasks 9–10; the rest are placeholders). */
 function renderPage(page: PageKey, onNavigate: (page: PageKey) => void): JSX.Element {
   if (page === 'overview') return <OverviewTab onNavigate={onNavigate} />;
   if (page === 'devices') return <DevicesTab />;
+  if (page === 'wireless') return <WirelessTab onNavigate={onNavigate} />;
+  if (page === 'wired') return <WiredTab onNavigate={onNavigate} />;
   return <PagePlaceholder page={page} onNavigate={onNavigate} />;
 }
 

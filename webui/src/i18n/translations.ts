@@ -587,4 +587,55 @@ export const translations: Translations = {
     en: 'No monitor data yet — client traces will be drawn here once sampling is connected.',
     zh: '暂无监控数据——接入采样后将在此绘制各客户端轨迹。',
   },
+
+  // ── Fleet refactor: scope-aware wireless / wired pages (Task 10) ──
+  clients_col_device: { en: 'Device', zh: '设备' },
+  clients_scope_meta: {
+    en: '{clients} client(s) · {devices} device(s) in scope',
+    zh: '{clients} 个客户端 · 作用域内 {devices} 台设备',
+  },
+  clients_selected_meta: {
+    en: '{selected} selected / {total} total',
+    zh: '已选 {selected} / 共 {total} 行',
+  },
+  clients_scan_create: { en: 'Scan & Create', zh: '扫描与创建' },
+  clients_scan_need_solo: {
+    en: 'Scanning and creating need a single device in scope. Solo one device first — pick a channel below or use Solo in the channel strip.',
+    zh: '扫描与创建需要先独奏一台设备。请点下方通道，或使用通道条中的「独奏」。',
+  },
+  clients_scope_empty: {
+    en: 'No devices are in scope. Pick a device below, or turn one on in the channel strip.',
+    zh: '当前作用域为空。请点下方设备，或在通道条中开启一台。',
+  },
+  clients_selected_action_hint: {
+    en: 'Runs on the devices that own the selected rows',
+    zh: '在所选行所属的设备上执行',
+  },
+  clients_deleted_across: {
+    en: 'Deleted the selected clients on {devices} device(s).',
+    zh: '已在 {devices} 台设备上删除所选客户端。',
+  },
+  clients_refreshed_across: {
+    en: 'Client list refreshed on {devices} device(s): {count} client(s).',
+    zh: '已刷新 {devices} 台设备：共 {count} 个客户端。',
+  },
+  scope_add: { en: 'Add to scope', zh: '加入作用域' },
+  scope_action_hint: { en: 'Runs on every device in scope', zh: '在作用域内每台设备上执行' },
+  poll_interval: { en: 'Poll interval:', zh: '轮询间隔:' },
+  poll_interval_apply_hint: {
+    en: 'Set this polling interval on every device in scope',
+    zh: '将该轮询间隔下发到作用域内所有设备',
+  },
+  poll_interval_set: {
+    en: 'Polling interval set to {seconds}s on {devices} device(s).',
+    zh: '已将 {devices} 台设备的轮询间隔设为 {seconds} 秒。',
+  },
+  run_summary: { en: '{ok} succeeded / {failed} failed', zh: '成功 {ok} / 失败 {failed}' },
+  run_failed_devices: { en: 'Failed devices:', zh: '失败设备：' },
+  run_unknown_error: { en: 'Unknown error', zh: '未知错误' },
+  run_dismiss: { en: 'Dismiss', zh: '关闭' },
+  run_partial_toast: {
+    en: '{ok} device(s) succeeded, {failed} failed — see the summary at the top.',
+    zh: '成功 {ok} 台，失败 {failed} 台——详见页面顶部汇总。',
+  },
 };

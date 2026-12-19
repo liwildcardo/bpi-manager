@@ -211,6 +211,10 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
     },
     "cleanup_wired": {"en": "Cleaning up wired clients...", "zh": "正在清理虚拟有线客户端..."},
     "cleanup_failed": {"en": "Cleanup failed: {error}", "zh": "清理失败：{error}"},
+    "device_connecting": {
+        "en": "Device {id} is still connecting; retry the removal when it finishes.",
+        "zh": "设备 {id} 仍在连接中，请在连接结束后重试移除。",
+    },
     # Tabs
     "tab_scan_create": {"en": "Virtual Wireless Clients", "zh": "虚拟无线客户端"},
     "tab_clients": {"en": "Clients", "zh": "客户端"},

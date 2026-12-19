@@ -20,7 +20,7 @@ from bpi_vif_manager.webapp import session as session_mod
 from bpi_vif_manager.webapp.devices import DeviceStore
 from bpi_vif_manager.webapp.events import EventBus
 from bpi_vif_manager.webapp.fleet import DeviceNotFound, FleetError, FleetManager
-from bpi_vif_manager.webapp.jobs import Job, JobManager, UserError
+from bpi_vif_manager.webapp.jobs import Job, JobCancelledError, JobManager, UserError
 from bpi_vif_manager.webapp.session import DeviceSession, SessionError
 from tests.test_web_simulation import FakeSsh
 from tests.web_fakes import FakeUbusClient, FakeWiredManager, FakeWirelessManager
@@ -878,6 +878,197 @@ def test_remove_device_tracks_ever_connected_at_fleet_level(tmp_path):
     assert store.get(a) is not None and a in fleet.scope()
 
 
+def test_remove_device_waits_for_in_flight_connect_and_cleans_up(tmp_path, monkeypatch):
+    """Connect in flight + remove: wait for it to settle, then clean before removing."""
+    events = EventBus()
+    jobs = JobManager(events)
+    store = make_store(tmp_path)
+    a = store.add("10.0.0.1", "root", "pw", name="alpha").id
+    started = threading.Event()
+    release = threading.Event()
+    pollers: list = []
+
+    class BlockingUbusClient:
+        def __init__(self, host: str, port: int = 80) -> None:
+            self.host = host
+            self.port = port
+
+        def login(self, username: str, password: str) -> bool:
+            started.set()
+            assert release.wait(5.0)
+            return True
+
+    class ResidualWireless(FakeWirelessManager):
+        def __init__(self, client=None, username: str = "root") -> None:
+            super().__init__(client, username)
+            self.residuals = {"radio0": [0]}  # residual VIF → cleanup must run
+
+    class RecordingPoller(session_mod._VifPoller):
+        def __init__(self, session, indices) -> None:
+            super().__init__(session, indices)
+            pollers.append(self)
+
+    monkeypatch.setattr(session_mod, "UbusClient", BlockingUbusClient)
+    monkeypatch.setattr(session_mod, "WirelessManager", ResidualWireless)
+    monkeypatch.setattr(session_mod, "WiredManager", FakeWiredManager)
+    monkeypatch.setattr(session_mod, "_VifPoller", RecordingPoller)
+    fleet = FleetManager(events, jobs, store, probe=lambda host: True)
+    session = fleet.session(a)
+
+    connect_job = fleet.connect_device(a)
+    assert started.wait(2.0), "connect job never reached login"
+    assert connect_job.state in ("queued", "running")
+    assert session.manager is None
+
+    remove_job = fleet.remove_device(a)
+    assert wait_for(lambda: remove_job.state == "running", timeout=2.0)
+    time.sleep(0.05)
+    assert remove_job.state == "running"  # waits for the in-flight connect to settle
+    assert store.get(a) is not None and fleet.scope() == [a]
+
+    release.set()
+    wait_done(connect_job)
+    wait_done(remove_job)
+    assert connect_job.state == "done"
+    assert remove_job.state == "done" and remove_job.result == {"removed": a}
+    # The late connect became a real session; it was cleaned up and torn down
+    # before the record was dropped — no orphan session/poller/residuals remain.
+    manager = session.manager
+    assert manager is not None
+    assert manager.cleanup_calls == 1
+    assert session.wired_manager is not None and session.wired_manager.cleanup_calls == 1
+    assert len(pollers) == 1 and not pollers[0].is_alive()
+    assert session._poller is None and session._wired_poller is None
+    assert session.wired_simulation is None or session.wired_simulation.running is False
+    assert store.get(a) is None and fleet.scope() == []
+    with pytest.raises(DeviceNotFound):
+        fleet.session(a)
+    fleet.lifeline_tick(now=100.0)  # nothing tracked → no reconnect, no new session
+    with pytest.raises(DeviceNotFound):
+        fleet.session(a)
+
+
+def test_remove_device_waits_for_in_flight_connect_failure_then_removes(tmp_path, monkeypatch):
+    """Connect in flight + remove; connect fails → never connected → remove directly."""
+    events = EventBus()
+    jobs = JobManager(events)
+    store = make_store(tmp_path)
+    a = store.add("10.0.0.1", "root", "pw", name="alpha").id
+    started = threading.Event()
+    release = threading.Event()
+    managers: list = []
+
+    class BlockingFailClient:
+        def __init__(self, host: str, port: int = 80) -> None:
+            self.host = host
+            self.port = port
+
+        def login(self, username: str, password: str) -> bool:
+            started.set()
+            assert release.wait(5.0)
+            return False
+
+    class RecordingWireless(FakeWirelessManager):
+        def __init__(self, client=None, username: str = "root") -> None:
+            super().__init__(client, username)
+            managers.append(self)
+
+    monkeypatch.setattr(session_mod, "UbusClient", BlockingFailClient)
+    monkeypatch.setattr(session_mod, "WirelessManager", RecordingWireless)
+    monkeypatch.setattr(session_mod, "WiredManager", FakeWiredManager)
+    fleet = FleetManager(events, jobs, store, probe=lambda host: True)
+    session = fleet.session(a)
+
+    connect_job = fleet.connect_device(a)
+    assert started.wait(2.0), "connect job never reached login"
+    remove_job = fleet.remove_device(a)
+    assert wait_for(lambda: remove_job.state == "running", timeout=2.0)
+    time.sleep(0.05)
+    assert remove_job.state == "running"  # still waiting for the connect to settle
+    assert store.get(a) is not None
+
+    release.set()
+    wait_done(connect_job)
+    wait_done(remove_job)
+    assert connect_job.state == "error"
+    assert "Authentication failed" in connect_job.error["message"]
+    # The connect failed and the device was never connected: remove directly,
+    # without any device cleanup (no manager was ever attached).
+    assert remove_job.state == "done" and remove_job.result == {"removed": a}
+    assert managers == []
+    assert session.manager is None and session.ever_connected is False
+    assert store.get(a) is None and fleet.scope() == []
+    with pytest.raises(DeviceNotFound):
+        fleet.session(a)
+
+
+def test_remove_refuses_while_connect_does_not_settle_then_succeeds(world, monkeypatch):
+    """Bounded wait: still-running connect → clear error, record kept; later retry works."""
+    fleet, fake_session = world.fleet, world.fake_a
+    fake_session.hold_connect = True
+    connect_job = fleet.connect_device(world.a)
+    assert connect_job.state == "running"
+    monkeypatch.setattr(fleet_mod, "CONNECT_SETTLE_TIMEOUT_S", 0.05)
+    remove_job = fleet.remove_device(world.a)
+    wait_done(remove_job)
+    assert remove_job.state == "error"
+    assert "still connecting" in remove_job.error["message"]
+    assert world.store.get(world.a) is not None and world.a in fleet.scope()
+    assert fleet.session(world.a) is fake_session  # still tracked, nothing orphaned
+    # The connect later fails (still never connected): a retried removal succeeds
+    # directly, with no cleanup call.
+    connect_job.state = "error"
+    connect_job.error = {"message": "connect failed"}
+    remove_job = fleet.remove_device(world.a)
+    wait_done(remove_job)
+    assert remove_job.state == "done" and remove_job.result == {"removed": world.a}
+    assert fake_session.cleanup_calls == 0
+    assert world.store.get(world.a) is None and world.a not in fleet.scope()
+
+
+def test_lifeline_does_not_start_new_connect_while_removal_waits(world):
+    """Lifeline auto-connect + remove: no competing reconnect while removal waits."""
+    fleet, fake_session = world.fleet, world.fake_a
+    fake_session.hold_connect = True
+    fleet.lifeline_tick(now=100.0)  # lifeline auto-connect job in flight; retry due 105
+    connect_job = fake_session.last_connect_job
+    assert connect_job is not None and connect_job.state == "running"
+    remove_job = fleet.remove_device(world.a)
+    assert wait_for(lambda: remove_job.state == "running", timeout=2.0)
+    time.sleep(0.05)  # let the remove job enter its wait and mark the device removing
+    connect_job.state = "error"  # auto-connect fails; the retry would be due at 105
+    fleet.lifeline_tick(now=105.0)  # removal is in progress → no new auto-connect
+    assert fake_session.connect_calls == 1
+    wait_done(remove_job)  # never connected → remove directly, no cleanup
+    assert remove_job.state == "done" and remove_job.result == {"removed": world.a}
+    assert fake_session.cleanup_calls == 0
+    assert world.store.get(world.a) is None and fleet.scope() == [world.b]
+    with pytest.raises(DeviceNotFound):
+        fleet.session(world.a)
+
+
+def test_remove_device_allows_lan_change_without_residuals(monkeypatch, tmp_path):
+    """LAN-IP-in-flight only blocks removal when there are residuals to clean."""
+    events = EventBus()
+    jobs = JobManager(events)
+    store = make_store(tmp_path)
+    a = store.add("10.0.0.1", "root", "pw", name="alpha").id
+    monkeypatch.setattr(session_mod, "WirelessManager", FakeWirelessManager)
+    monkeypatch.setattr(session_mod, "WiredManager", FakeWiredManager)
+    monkeypatch.setattr(session_mod, "UbusClient", FakeUbusClient)
+    fleet = FleetManager(events, jobs, store, probe=lambda host: False)
+    session = fleet.session(a)
+    manager = FakeWirelessManager()  # no residuals: nothing to clean
+    session._on_connected(manager, manager.get_radios(), "h", "root", "pw")
+    session._lan_ip_active = True
+    job = fleet.remove_device(a)
+    wait_done(job)
+    assert job.state == "done" and job.result == {"removed": a}
+    assert manager.cleanup_calls == 0
+    assert session.wired_manager is not None and session.wired_manager.cleanup_calls == 0
+    assert store.get(a) is None and fleet.scope() == []
+
+
 # ---------------------------------------------------------------------------
 # Lifeline (spec §5.4): bounded reconnect with exponential backoff
 # ---------------------------------------------------------------------------
@@ -1142,6 +1333,7 @@ def test_manual_disconnect_wins_over_in_flight_connect_job(world):
     assert job is not None and job.state == "running" and fake_session.manager is None
     fleet.disconnect_device(world.a)
     assert fake_session.connect_calls == 1
+    assert job.cancelled is True  # the in-flight connect is cancelled immediately
     # The in-flight connect completes after the user disconnected: the lifeline
     # enforces manual-off instead of leaving the device connected.
     job.state = "done"
@@ -1153,6 +1345,23 @@ def test_manual_disconnect_wins_over_in_flight_connect_job(world):
     assert fake_session.connect_calls == 1
     fleet.lifeline_tick(now=200.0)
     assert fake_session.connect_calls == 1
+
+
+def test_manual_disconnect_cancels_in_flight_connect_without_waiting_for_tick(world):
+    fleet, fake_session = world.fleet, world.fake_a
+    fake_session.hold_connect = True
+    fleet.lifeline_tick(now=100.0)  # auto-connect job is in flight
+    job = fake_session.last_connect_job
+    assert job is not None and job.state == "running" and job.cancelled is False
+    fleet.disconnect_device(world.a)
+    assert job.cancelled is True  # cancelled immediately; no lifeline tick needed
+    assert fake_session.manager is None
+    # JobManager maps a cancelled connect to state "done"; the late settle must
+    # not attach a connection nor be mistaken for a successful connect.
+    job.state = "done"
+    fleet.lifeline_tick(now=105.0)
+    assert fake_session.connect_calls == 1
+    assert fake_session.manager is None
 
 
 # ---------------------------------------------------------------------------
@@ -1275,6 +1484,40 @@ def test_session_jobs_and_logs_carry_device_id(monkeypatch):
     logs = [e for e in events.history() if e["type"] == "log"]
     assert logs and all(e["device_id"] == "dev02" for e in logs)
     assert "s3cret" not in str(seen) and "s3cret" not in str(job.snapshot())
+
+
+def test_session_connect_job_aborts_when_cancelled(monkeypatch):
+    """A cancelled connect must not attach a manager/poller after the user disconnected."""
+    s = make_real_session(monkeypatch)
+    created: list = []
+
+    class TrackingWireless(FakeWirelessManager):
+        def __init__(self, client=None, username: str = "root") -> None:
+            super().__init__(client, username)
+            created.append(self)
+
+    monkeypatch.setattr(session_mod, "WirelessManager", TrackingWireless)
+    # Cancelled before any network work: nothing is created or attached.
+    job = Job("connect", device_id="dev01")
+    job.cancel()
+    with pytest.raises(JobCancelledError):
+        s._job_connect(job, "h", "root", "pw")
+    assert s.manager is None and created == []
+    # Cancelled while the login is in flight: the late login success is dropped
+    # before _on_connected, so no manager/poller/simulation is attached.
+    job2 = Job("connect", device_id="dev01")
+
+    def login_then_cancel(self, username: str, password: str) -> bool:
+        job2.cancel()
+        return True
+
+    monkeypatch.setattr(session_mod.UbusClient, "login", login_then_cancel)
+    with pytest.raises(JobCancelledError):
+        s._job_connect(job2, "h", "root", "pw")
+    assert s.manager is None and s.ever_connected is False
+    assert s.vif_indices == {} and s.simulations == {}
+    assert s._poller is None and s._wired_poller is None
+    assert len(created) == 1  # the manager object was built but never attached
 
 
 def test_every_per_device_session_event_type_carries_device_id(monkeypatch):
@@ -1515,6 +1758,17 @@ def test_cleanup_for_removal_skips_and_errors_during_lan_change(monkeypatch):
     assert s.wired_manager is not None and s.wired_manager.cleanup_calls == 0
     logs = [e for e in s.events.history() if e["type"] == "log"]
     assert any("Skipping VIF cleanup" in e["text"] for e in logs)
+
+
+def test_cleanup_for_removal_allows_lan_change_without_residuals(monkeypatch):
+    """LAN change in flight + zero residuals → nothing to clean → no error."""
+    s = make_real_session(monkeypatch)
+    manager = FakeWirelessManager()  # no residuals
+    s._on_connected(manager, manager.get_radios(), "h", "root", "pw")
+    s._lan_ip_active = True
+    s.cleanup_for_removal()  # no residuals → nothing to skip → no error
+    assert manager.cleanup_calls == 0
+    assert s.wired_manager is not None and s.wired_manager.cleanup_calls == 0
 
 
 def test_shutdown_still_skips_cleanup_during_lan_change_without_raising(monkeypatch):

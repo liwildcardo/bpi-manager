@@ -20,7 +20,7 @@ from bpi_vif_manager.simulation import DownloadTarget
 from bpi_vif_manager.ubus_client import UbusClient
 from bpi_vif_manager.webapp import i18n, localfs, ops
 from bpi_vif_manager.webapp.events import EventBus
-from bpi_vif_manager.webapp.jobs import Job, JobManager, UserError
+from bpi_vif_manager.webapp.jobs import Job, JobCancelledError, JobManager, UserError
 from bpi_vif_manager.webapp.simulation import SimulationSession
 from bpi_vif_manager.wired_manager import WiredManager
 from bpi_vif_manager.wireless_manager import WirelessManager
@@ -373,7 +373,9 @@ class DeviceSession:
             device_id=self.device_id,
         )
 
-    def _job_connect(self, _job: Job, host: str, username: str, password: str) -> dict:
+    def _job_connect(self, job: Job, host: str, username: str, password: str) -> dict:
+        if job.cancelled:
+            raise JobCancelledError()
         self.log("INFO", "connecting_to", host=host)
         try:
             client = UbusClient(host=host)
@@ -387,6 +389,10 @@ class DeviceSession:
         except Exception as e:  # noqa: BLE001
             self.log("ERROR", "connection_failed", error=e)
             raise SessionError(self.tr("connection_failed", error=e)) from e
+        # A manual disconnect (or other cancellation) while the login was in
+        # flight must not let the late success attach a live session.
+        if job.cancelled:
+            raise JobCancelledError()
         self._on_connected(wm, radios, host, username, password)
         return {"radios": len(radios)}
 
@@ -1238,11 +1244,6 @@ class DeviceSession:
         self.captures.clear()
         self._stop_all_simulations()
         manager = self.manager
-        if for_removal and lan_change_in_flight:
-            # A LAN change is still settling: the old manager may be unreachable
-            # and cleanup could hit the wrong address. Refuse the removal.
-            self.log("WARN", "cleanup_skipped_lan_change")
-            raise SessionError(self.tr("cleanup_skipped_lan_change"))
         if for_removal and manager is None:
             raise SessionError(self.tr("not_connected"))
         # Cleanup covers both kinds of residuals: wireless VIFs and wired
@@ -1269,7 +1270,12 @@ class DeviceSession:
                     if for_removal:
                         raise SessionError(self.tr("cleanup_failed", error=e)) from e
         elif needs_cleanup:
+            # A LAN change is still settling: the old manager may be unreachable
+            # and cleanup could hit the wrong address. Exit only warns; removal
+            # refuses so the record is kept. No residuals → nothing to skip.
             self.log("WARN", "cleanup_skipped_lan_change")
+            if for_removal:
+                raise SessionError(self.tr("cleanup_skipped_lan_change"))
 
 
 def _dc(obj: Any) -> dict:

@@ -30,6 +30,9 @@ PROBE_MAX_WORKERS = 4
 LIFELINE_INTERVAL_S = 10.0
 MAX_RECONNECT_ATTEMPTS = 5
 RECONNECT_BACKOFF_S = (5.0, 10.0, 20.0, 40.0, 60.0)
+# How long a removal waits for an in-flight connect job to settle before it
+# refuses (record kept) rather than risk a late connect creating an orphan.
+CONNECT_SETTLE_TIMEOUT_S = 15.0
 
 
 class FleetError(UserError):
@@ -74,6 +77,7 @@ class FleetManager:
         self._ever_online: set[str] = set()
         self._ever_connected: set[str] = set()
         self._manual_off: set[str] = set()
+        self._removing: set[str] = set()
         # Per-device reconnect state for the lifeline.
         self._reconnect_attempts: dict[str, int] = {}
         self._next_retry_at: dict[str, float] = {}
@@ -120,6 +124,7 @@ class FleetManager:
         self._ever_online.discard(device_id)
         self._ever_connected.discard(device_id)
         self._manual_off.discard(device_id)
+        self._removing.discard(device_id)
         self._reconnect_attempts.pop(device_id, None)
         self._next_retry_at.pop(device_id, None)
         self._connect_jobs.pop(device_id, None)
@@ -289,9 +294,10 @@ class FleetManager:
     def disconnect_device(self, device_id: str) -> None:
         """User-initiated disconnect: the lifeline must not auto-reconnect it.
 
-        Marks the device manual-off, then tears the session down through the
-        normal ``disconnect()`` path when one exists. An explicit
-        :meth:`connect_device` clears the mark again.
+        Marks the device manual-off, cancels an in-flight connect (so a late
+        success cannot attach a live session and "stays off" is immediate),
+        then tears the session down through the normal ``disconnect()`` path
+        when one exists. An explicit :meth:`connect_device` clears the mark.
         """
         self.get(device_id)
         with self._lock:
@@ -299,12 +305,34 @@ class FleetManager:
             self._manual_off.add(device_id)
             if session is not None and session.manager is not None:
                 self._ever_connected.add(device_id)  # it was connected before this
+            connect_job = self._connect_jobs.get(device_id)
             # A manual disconnect ends the current reconnect cycle.
             self._reconnect_attempts.pop(device_id, None)
             self._next_retry_at.pop(device_id, None)
-            self._connect_jobs.pop(device_id, None)
+            # The connect job stays tracked (cancelled or already settled) so a
+            # removal can wait for it to finish before deciding what to clean.
+        if connect_job is not None and connect_job.state in ("queued", "running"):
+            connect_job.cancel()
         if session is not None:
             session.disconnect()
+
+    def _wait_for_connect_to_settle(self, device_id: str) -> Job | None:
+        """Wait (bounded) for the device's connect job to leave queued/running.
+
+        Returns the settled job (or ``None`` when no connect is tracked). Raises
+        :class:`FleetError` when it is still running after
+        ``CONNECT_SETTLE_TIMEOUT_S``: removing now could let the late success
+        attach an untracked live session, so the record is kept instead.
+        """
+        deadline = time.monotonic() + CONNECT_SETTLE_TIMEOUT_S
+        while True:
+            with self._lock:
+                job = self._connect_jobs.get(device_id)
+            if job is None or job.state not in ("queued", "running"):
+                return job
+            if time.monotonic() >= deadline:
+                raise FleetError(i18n.tr("device_connecting", self.language, id=device_id))
+            time.sleep(0.02)
 
     def remove_device(self, device_id: str) -> Job:
         """Clean the device first, then delete its record (cleanup failure keeps it)."""
@@ -312,25 +340,40 @@ class FleetManager:
 
         def _run(_job: Job) -> dict:
             with self._lock:
-                session = self._sessions.get(device_id)
-                ever_connected = device_id in self._ever_connected
-            # Never connected → nothing on the device to clean: remove directly.
-            # Connected before (even if currently disconnected) → clean first;
-            # cleanup_for_removal raises not_connected while the manager is gone,
-            # which keeps the record.
-            if session is not None and (
-                session.manager is not None
-                or ever_connected
-                or bool(getattr(session, "ever_connected", False))
-            ):
-                session.cleanup_for_removal()
-            self.store.remove(device_id)
-            with self._lock:
-                self._forget_device(device_id)
-                scope = list(self._scope)
-            self.events.publish({"type": "scope", "ids": scope})
-            self.events.publish({"type": "fleet"})
-            return {"removed": device_id}
+                self._removing.add(device_id)  # lifeline must not start new connects
+            try:
+                # A manual/lifeline connect may still be in flight. Wait for it
+                # to settle (bounded) before deciding: a late success would
+                # otherwise attach a live session (poller + simulations) the
+                # fleet no longer tracks, leaving untracked residuals behind.
+                settled = self._wait_for_connect_to_settle(device_id)
+                with self._lock:
+                    session = self._sessions.get(device_id)
+                    ever_connected = device_id in self._ever_connected
+                connect_succeeded = (
+                    settled is not None and settled.state == "done" and not settled.cancelled
+                )
+                # Never connected → nothing on the device to clean: remove
+                # directly. Connected before (even if currently disconnected) →
+                # clean first; cleanup_for_removal raises not_connected while the
+                # manager is gone, which keeps the record.
+                if session is not None and (
+                    session.manager is not None
+                    or ever_connected
+                    or connect_succeeded
+                    or bool(getattr(session, "ever_connected", False))
+                ):
+                    session.cleanup_for_removal()
+                self.store.remove(device_id)
+                with self._lock:
+                    self._forget_device(device_id)
+                    scope = list(self._scope)
+                self.events.publish({"type": "scope", "ids": scope})
+                self.events.publish({"type": "fleet"})
+                return {"removed": device_id}
+            finally:
+                with self._lock:
+                    self._removing.discard(device_id)
 
         return self.jobs.submit("remove_device", _run, device_id=device_id)
 
@@ -423,8 +466,11 @@ class FleetManager:
                 session = self._sessions.get(device_id)
                 last_job = self._connect_jobs.get(device_id)
                 manual_off = device_id in self._manual_off
+                removing = device_id in self._removing
             if session is None:
                 continue  # sessions are lazy: only devices already in use reconnect
+            if removing:
+                continue  # a removal is in progress: never start a competing connect
             if manual_off:
                 if session.manager is not None:
                     # An in-flight connect finished after the user disconnected:
@@ -455,7 +501,7 @@ class FleetManager:
             if last_job is not None:
                 if last_job.state in ("queued", "running"):
                     continue  # connect still in flight: never stack attempts
-                if last_job.state == "done":
+                if last_job.state == "done" and not last_job.cancelled:
                     # The last connect succeeded at some point and the device
                     # dropped again since: a success resets the failure count.
                     self._note_connected(device_id)

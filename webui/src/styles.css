@@ -1834,3 +1834,662 @@ body {
     height: 140px;
   }
 }
+
+/* ═══════════════════════════════════════════════════════════════════════
+   Task 9 — Devices page (inventory + per-device system details) and the
+   Overview page. New pages share `.page` / `.page-head`; every colour reads
+   a K1 token so both themes follow automatically.
+   ═══════════════════════════════════════════════════════════════════════ */
+
+.page {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  min-width: 0;
+}
+
+.page-head {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.page-head__title {
+  margin: 0;
+  font-size: 20px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  line-height: 1.3;
+  color: var(--text);
+  white-space: nowrap;
+}
+
+.page-head__rule {
+  flex: 1;
+  min-width: 24px;
+  height: 1px;
+  background: linear-gradient(90deg, var(--line), transparent);
+}
+
+.page-head__count {
+  font-size: 12px;
+  color: var(--dim);
+  white-space: nowrap;
+}
+
+.page-head__actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-left: auto;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+
+/* ── Devices: inventory table ── */
+
+.devices__table-wrap {
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--panel);
+  overflow-x: auto;
+  overflow-y: hidden;
+}
+
+.devices__table.ant-table-wrapper .ant-table {
+  background: transparent;
+}
+
+.devices__table.ant-table-wrapper .ant-table-thead > tr > th {
+  padding: 9px 12px;
+  background: var(--panel-2);
+  border-bottom: 1px solid var(--line);
+  color: var(--dim);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 500;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  white-space: nowrap;
+}
+
+/* No column splitter bars: the hairline under the head is enough. */
+.devices__table.ant-table-wrapper .ant-table-thead > tr > th::before {
+  display: none;
+}
+
+.devices__table.ant-table-wrapper .ant-table-tbody > tr.devices__row > td {
+  padding: 10px 12px;
+  vertical-align: middle;
+  border-bottom: 1px solid var(--line);
+}
+
+.devices__table.ant-table-wrapper .ant-table-tbody > tr.devices__row {
+  cursor: pointer;
+}
+
+.devices__table.ant-table-wrapper .ant-table-tbody > tr.devices__row:hover > td {
+  background: var(--hover);
+}
+
+.devices__table.ant-table-wrapper .ant-table-tbody > tr.devices__row--open > td,
+.devices__table.ant-table-wrapper .ant-table-tbody > tr.devices__row--open:hover > td {
+  background: rgba(255, 176, 32, 0.07);
+}
+
+[data-theme='light'] .devices__table.ant-table-wrapper .ant-table-tbody > tr.devices__row--open > td,
+[data-theme='light'] .devices__table.ant-table-wrapper .ant-table-tbody > tr.devices__row--open:hover > td {
+  background: rgba(164, 95, 0, 0.07);
+}
+
+/* Expanded row: the detail sits on the recessed console surface. */
+.devices__table.ant-table-wrapper .ant-table .ant-table-tbody > tr.ant-table-expanded-row > td {
+  padding: 0;
+  background: var(--bg-console);
+  border-bottom: 1px solid var(--line);
+}
+
+.devices__table.ant-table-wrapper .ant-table .ant-table-tbody > tr.ant-table-expanded-row:hover > td {
+  background: var(--bg-console);
+}
+
+.devices__table.ant-table-wrapper .ant-table .ant-table-tbody > tr.ant-table-expanded-row > td .ant-table-expanded-row-fixed {
+  margin: 0;
+  padding: 14px 14px 18px;
+}
+
+.devices__lamp-wrap {
+  display: inline-flex;
+  align-items: center;
+}
+
+.devices__host {
+  color: var(--text);
+  font-size: 13px;
+  white-space: nowrap;
+}
+
+.devices__name {
+  display: block;
+  max-width: 200px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text);
+}
+
+.devices__muted {
+  color: var(--dim);
+}
+
+.devices__clients {
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+}
+
+.devices__online {
+  display: inline-flex;
+  flex-direction: column;
+  gap: 1px;
+  white-space: nowrap;
+}
+
+.devices__session {
+  padding-left: 13px; /* aligned under the chip label, past the dot */
+  font-size: 11px;
+  line-height: 1.35;
+  color: var(--dim);
+}
+
+.devices__actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  justify-content: flex-end;
+  cursor: default;
+}
+
+.devices__act {
+  height: 26px;
+  padding: 0 8px;
+  border: 1px solid var(--line-strong);
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-size: 12px;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    background 120ms ease,
+    border-color 120ms ease,
+    color 120ms ease;
+}
+
+.devices__act:hover:not(:disabled) {
+  border-color: var(--amber);
+  background: var(--hover);
+  color: var(--amber);
+}
+
+.devices__act:disabled {
+  opacity: 0.38;
+  cursor: not-allowed;
+}
+
+.devices__act--solo[aria-pressed='true'] {
+  border-color: var(--amber);
+  color: var(--amber);
+  background: rgba(255, 176, 32, 0.12);
+}
+
+[data-theme='light'] .devices__act--solo[aria-pressed='true'] {
+  background: rgba(164, 95, 0, 0.1);
+}
+
+.devices__act--danger:hover:not(:disabled) {
+  border-color: var(--red);
+  color: var(--red);
+}
+
+/* ── Device detail (expanded row) ── */
+
+.devdetail {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+  cursor: default;
+}
+
+.devdetail__head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.devdetail__title {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  color: var(--text);
+  white-space: nowrap;
+}
+
+.devdetail__target {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12px;
+  color: var(--dim);
+}
+
+.devdetail__meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-left: auto;
+}
+
+.devdetail__note {
+  font-size: 12px;
+  color: var(--dim);
+  white-space: nowrap;
+}
+
+.devdetail__note--warn {
+  color: var(--amber);
+}
+
+.devdetail__grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+  gap: 12px;
+  align-items: start;
+}
+
+.devdetail .panel__head {
+  padding: 9px 14px;
+}
+
+.devdetail .panel__title {
+  font-size: 14px;
+}
+
+.devdetail .panel__body {
+  padding: 12px 14px 14px;
+}
+
+.devdetail .ant-alert {
+  margin: 0;
+}
+
+/* ── Add / edit / test modal ── */
+
+.devmodal {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding-top: 4px;
+}
+
+.devmodal__field {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+}
+
+.devmodal__label {
+  font-size: 12px;
+  color: var(--dim);
+}
+
+.devmodal__row {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.devmodal__row--single {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.devmodal__hint {
+  margin: -4px 0 0;
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--dim);
+}
+
+.devmodal__footer {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.devremove p {
+  margin: 0;
+}
+
+.devremove p.devremove__warn {
+  margin: 0 0 8px;
+  color: var(--text);
+  font-weight: 500;
+}
+
+.devremove p.devremove__extra {
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--dim);
+}
+
+/* ── Overview: K3 slot, stats, events, quick actions ── */
+
+.ov-band {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+  min-height: 52px;
+  padding: 10px 16px;
+  border: 1px dashed var(--line-strong);
+  border-radius: 8px;
+  background: var(--panel);
+}
+
+.ov-band__title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+  white-space: nowrap;
+}
+
+.ov-band__rule {
+  flex: 1;
+  min-width: 16px;
+  height: 1px;
+  background: repeating-linear-gradient(90deg, var(--line-strong) 0 6px, transparent 6px 12px);
+}
+
+.ov-band__hint {
+  min-width: 0;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--dim);
+}
+
+.ov-stats {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+  gap: 12px;
+}
+
+.ov-stat {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  padding: 13px 16px 12px 18px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--panel);
+}
+
+.ov-stat::before {
+  content: '';
+  position: absolute;
+  left: 0;
+  top: 13px;
+  bottom: 13px;
+  width: 2px;
+  border-radius: 2px;
+  background: var(--line-strong);
+}
+
+.ov-stat--online::before {
+  background: var(--green);
+}
+
+.ov-stat--clients::before {
+  background: var(--cyan);
+}
+
+.ov-stat--sim::before {
+  background: var(--amber);
+}
+
+.ov-stat__label {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 500;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  color: var(--dim);
+}
+
+.ov-stat__value {
+  display: flex;
+  align-items: baseline;
+  gap: 2px;
+  font-size: 28px;
+  font-weight: 500;
+  line-height: 1.15;
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+}
+
+.ov-stat__slash {
+  margin: 0 2px;
+  font-size: 20px;
+  font-weight: 400;
+  color: var(--dim);
+}
+
+.ov-stat__hint {
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--dim);
+}
+
+.ov-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.65fr) minmax(250px, 1fr);
+  gap: 12px;
+  align-items: start;
+}
+
+.ov-grid .panel__head {
+  padding: 9px 16px;
+}
+
+.ov-grid .panel__title {
+  font-size: 15px;
+}
+
+.ov-grid .panel__meta {
+  font-size: 11.5px;
+}
+
+.ov-grid .panel__body {
+  padding: 10px 16px 14px;
+}
+
+.ov-events {
+  list-style: none;
+  margin: 0;
+  padding: 0 4px 0 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  max-height: 344px;
+  overflow-y: auto;
+}
+
+.ov-event {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.55;
+}
+
+.ov-event__time {
+  flex: none;
+  width: 60px;
+  color: var(--dim);
+  font-variant-numeric: tabular-nums;
+}
+
+.ov-event__level {
+  flex: none;
+  width: 42px;
+  font-weight: 500;
+  color: var(--text);
+}
+
+.ov-event--warn .ov-event__level {
+  color: var(--amber);
+}
+
+.ov-event--error .ov-event__level {
+  color: var(--red);
+}
+
+.ov-event__device {
+  flex: none;
+  max-width: 124px;
+  padding: 0 5px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  border: 1px solid var(--line);
+  border-radius: 3px;
+  color: var(--cyan);
+  font-size: 11px;
+  line-height: 18px;
+}
+
+.ov-event__device--global {
+  color: var(--dim);
+}
+
+.ov-event__text {
+  flex: 1;
+  min-width: 0;
+  color: var(--text);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.ov-events__empty {
+  margin: 0;
+  padding: 8px 0 10px;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--dim);
+}
+
+.ov-quick {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.ov-quick__btn {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition:
+    background 120ms ease,
+    border-color 120ms ease;
+}
+
+.ov-quick__btn:hover {
+  border-color: var(--amber);
+  background: var(--hover);
+}
+
+.ov-quick__icon {
+  flex: none;
+  display: inline-flex;
+  font-size: 17px;
+  color: var(--amber);
+}
+
+.ov-quick__text {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+
+.ov-quick__title {
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1.4;
+}
+
+.ov-quick__desc {
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--dim);
+}
+
+.ov-quick__arrow {
+  flex: none;
+  margin-left: auto;
+  font-size: 11px;
+  color: var(--dim);
+}
+
+.ov-quick__btn:hover .ov-quick__arrow {
+  color: var(--amber);
+}
+
+@media (max-width: 1100px) {
+  .ov-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@media (max-width: 620px) {
+  .devmodal__row {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .devdetail__grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .page-head__actions {
+    margin-left: 0;
+  }
+
+  .ov-band {
+    flex-wrap: wrap;
+    row-gap: 2px;
+  }
+
+  .ov-band__rule {
+    display: none;
+  }
+}

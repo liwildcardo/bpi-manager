@@ -6,8 +6,9 @@
  *                       └ NavRail | main: ChannelStrip + page + FleetLogPanel
  *
  * The channel strip is rendered exactly once here (above every function
- * page); the active page is local state mirrored to the URL hash. Pages not
- * built yet render a `data-placeholder="<page>"` placeholder — Tasks 9–13
+ * page); the active page is local state mirrored to the URL hash. The
+ * overview and devices pages are real components (Task 9); the remaining
+ * pages render a `data-placeholder="<page>"` placeholder until Tasks 10–13
  * replace them one by one via `renderPage`.
  *
  * The old single-device components (SideRail, SystemTab, …) are intentionally
@@ -29,6 +30,8 @@ import NavRail, { PAGE_KEYS, PAGE_LABELS, type PageKey } from './components/NavR
 import ChannelStrip from './components/ChannelStrip';
 import FleetLogPanel from './components/FleetLogPanel';
 import CloseHintBanner from './components/CloseHintBanner';
+import DevicesTab from './components/DevicesTab';
+import OverviewTab from './components/OverviewTab';
 import { buildTheme, type ThemeMode } from './theme';
 
 /** Kept for the untouched legacy LogPanel (`import type { LogItem } from '../App'`). */
@@ -84,7 +87,9 @@ interface PagePlaceholderProps {
 function PagePlaceholder({ page, onNavigate }: PagePlaceholderProps): JSX.Element {
   const { t } = useI18n();
   const { fleet, loading, error, refresh } = useFleet();
-  const noDevices = fleet.devices.length === 0 && page !== 'devices';
+  // Overview and Devices are real pages now; every remaining placeholder is a
+  // fleet-wide page that shows the "no routers yet" empty state.
+  const noDevices = fleet.devices.length === 0;
 
   let body: JSX.Element;
   if (loading) {
@@ -132,6 +137,13 @@ function PagePlaceholder({ page, onNavigate }: PagePlaceholderProps): JSX.Elemen
       {body}
     </div>
   );
+}
+
+/** Route the active page to its component (overview/devices built in Task 9). */
+function renderPage(page: PageKey, onNavigate: (page: PageKey) => void): JSX.Element {
+  if (page === 'overview') return <OverviewTab onNavigate={onNavigate} />;
+  if (page === 'devices') return <DevicesTab />;
+  return <PagePlaceholder page={page} onNavigate={onNavigate} />;
 }
 
 function LocalizedApp(): JSX.Element {
@@ -190,6 +202,14 @@ function LocalizedApp(): JSX.Element {
     return () => window.removeEventListener('hashchange', onHash);
   }, []);
 
+  // Every page starts at the top of the single shared scroll container. Without
+  // this the previous page's offset (e.g. an expanded device detail row) would
+  // carry over and open the next page half scrolled.
+  useEffect(() => {
+    const body = document.querySelector<HTMLElement>('.main__body');
+    if (body) body.scrollTop = 0;
+  }, [page]);
+
   return (
     <ConfigProvider locale={lang === 'zh' ? zhCN : enUS} theme={buildTheme(themeMode)}>
       <AntdApp>
@@ -207,7 +227,7 @@ function LocalizedApp(): JSX.Element {
                 <ChannelStrip onNavigate={navigate} />
                 <div className="main__body">
                   <CloseHintBanner />
-                  <PagePlaceholder page={page} onNavigate={navigate} />
+                  {renderPage(page, navigate)}
                 </div>
                 <FleetLogPanel />
               </main>

@@ -8,7 +8,9 @@ bound to the current user) and ``password_of`` decrypts them on demand.
 
 from __future__ import annotations
 
+import functools
 import json
+import math
 import os
 import tempfile
 import threading
@@ -23,6 +25,12 @@ from bpi_vif_manager.webapp import secrets
 from bpi_vif_manager.webapp.jobs import UserError
 
 _TEXT_FIELDS = ("id", "host", "username", "name", "password_cipher")
+
+
+@functools.cache
+def _path_lock(key: str) -> threading.Lock:
+    """Return the process-wide lock shared by every store for ``key``."""
+    return threading.Lock()
 
 
 class DeviceStoreError(UserError):
@@ -58,22 +66,31 @@ def _record_from_mapping(item: object) -> DeviceRecord:
     created_at = entry.get("created_at")
     if isinstance(created_at, bool) or not isinstance(created_at, (int, float)):
         raise ValueError("device entry field 'created_at' must be a number")
+    try:
+        created_at_value = float(created_at)
+    except OverflowError as exc:
+        raise ValueError("device entry field 'created_at' is out of range") from exc
+    if not math.isfinite(created_at_value):
+        raise ValueError("device entry field 'created_at' must be finite")
     return DeviceRecord(
         id=entry["id"],
         host=entry["host"],
         username=entry["username"],
         name=entry["name"],
         password_cipher=entry["password_cipher"],
-        created_at=float(created_at),
+        created_at=created_at_value,
     )
 
 
 class DeviceStore:
-    """JSON-backed device inventory with atomic, locked writes.
+    """JSON-backed device inventory with atomic writes and per-path locking.
 
-    Each operation reads the file under a lock, so multiple ``DeviceStore``
-    instances (or FastAPI worker threads) sharing the same path see the same
-    data and cannot silently overwrite each other's additions.
+    Every operation reloads the file under a process-wide lock keyed by the
+    resolved inventory path. ``DeviceStore`` instances and FastAPI worker
+    threads in the same process therefore serialize their load-modify-save
+    cycles and cannot silently overwrite each other's additions. Writes use a
+    temporary file plus ``os.replace`` so readers only ever see complete JSON.
+    Locking does not span processes; the application is single-instance.
     """
 
     def __init__(
@@ -86,7 +103,8 @@ class DeviceStore:
         self.path = Path(path) if path is not None else Path.home() / ".bpi-fleet" / "devices.json"
         self._encrypt = encrypt
         self._decrypt = decrypt
-        self._lock = threading.Lock()
+        lock_key = os.path.normcase(str(self.path.resolve()))
+        self._lock = _path_lock(lock_key)
 
     def list(self) -> list[DeviceRecord]:
         """Return every record ordered by ``created_at`` (oldest first)."""
@@ -181,15 +199,14 @@ class DeviceStore:
             if not isinstance(devices, list):
                 raise ValueError("expected a 'devices' list")
             return [_record_from_mapping(entry) for entry in devices]
-        except (UnicodeDecodeError, ValueError, TypeError) as exc:
+        except (UnicodeDecodeError, ValueError, TypeError, OverflowError, RecursionError) as exc:
             raise DeviceStoreError(f"device inventory is corrupt: {self.path}") from exc
 
     def _save(self, records: list[DeviceRecord]) -> None:
         payload = {"devices": [asdict(record) for record in records]}
-        temp_path: Path | None = None
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
-            with tempfile.NamedTemporaryFile(
+            handle = tempfile.NamedTemporaryFile(
                 mode="w",
                 encoding="utf-8",
                 newline="\n",
@@ -197,20 +214,21 @@ class DeviceStore:
                 suffix=".tmp",
                 dir=self.path.parent,
                 delete=False,
-            ) as handle:
-                temp_path = Path(handle.name)
+            )
+        except OSError as exc:
+            raise DeviceStoreError(f"could not save device inventory: {self.path}") from exc
+        temp_path = Path(handle.name)
+        try:
+            with handle:
                 json.dump(payload, handle, ensure_ascii=False, indent=2)
                 handle.write("\n")
                 handle.flush()
                 os.fsync(handle.fileno())
-            assert temp_path is not None
             os.replace(temp_path, self.path)
-            temp_path = None
         except OSError as exc:
             raise DeviceStoreError(f"could not save device inventory: {self.path}") from exc
         finally:
-            if temp_path is not None:
-                try:
-                    temp_path.unlink(missing_ok=True)
-                except OSError:
-                    pass
+            try:
+                temp_path.unlink(missing_ok=True)
+            except OSError:
+                pass

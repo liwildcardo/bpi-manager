@@ -201,6 +201,36 @@ def test_corrupt_file_raises_store_error(tmp_path):
             DeviceStore(path=path).list()
 
 
+def _inventory_with_created_at(created_at: str) -> bytes:
+    return (
+        b'{"devices": [{"id": "x", "host": "h", "username": "u", "name": "", '
+        b'"password_cipher": "c", "created_at": ' + created_at.encode("ascii") + b"}]}"
+    )
+
+
+def test_out_of_range_created_at_is_corrupt_file(tmp_path):
+    path = tmp_path / "devices.json"
+    for literal in (str(10**400), str(-(10**400))):
+        path.write_bytes(_inventory_with_created_at(literal))
+        with pytest.raises(DeviceStoreError):
+            DeviceStore(path=path).list()
+
+
+def test_non_finite_created_at_is_corrupt_file(tmp_path):
+    path = tmp_path / "devices.json"
+    for literal in ("NaN", "Infinity", "-Infinity"):
+        path.write_bytes(_inventory_with_created_at(literal))
+        with pytest.raises(DeviceStoreError):
+            DeviceStore(path=path).list()
+
+
+def test_excessive_json_nesting_is_corrupt_file(tmp_path):
+    path = tmp_path / "devices.json"
+    path.write_bytes(b'{"devices": ' + b"[" * 3000 + b"]" * 3000 + b"}")
+    with pytest.raises(DeviceStoreError):
+        DeviceStore(path=path).list()
+
+
 def test_corrupt_file_is_not_overwritten_by_add(tmp_path):
     path = tmp_path / "devices.json"
     path.write_bytes(b"{broken")
@@ -258,6 +288,51 @@ def test_concurrent_adds_do_not_lose_records(tmp_path):
     assert sorted(entry.host for entry in store.list()) == [f"10.0.0.{i}" for i in range(1, 5)]
 
 
+def test_two_store_instances_do_not_lose_additions(tmp_path):
+    path = tmp_path / "devices.json"
+    encrypt_entered = threading.Event()
+    release_encrypt = threading.Event()
+
+    def blocking_encrypt(plain: str) -> str:
+        encrypt_entered.set()
+        assert release_encrypt.wait(timeout=5.0), "test did not release encrypt"
+        return "test1:" + plain
+
+    def decrypt(token: str) -> str:
+        return token[len("test1:") :]
+
+    first = DeviceStore(path=path, encrypt=blocking_encrypt, decrypt=decrypt)
+    second = DeviceStore(path=path, encrypt=lambda plain: "test1:" + plain, decrypt=decrypt)
+    errors: list[BaseException] = []
+
+    def add_first() -> None:
+        try:
+            first.add("10.0.0.1", "root", "pw")
+        except BaseException as exc:  # surfaced by the assertion below
+            errors.append(exc)
+
+    def add_second() -> None:
+        try:
+            second.add("10.0.0.2", "root", "pw")
+        except BaseException as exc:  # surfaced by the assertion below
+            errors.append(exc)
+
+    first_thread = threading.Thread(target=add_first)
+    first_thread.start()
+    assert encrypt_entered.wait(timeout=5.0)
+    second_thread = threading.Thread(target=add_second)
+    second_thread.start()
+    # If the two instances are not serialized, the second add completes while
+    # the first one is paused in encrypt and is then overwritten by the first.
+    second_thread.join(timeout=0.3)
+    release_encrypt.set()
+    first_thread.join(timeout=5.0)
+    second_thread.join(timeout=5.0)
+    assert not errors
+    assert sorted(entry.host for entry in first.list()) == ["10.0.0.1", "10.0.0.2"]
+    assert sorted(entry.host for entry in second.list()) == ["10.0.0.1", "10.0.0.2"]
+
+
 def test_empty_password_roundtrips(tmp_path):
     store = make_store(tmp_path)
     rec = store.add("10.0.0.1", "root", "")
@@ -302,6 +377,11 @@ def test_protect_returns_dpapi_prefix_and_roundtrips(plain):
 def test_unprotect_rejects_bad_tokens(token):
     with pytest.raises(SecretsError):
         secrets_mod.unprotect(token)
+
+
+def test_unprotect_failure_message_includes_windows_error():
+    with pytest.raises(SecretsError, match=r"CryptUnprotectData failed: \[WinError \d+\]"):
+        secrets_mod.unprotect("dpapi1:AAAA")
 
 
 def test_unprotect_rejects_tampered_ciphertext():

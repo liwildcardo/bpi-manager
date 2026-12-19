@@ -127,7 +127,8 @@ def protect(plain: str) -> str:
         ctypes.byref(out_blob),
     )
     if not ok:
-        raise SecretsError(f"CryptProtectData failed (Windows error {get_last_error()})")
+        error = ctypes.WinError(get_last_error())
+        raise SecretsError(f"CryptProtectData failed: {error}") from error
     encrypted = _copy_output(local_free, out_blob)
     return _PREFIX + base64.b64encode(encrypted).decode("ascii")
 
@@ -159,7 +160,8 @@ def unprotect(token: str) -> str:
         ctypes.byref(out_blob),
     )
     if not ok:
-        raise SecretsError(f"CryptUnprotectData failed (Windows error {get_last_error()})")
+        error = ctypes.WinError(get_last_error())
+        raise SecretsError(f"CryptUnprotectData failed: {error}") from error
     plain = _copy_output(local_free, out_blob)
 
     try:

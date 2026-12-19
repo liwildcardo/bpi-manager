@@ -1,0 +1,518 @@
+/**
+ * Fleet-wide frontend state: device inventory + live session state, the global
+ * scope, recent logs, and the last fleet-simulation config.
+ *
+ * Data flow:
+ *   - mount: `GET /api/fleet/state` seeds devices + scope, then one aggregated
+ *     SSE stream (`/api/events`) keeps them live;
+ *   - `state`  → patch that device (preserving inventory fields);
+ *   - `scope`  → adopt the backend's scope mirror (unless local POSTs are in
+ *     flight — then our own optimistic state is authoritative);
+ *   - `fleet`  → re-fetch fleet state (inventory changed: add/update/remove);
+ *   - `log`    → append to the shared log buffer (`logs`);
+ *   - `sim-progress` / `vifs` / `wired` → lightweight per-device activity used
+ *     by the channel strip (simulation lamp, client counts).
+ *
+ * Scope rules live in `scope.ts` (pure). Every scope change is applied
+ * optimistically, POSTed to `/api/fleet/scope`, and the returned cleaned id
+ * list is applied when the response arrives. Inventory removals prune both
+ * `ids` and the solo `restore` list.
+ */
+
+import {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+} from 'react';
+import {
+  ApiError,
+  apiGetFleetState,
+  apiSetScope,
+  type DeviceState,
+  type FleetState,
+  type LogEntry,
+  type SimClientType,
+} from './fleet-api';
+import { on, startEvents, stopEvents, type LogEvent } from './events';
+import { translateLogEvent, useI18n } from './i18n';
+import {
+  emptyScope,
+  pruneScope,
+  selectAll as selectAllScope,
+  selectOnline as selectOnlineScope,
+  soloDevice,
+  toggleDevice,
+  type ScopeState,
+} from './scope';
+
+const MAX_LOGS = 1000;
+const SIM_CONFIG_STORAGE_KEY = 'bpi-fleet-last-sim';
+
+/** One log line in the bottom console (device-tagged). */
+export interface FleetLogItem extends LogEntry {
+  id: number;
+  device_id?: string;
+}
+
+/**
+ * Last successfully started fleet-simulation config. The top bar replays it
+ * without a trip to the simulation page; persisted under `bpi-fleet-last-sim`.
+ */
+export interface SimConfig {
+  client_type: SimClientType;
+  url: string;
+  rate_limit_mbps: number;
+  indices?: number[] | 'all';
+}
+
+export interface FleetContextValue {
+  /** Inventory + live state; `fleet.scope` always mirrors `scope.ids`. */
+  fleet: FleetState;
+  scope: ScopeState;
+  toggle: (id: string) => void;
+  solo: (id: string) => void;
+  selectAll: () => void;
+  selectOnline: () => void;
+  device: (id: string) => DeviceState | undefined;
+  /** Devices in scope, in scope order. */
+  scoped: DeviceState[];
+  /** Ids of devices whose SSH session is currently connected. */
+  connectedIds: string[];
+  refresh: () => Promise<void>;
+  lastSimConfig: SimConfig | null;
+  setLastSimConfig: (cfg: SimConfig | null) => void;
+  // ── add-ons shared with later pages ──
+  /** Device-tagged log buffer (newest last, capped). */
+  logs: FleetLogItem[];
+  clearLogs: () => void;
+  /** Per-device "any simulation running" derived from SSE `sim-progress`. */
+  simRunning: Record<string, boolean>;
+  /** Per-device client count (wireless VIFs + wired clients) for the strip. */
+  clientCounts: Record<string, number>;
+  /** True until the first `GET /api/fleet/state` settles. */
+  loading: boolean;
+  error: string | null;
+}
+
+const FleetContext = createContext<FleetContextValue | null>(null);
+
+// ────────────────────────────── pure helpers ──
+
+function dedupeIds(ids: readonly string[]): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const id of ids) {
+    if (typeof id !== 'string' || id.length === 0 || seen.has(id)) continue;
+    seen.add(id);
+    out.push(id);
+  }
+  return out;
+}
+
+function sameIds(a: readonly string[], b: readonly string[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+function sameRestore(a: string[] | null, b: string[] | null): boolean {
+  if (a === null || b === null) return a === b;
+  return sameIds(a, b);
+}
+
+function loadLastSimConfig(): SimConfig | null {
+  try {
+    const raw = localStorage.getItem(SIM_CONFIG_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object') return null;
+    const obj = parsed as Record<string, unknown>;
+    if (obj.client_type !== 'wired' && obj.client_type !== 'wireless') return null;
+    if (typeof obj.url !== 'string' || !obj.url) return null;
+    if (typeof obj.rate_limit_mbps !== 'number' || !Number.isFinite(obj.rate_limit_mbps)) return null;
+    const indices =
+      obj.indices === 'all' || (Array.isArray(obj.indices) && obj.indices.every((i) => typeof i === 'number'))
+        ? (obj.indices as number[] | 'all')
+        : undefined;
+    return {
+      client_type: obj.client_type,
+      url: obj.url,
+      rate_limit_mbps: obj.rate_limit_mbps,
+      ...(indices === undefined ? {} : { indices }),
+    };
+  } catch {
+    return null;
+  }
+}
+
+// ────────────────────────────── provider ──
+
+export function FleetProvider({ children }: { children: ReactNode }): JSX.Element {
+  const { t } = useI18n();
+  // Latest translator, so log events always translate in the current language
+  // without re-subscribing the SSE handlers.
+  const tRef = useRef(t);
+  tRef.current = t;
+
+  const [devices, setDevices] = useState<DeviceState[]>([]);
+  const [language, setLanguage] = useState<'en' | 'zh'>('en');
+  const [scope, setScopeState] = useState<ScopeState>(emptyScope);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const [logs, setLogs] = useState<FleetLogItem[]>([]);
+  const [lastSimConfig, setLastSimConfigState] = useState<SimConfig | null>(loadLastSimConfig);
+  const [simByDevice, setSimByDevice] = useState<
+    Record<string, { wired?: boolean; wireless?: boolean }>
+  >({});
+  const [vifCounts, setVifCounts] = useState<Record<string, number>>({});
+  const [wiredCounts, setWiredCounts] = useState<Record<string, number>>({});
+
+  // Refs mirror the latest state synchronously so consecutive reducers and
+  // in-flight requests never read stale closures.
+  const scopeRef = useRef<ScopeState>(emptyScope);
+  const devicesRef = useRef<DeviceState[]>([]);
+  const allIdsRef = useRef<string[]>([]);
+  const onlineIdsRef = useRef<string[]>([]);
+  const epochRef = useRef(0);
+  const scopePostSeqRef = useRef(0);
+  const pendingScopePostsRef = useRef(0);
+  // Scope POSTs are chained so rapid scope changes reach the backend in the
+  // same order the user made them (and their `scope` echoes come back in order).
+  const scopeChainRef = useRef<Promise<void>>(Promise.resolve());
+  const logIdRef = useRef(0);
+  const refreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const syncDevices = useCallback((next: DeviceState[]) => {
+    devicesRef.current = next;
+    allIdsRef.current = next.map((d) => d.id);
+    onlineIdsRef.current = next.filter((d) => d.online || d.connected).map((d) => d.id);
+    setDevices(next);
+  }, []);
+
+  const writeScope = useCallback((next: ScopeState, bumpEpoch: boolean) => {
+    scopeRef.current = next;
+    if (bumpEpoch) epochRef.current += 1;
+    setScopeState(next);
+  }, []);
+
+  const commitScope = useCallback(
+    (next: ScopeState) => {
+      writeScope(next, true);
+      const seq = ++scopePostSeqRef.current;
+      pendingScopePostsRef.current += 1;
+      scopeChainRef.current = scopeChainRef.current
+        .catch(() => undefined)
+        .then(() => apiSetScope(next.ids))
+        .then((clean) => {
+          if (seq !== scopePostSeqRef.current) return; // a newer change superseded this one
+          const cleanedIds = dedupeIds(Array.isArray(clean) ? clean : next.ids);
+          const validIds = new Set<string>([...allIdsRef.current, ...cleanedIds]);
+          const current = scopeRef.current;
+          const restore =
+            current.restore === null
+              ? null
+              : current.restore.filter((id) => validIds.has(id));
+          if (sameIds(current.ids, cleanedIds) && sameRestore(current.restore, restore)) return;
+          // Apply the backend-cleaned ids without POSTing again.
+          writeScope({ ids: cleanedIds, restore }, true);
+        })
+        .catch(() => {
+          /* Optimistic scope stays in effect; SSE `scope` / the next refresh reconciles. */
+        })
+        .finally(() => {
+          pendingScopePostsRef.current = Math.max(0, pendingScopePostsRef.current - 1);
+        });
+    },
+    [writeScope]
+  );
+
+  const toggle = useCallback(
+    (id: string) => {
+      commitScope(toggleDevice(scopeRef.current, id));
+    },
+    [commitScope]
+  );
+
+  const solo = useCallback(
+    (id: string) => {
+      commitScope(soloDevice(scopeRef.current, id));
+    },
+    [commitScope]
+  );
+
+  const selectAll = useCallback(() => {
+    commitScope(selectAllScope(scopeRef.current, allIdsRef.current));
+  }, [commitScope]);
+
+  const selectOnline = useCallback(() => {
+    commitScope(selectOnlineScope(scopeRef.current, onlineIdsRef.current));
+  }, [commitScope]);
+
+  const loadFleet = useCallback(
+    async (initial: boolean): Promise<void> => {
+      const epochAtStart = epochRef.current;
+      try {
+        const data = await apiGetFleetState();
+        const nextDevices = Array.isArray(data?.devices) ? data.devices : [];
+        syncDevices(nextDevices);
+        setLanguage(data?.language === 'zh' ? 'zh' : 'en');
+        const allIds = nextDevices.map((d) => d.id);
+        const prev = scopeRef.current;
+        let next = pruneScope(prev, allIds);
+        // Adopt the backend scope mirror unless a local scope change happened
+        // while this request was in flight, or local scope POSTs are still
+        // queued (the POST/SSE echo will win then).
+        if ((initial || epochRef.current === epochAtStart) && pendingScopePostsRef.current === 0) {
+          const serverIds = dedupeIds(Array.isArray(data?.scope) ? data.scope : []).filter((id) =>
+            allIds.includes(id)
+          );
+          const restore =
+            next.restore === null ? null : next.restore.filter((id) => allIds.includes(id));
+          next = { ids: serverIds, restore };
+        }
+        if (!sameIds(prev.ids, next.ids) || !sameRestore(prev.restore, next.restore)) {
+          writeScope(next, false);
+        }
+        setError(null);
+      } catch (e) {
+        if (initial) setError(e instanceof ApiError ? e.message : String(e));
+      } finally {
+        if (initial) setLoading(false);
+      }
+    },
+    [syncDevices, writeScope]
+  );
+
+  const refresh = useCallback(async (): Promise<void> => {
+    await loadFleet(false);
+  }, [loadFleet]);
+
+  // ── SSE subscription + initial seed (one aggregated stream) ──
+  useEffect(() => {
+    startEvents();
+
+    const scheduleRefresh = () => {
+      if (refreshTimerRef.current !== null) clearTimeout(refreshTimerRef.current);
+      refreshTimerRef.current = setTimeout(() => {
+        refreshTimerRef.current = null;
+        void loadFleet(false);
+      }, 400);
+    };
+
+    const offState = on('state', (event) => {
+      const deviceId = event.device_id;
+      if (!deviceId) return;
+      const existing = devicesRef.current.find((d) => d.id === deviceId);
+      if (!existing) return; // initial fetch has not landed yet; its snapshot is newer
+      const { type: _eventType, ...rest } = event;
+      void _eventType;
+      const patch = rest as Partial<DeviceState>;
+      const next = devicesRef.current.map((d) =>
+        d.id !== deviceId
+          ? d
+          : {
+              ...d,
+              ...patch,
+              id: d.id,
+              name: d.name,
+              // A connected session proves the host is reachable even if the
+              // probe-cache `online` flag has not caught up yet.
+              online: d.online || Boolean(event.connected),
+              device_id: d.device_id ?? deviceId,
+            }
+      );
+      syncDevices(next);
+      // A connected→disconnected transition may be a link drop; re-fetch soon
+      // so `online` reflects the lifeline probe. (Manual disconnect stays
+      // online: the probe cache says reachable.)
+      if (existing.connected && !event.connected) scheduleRefresh();
+    });
+
+    const offScope = on('scope', (event) => {
+      // Ignore echoes while our own scope POSTs are in flight: the optimistic
+      // state (and the cleaned ids from the response) is authoritative.
+      if (pendingScopePostsRef.current > 0) return;
+      const cur = scopeRef.current;
+      const ids = dedupeIds(Array.isArray(event.ids) ? event.ids : []);
+      if (sameIds(cur.ids, ids)) return;
+      writeScope({ ids, restore: cur.restore }, true);
+    });
+
+    const offFleet = on('fleet', () => {
+      void loadFleet(false);
+    });
+
+    const offLog = on('log', (event: LogEvent) => {
+      const item: FleetLogItem = {
+        id: (logIdRef.current += 1),
+        ts: event.ts,
+        level: event.level,
+        text: translateLogEvent(tRef.current, event),
+        device_id: event.device_id,
+      };
+      setLogs((prev) => {
+        const next = [...prev, item];
+        return next.length > MAX_LOGS ? next.slice(next.length - MAX_LOGS) : next;
+      });
+    });
+
+    const offSim = on('sim-progress', (event) => {
+      const deviceId = event.device_id;
+      if (!deviceId) return;
+      const clientType = event.client_type;
+      const running = Boolean(event.running);
+      setSimByDevice((prev) => {
+        const cur = prev[deviceId] ?? {};
+        if (cur[clientType] === running) return prev;
+        return { ...prev, [deviceId]: { ...cur, [clientType]: running } };
+      });
+    });
+
+    const offVifs = on('vifs', (event) => {
+      const deviceId = event.device_id;
+      if (!deviceId) return;
+      const count = Array.isArray(event.items) ? event.items.length : 0;
+      setVifCounts((prev) => (prev[deviceId] === count ? prev : { ...prev, [deviceId]: count }));
+    });
+
+    const offWired = on('wired', (event) => {
+      const deviceId = event.device_id;
+      if (!deviceId) return;
+      const count = Array.isArray(event.items) ? event.items.length : 0;
+      setWiredCounts((prev) =>
+        prev[deviceId] === count ? prev : { ...prev, [deviceId]: count }
+      );
+    });
+
+    void loadFleet(true);
+
+    return () => {
+      offState();
+      offScope();
+      offFleet();
+      offLog();
+      offSim();
+      offVifs();
+      offWired();
+      if (refreshTimerRef.current !== null) {
+        clearTimeout(refreshTimerRef.current);
+        refreshTimerRef.current = null;
+      }
+      stopEvents();
+    };
+  }, [loadFleet, syncDevices, writeScope]);
+
+  const setLastSimConfig = useCallback((cfg: SimConfig | null) => {
+    setLastSimConfigState(cfg);
+    try {
+      if (cfg) localStorage.setItem(SIM_CONFIG_STORAGE_KEY, JSON.stringify(cfg));
+      else localStorage.removeItem(SIM_CONFIG_STORAGE_KEY);
+    } catch {
+      /* storage unavailable: the choice still applies for this session */
+    }
+  }, []);
+
+  const clearLogs = useCallback(() => setLogs([]), []);
+
+  // ── derived views ──
+  const fleet = useMemo<FleetState>(
+    () => ({ devices, scope: scope.ids, language }),
+    [devices, scope.ids, language]
+  );
+
+  const device = useCallback((id: string) => devices.find((d) => d.id === id), [devices]);
+
+  const scoped = useMemo<DeviceState[]>(() => {
+    const byId = new Map(devices.map((d) => [d.id, d]));
+    return scope.ids
+      .map((id) => byId.get(id))
+      .filter((d): d is DeviceState => Boolean(d));
+  }, [devices, scope.ids]);
+
+  const connectedIds = useMemo(
+    () => devices.filter((d) => d.connected).map((d) => d.id),
+    [devices]
+  );
+
+  const simRunning = useMemo<Record<string, boolean>>(() => {
+    const out: Record<string, boolean> = {};
+    for (const [id, byType] of Object.entries(simByDevice)) {
+      out[id] = Boolean(byType.wired || byType.wireless);
+    }
+    return out;
+  }, [simByDevice]);
+
+  const clientCounts = useMemo<Record<string, number>>(() => {
+    const out: Record<string, number> = {};
+    for (const d of devices) {
+      const fallback = Object.values(d.vif_indices ?? {}).reduce<number>(
+        (n, indices) => n + (Array.isArray(indices) ? indices.length : 0),
+        0
+      );
+      // `vif_indices` updates with every state event (e.g. right after a
+      // create), while `vifs` events arrive on poll/delete; taking the larger
+      // of the two avoids a stale lag in either direction.
+      const wireless = Math.max(vifCounts[d.id] ?? 0, fallback);
+      out[d.id] = wireless + (wiredCounts[d.id] ?? 0);
+    }
+    return out;
+  }, [devices, vifCounts, wiredCounts]);
+
+  const value = useMemo<FleetContextValue>(
+    () => ({
+      fleet,
+      scope,
+      toggle,
+      solo,
+      selectAll,
+      selectOnline,
+      device,
+      scoped,
+      connectedIds,
+      refresh,
+      lastSimConfig,
+      setLastSimConfig,
+      logs,
+      clearLogs,
+      simRunning,
+      clientCounts,
+      loading,
+      error,
+    }),
+    [
+      fleet,
+      scope,
+      toggle,
+      solo,
+      selectAll,
+      selectOnline,
+      device,
+      scoped,
+      connectedIds,
+      refresh,
+      lastSimConfig,
+      setLastSimConfig,
+      logs,
+      clearLogs,
+      simRunning,
+      clientCounts,
+      loading,
+      error,
+    ]
+  );
+
+  return <FleetContext.Provider value={value}>{children}</FleetContext.Provider>;
+}
+
+export function useFleet(): FleetContextValue {
+  const ctx = useContext(FleetContext);
+  if (!ctx) throw new Error('useFleet must be used inside <FleetProvider>');
+  return ctx;
+}

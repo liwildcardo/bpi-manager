@@ -1,32 +1,37 @@
 /**
- * Application root: i18n + antd config, shared device-state context,
- * the fixed left rail (connection + navigation), the tabbed workspace
- * and the bottom log console.
+ * Application root — the K1 "channel console" shell (design spec §5.1).
  *
- * Tabs are self-managed to keep antd Tabs' original mount semantics:
- * a pane mounts on first activation and stays mounted afterwards, so
- * unvisited pages never fire API calls and visited pages keep their
- * state (scan results, selection) across switches.
+ *   I18nProvider → FleetProvider → ConfigProvider(theme) → AntdApp
+ *     → ErrorBoundary → TopBar
+ *                       └ NavRail | main: ChannelStrip + page + FleetLogPanel
+ *
+ * The channel strip is rendered exactly once here (above every function
+ * page); the active page is local state mirrored to the URL hash. Pages not
+ * built yet render a `data-placeholder="<page>"` placeholder — Tasks 9–13
+ * replace them one by one via `renderPage`.
+ *
+ * The old single-device components (SideRail, SystemTab, …) are intentionally
+ * left on disk and still compile, but nothing in this shell renders or imports
+ * them. `LogItem` stays exported because the untouched old `LogPanel.tsx`
+ * still imports that type from here.
  */
 
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { App as AntdApp, ConfigProvider } from 'antd';
 import enUS from 'antd/locale/en_US';
 import zhCN from 'antd/locale/zh_CN';
-import { apiGetState, apiGetSystemInfo, type AppState, type LogEntry, type SystemInfoData } from './api';
-import { AppContext } from './app-context';
-import { I18nProvider, translateLogEvent, useI18n } from './i18n';
-import { on, startEvents, stopEvents, type LogEvent } from './events';
-import SideRail, { type TabKey } from './components/SideRail';
-import SystemTab from './components/SystemTab';
-import WirelessTab from './components/WirelessTab';
-import WiredTab from './components/WiredTab';
-import CaptureTab from './components/CaptureTab';
-import LogPanel from './components/LogPanel';
-import CloseHintBanner from './components/CloseHintBanner';
+import { I18nProvider, useI18n } from './i18n';
+import { FleetProvider, useFleet } from './fleet-context';
+import type { LogEntry } from './fleet-api';
 import ErrorBoundary from './components/ErrorBoundary';
+import TopBar from './components/TopBar';
+import NavRail, { PAGE_KEYS, PAGE_LABELS, type PageKey } from './components/NavRail';
+import ChannelStrip from './components/ChannelStrip';
+import FleetLogPanel from './components/FleetLogPanel';
+import CloseHintBanner from './components/CloseHintBanner';
 import { buildTheme, type ThemeMode } from './theme';
 
+/** Kept for the untouched legacy LogPanel (`import type { LogItem } from '../App'`). */
 export interface LogItem extends LogEntry {
   id: number;
 }
@@ -60,22 +65,59 @@ function initialTheme(): ThemeMode {
   return 'dark';
 }
 
-const PANES: { key: TabKey; element: JSX.Element }[] = [
-  { key: 'system', element: <SystemTab /> },
-  { key: 'wireless', element: <WirelessTab /> },
-  { key: 'wired', element: <WiredTab /> },
-  { key: 'capture', element: <CaptureTab /> },
-];
+/** Current page from `#overview` / `#devices` / …; unknown hashes fall back to overview. */
+function readPageFromHash(): PageKey {
+  if (typeof window === 'undefined') return 'overview';
+  const raw = window.location.hash.replace(/^#\/?/, '').trim();
+  return (PAGE_KEYS as readonly string[]).includes(raw) ? (raw as PageKey) : 'overview';
+}
 
-function LocalizedApp() {
-  const { lang, t } = useI18n();
-  const [appState, setAppState] = useState<AppState | null>(null);
-  const [sys, setSys] = useState<SystemInfoData | null>(null);
-  const [logs, setLogs] = useState<LogItem[]>([]);
-  const [active, setActive] = useState<TabKey>('system');
-  const [visited, setVisited] = useState<TabKey[]>(['system']);
+interface PagePlaceholderProps {
+  page: PageKey;
+  onNavigate: (page: PageKey) => void;
+}
+
+/**
+ * Task 8 page body: an identifiable placeholder per page. Every page except
+ * `devices` shows the spec's empty state when no router is managed yet.
+ */
+function PagePlaceholder({ page, onNavigate }: PagePlaceholderProps): JSX.Element {
+  const { t } = useI18n();
+  const { fleet } = useFleet();
+  const noDevices = fleet.devices.length === 0 && page !== 'devices';
+
+  return (
+    <div className="page-placeholder" data-placeholder={page}>
+      <header className="page-placeholder__head">
+        <h1 className="page-placeholder__title">{t(PAGE_LABELS[page])}</h1>
+        <span className="page-placeholder__rule" aria-hidden="true" />
+      </header>
+      {noDevices ? (
+        <div className="page-empty">
+          <p className="page-empty__text">{t('empty_no_devices')}</p>
+          <button
+            type="button"
+            className="btn-amber"
+            onClick={() => onNavigate('devices')}
+          >
+            {t('empty_go_devices')}
+          </button>
+        </div>
+      ) : (
+        <p className="page-placeholder__hint">{t('page_placeholder')}</p>
+      )}
+    </div>
+  );
+}
+
+function LocalizedApp(): JSX.Element {
+  const { lang } = useI18n();
   const [themeMode, setThemeModeState] = useState<ThemeMode>(initialTheme);
-  const connected = Boolean(appState?.connected);
+  const [page, setPage] = useState<PageKey>(readPageFromHash);
+
+  useEffect(() => {
+    document.title = 'BPI · FLEET';
+  }, []);
 
   // One mode drives both layers: antd (below) and html[data-theme] (CSS).
   useEffect(() => {
@@ -103,122 +145,62 @@ function LocalizedApp() {
     }
   }, []);
 
-  // Latest translate function, so the log fallback always uses the
-  // current language without re-subscribing the SSE stream.
-  const tRef = useRef(t);
-  tRef.current = t;
+  const toggleTheme = useCallback(() => {
+    setThemeMode(themeMode === 'light' ? 'dark' : 'light');
+  }, [setThemeMode, themeMode]);
 
-  const refreshState = useCallback(async (): Promise<AppState | null> => {
+  const navigate = useCallback((next: PageKey) => {
+    setPage(next);
     try {
-      const state = await apiGetState();
-      setAppState(state);
-      return state;
+      const { pathname, search } = window.location;
+      window.history.replaceState(null, '', `${pathname}${search}#${next}`);
     } catch {
-      return null;
+      // hash sync is best-effort (e.g. sandboxed frames)
     }
   }, []);
 
-  // The single system-info poll: the rail vitals and the System tab both
-  // read it from context (spec §7).
-  const refreshSystem = useCallback(async () => {
-    try {
-      setSys(await apiGetSystemInfo());
-    } catch {
-      /* device not reachable — keep the last frame */
-    }
-  }, []);
-
+  // Keep the page in sync with manual hash edits / browser navigation.
   useEffect(() => {
-    if (!connected) {
-      // Readings go — when the device is gone; a stale frame under an
-      // unlit LED would read as live data.
-      setSys(null);
-      return;
-    }
-    void refreshSystem();
-    const timer = setInterval(() => void refreshSystem(), 5000);
-    return () => clearInterval(timer);
-  }, [connected, refreshSystem]);
-
-  useEffect(() => {
-    startEvents();
-    void refreshState();
-
-    const offState = on('state', (event) => {
-      // StateEvent is AppState fields at the top level (events.ts contract);
-      // no cast so a shape drift fails typecheck instead of silently
-      // reading connected as false.
-      setAppState(event);
-    });
-    const offLog = on('log', (event: LogEvent) => {
-      const text = translateLogEvent(tRef.current, event);
-      setLogs((prev) => {
-        const next = [...prev, { id: prev.length ? prev[prev.length - 1].id + 1 : 1, ts: event.ts, level: event.level, text }];
-        return next.length > 1000 ? next.slice(next.length - 1000) : next;
-      });
-    });
-    return () => {
-      offState();
-      offLog();
-      stopEvents();
-    };
-  }, [refreshState]);
-
-  const navigate = useCallback((key: TabKey) => {
-    setActive(key);
-    setVisited((prev) => (prev.includes(key) ? prev : [...prev, key]));
+    const onHash = () => setPage(readPageFromHash());
+    window.addEventListener('hashchange', onHash);
+    return () => window.removeEventListener('hashchange', onHash);
   }, []);
-
-  const contextValue = useMemo(
-    () => ({
-      appState,
-      setAppState,
-      refreshState,
-      connected,
-      sys,
-      refreshSystem,
-      themeMode,
-      setThemeMode,
-    }),
-    [appState, refreshState, connected, sys, refreshSystem, themeMode, setThemeMode]
-  );
 
   return (
     <ConfigProvider locale={lang === 'zh' ? zhCN : enUS} theme={buildTheme(themeMode)}>
       <AntdApp>
-        <AppContext.Provider value={contextValue}>
-          <ErrorBoundary>
-            <div className="app-shell">
-              <SideRail active={active} onNavigate={navigate} />
-              <div className="main">
-                <CloseHintBanner />
+        <ErrorBoundary>
+          <div className="app-shell">
+            <TopBar onNavigate={navigate} />
+            <div className="app-shell__body">
+              <NavRail
+                active={page}
+                onNavigate={navigate}
+                themeMode={themeMode}
+                onToggleTheme={toggleTheme}
+              />
+              <main className="main">
+                <ChannelStrip onNavigate={navigate} />
                 <div className="main__body">
-                  {PANES.map((pane) => (
-                    <div
-                      key={pane.key}
-                      id={`panel-${pane.key}`}
-                      role="tabpanel"
-                      aria-labelledby={`tab-${pane.key}`}
-                      hidden={active !== pane.key}
-                    >
-                      {visited.includes(pane.key) ? pane.element : null}
-                    </div>
-                  ))}
+                  <CloseHintBanner />
+                  <PagePlaceholder page={page} onNavigate={navigate} />
                 </div>
-                <LogPanel logs={logs} />
-              </div>
+                <FleetLogPanel />
+              </main>
             </div>
-          </ErrorBoundary>
-        </AppContext.Provider>
+          </div>
+        </ErrorBoundary>
       </AntdApp>
     </ConfigProvider>
   );
 }
 
-export default function App() {
+export default function App(): JSX.Element {
   return (
     <I18nProvider>
-      <LocalizedApp />
+      <FleetProvider>
+        <LocalizedApp />
+      </FleetProvider>
     </I18nProvider>
   );
 }

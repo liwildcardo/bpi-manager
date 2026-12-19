@@ -1,21 +1,28 @@
 /**
  * SSE client for GET /api/events with automatic reconnection.
  *
+ * One aggregated stream for the whole fleet. Every per-device event carries
+ * `device_id`; fleet-level events (scope / fleet) carry no device.
+ *
  * Message shapes:
- *   {type:"log", ts, level:"INFO"|"WARN"|"ERROR", text}
- *   {type:"job", job_id, kind, state, result?, error?}
- *   {type:"state", ...AppState}
- *   {type:"vifs", items: VifStatus[]}
- *   {type:"wired", items: WiredClientStatus[]}
- *   {type:"capture-stats", iface, state, packets, size_bytes}
- *   {type:"scan", radio, aps: ApInfo[]}
- *   {type:"sim-progress", client_type, running, rows: SimRow[]}
+ *   {type:"log", ts, level:"INFO"|"WARN"|"ERROR", text, device_id?}
+ *   {type:"job", job_id, kind, state, result?, error?, device_id?}
+ *   {type:"state", ...AppState, device_id?}
+ *   {type:"vifs", items: VifStatus[], device_id?}
+ *   {type:"wired", items: WiredClientStatus[], device_id?}
+ *   {type:"capture-stats", iface, state, packets, size_bytes, channel?, device_id?}
+ *   {type:"scan", radio, aps: ApInfo[], device_id?}
+ *   {type:"sim-progress", client_type, running, rows: SimRow[], device_id?}
+ *   {type:"monitor", device_id, rows: Record<string, unknown>[]}
+ *   {type:"scope", ids: string[]}
+ *   {type:"fleet"}
  */
 
 import { notifyJobEvent, type AppState, type ApInfo, type CaptureState, type JobInfo, type SimClientType, type SimRow, type VifStatus, type WiredClientStatus } from './api';
 
 export interface LogEvent {
   type: 'log';
+  device_id?: string;
   ts: string | number;
   level: 'INFO' | 'WARN' | 'ERROR';
   text: string;
@@ -25,6 +32,7 @@ export interface LogEvent {
 
 export interface JobEvent {
   type: 'job';
+  device_id?: string;
   job_id: string;
   kind: string;
   state: JobInfo['state'];
@@ -35,20 +43,24 @@ export interface JobEvent {
 
 export interface StateEvent extends AppState {
   type: 'state';
+  device_id?: string;
 }
 
 export interface VifsEvent {
   type: 'vifs';
+  device_id?: string;
   items: VifStatus[];
 }
 
 export interface WiredEvent {
   type: 'wired';
+  device_id?: string;
   items: WiredClientStatus[];
 }
 
 export interface CaptureStatsEvent {
   type: 'capture-stats';
+  device_id?: string;
   iface: string;
   state: CaptureState;
   packets: number;
@@ -58,15 +70,35 @@ export interface CaptureStatsEvent {
 
 export interface ScanEvent {
   type: 'scan';
+  device_id?: string;
   radio: string;
   aps: ApInfo[];
 }
 
 export interface SimProgressEvent {
   type: 'sim-progress';
+  device_id?: string;
   client_type: SimClientType;
   running: boolean;
   rows: SimRow[];
+}
+
+/** Live monitor sample batch for one device (only in-scope devices are pushed). */
+export interface MonitorEvent {
+  type: 'monitor';
+  device_id: string;
+  rows: Record<string, unknown>[];
+}
+
+/** The backend mirror of the global scope changed (echo or external change). */
+export interface ScopeEvent {
+  type: 'scope';
+  ids: string[];
+}
+
+/** The device inventory changed (add / update / remove): re-fetch fleet state. */
+export interface FleetEvent {
+  type: 'fleet';
 }
 
 export type SseEvent =
@@ -77,7 +109,10 @@ export type SseEvent =
   | WiredEvent
   | CaptureStatsEvent
   | ScanEvent
-  | SimProgressEvent;
+  | SimProgressEvent
+  | MonitorEvent
+  | ScopeEvent
+  | FleetEvent;
 
 type Handler<E extends SseEvent = SseEvent> = (event: E) => void;
 

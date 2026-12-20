@@ -880,14 +880,7 @@ export default function SimulationTab({ onNavigate }: SimulationTabProps): JSX.E
   } else {
     content = (
       <>
-        <Panel
-          title={t('sim_config_panel')}
-          meta={
-            <span className="mono" data-sim-scope={scoped.length}>
-              {t('scope_devices_meta', { devices: scoped.length })}
-            </span>
-          }
-        >
+        <Panel title={t('sim_config_panel')}>
           <div className="sim__form" data-sim-form="1">
             <Text type="secondary">{t('sim_client_type')}</Text>
             <Select<SimClientType>

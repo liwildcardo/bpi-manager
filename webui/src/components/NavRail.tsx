@@ -130,9 +130,6 @@ export default function NavRail({
 
   return (
     <aside className="navrail">
-      <div className="navrail__caption" aria-hidden="true">
-        {t('nav_caption')}
-      </div>
       <nav className="navrail__nav" aria-label={t('nav_label')} onKeyDown={onNavKeyDown}>
         {NAV_ITEMS.map((item) => (
           <button

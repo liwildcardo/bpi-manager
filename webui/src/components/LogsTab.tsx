@@ -292,14 +292,7 @@ export default function LogsTab({ onNavigate }: LogsTabProps): JSX.Element {
   } else {
     content = (
       <>
-        <Panel
-          title={t('logs_export_title')}
-          meta={
-            <span className="mono" data-logs-scope-meta={scoped.length}>
-              {t('scope_devices_meta', { devices: scoped.length })}
-            </span>
-          }
-        >
+        <Panel title={t('logs_export_title')}>
           <div className="logs__form" data-logs-form="1">
             <p
               className={

@@ -536,14 +536,6 @@ body {
   overflow-y: auto;
 }
 
-.navrail__caption {
-  padding: 0 10px 10px;
-  font-family: var(--font-mono);
-  font-size: 10px;
-  letter-spacing: 0.22em;
-  color: var(--dim);
-}
-
 .navrail__nav {
   display: flex;
   flex-direction: column;
@@ -1324,10 +1316,6 @@ body {
     border-right: none;
     border-bottom: 1px solid var(--line);
     overflow: hidden;
-  }
-
-  .navrail__caption {
-    display: none;
   }
 
   .navrail__nav {

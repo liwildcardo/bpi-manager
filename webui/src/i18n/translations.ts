@@ -349,7 +349,6 @@ export const translations: Translations = {
 
   // ── Fleet refactor: K1 channel-console shell ────────────────────
   nav_label: { en: 'Main navigation', zh: '主导航' },
-  nav_caption: { en: 'Pages', zh: '功能页' },
   nav_overview: { en: 'Overview', zh: '集群总览' },
   nav_devices: { en: 'Devices', zh: '设备' },
   nav_wireless: { en: 'Virtual Wireless', zh: '虚拟无线' },
@@ -768,8 +767,8 @@ export const translations: Translations = {
     zh: '已在 {devices} 台设备上停止抓包。',
   },
   cap_status_meta: {
-    en: '{capturing} capturing · {devices} device(s) in scope',
-    zh: '{capturing} 个接口抓包中 · 作用域内 {devices} 台设备',
+    en: '{capturing} capturing',
+    zh: '{capturing} 个接口抓包中',
   },
   cap_no_rows: { en: 'No capture interfaces to show.', zh: '暂无抓包接口。' },
 

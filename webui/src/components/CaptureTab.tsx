@@ -487,14 +487,7 @@ export default function CaptureTab({ onNavigate }: CaptureTabProps): JSX.Element
   } else {
     content = (
       <>
-        <Panel
-          title={t('cap_config')}
-          meta={
-            <span className="mono" data-cap-scope={scoped.length}>
-              {t('scope_devices_meta', { devices: scoped.length })}
-            </span>
-          }
-        >
+        <Panel title={t('cap_config')}>
           <div className="cap__form" data-cap-form="1">
             <div className="cap__band">
               <Checkbox
@@ -618,7 +611,7 @@ export default function CaptureTab({ onNavigate }: CaptureTabProps): JSX.Element
           title={t('cap_status')}
           meta={
             <span className="mono" data-cap-meta="1">
-              {t('cap_status_meta', { capturing: capturingIfaces, devices: scoped.length })}
+              {t('cap_status_meta', { capturing: capturingIfaces })}
             </span>
           }
         >

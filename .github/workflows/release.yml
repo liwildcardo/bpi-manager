@@ -2,7 +2,8 @@ name: Release
 
 # Fully automatic releases: push a `v*` tag (or run manually with a version)
 # and this workflow builds the frontend, tests, packages the distribution
-# zip (exe + 使用说明 + firmware/) and publishes a GitHub Release with it.
+# zip (启动.bat + runtime/ + src/ + firmware/ + 使用说明) and publishes a
+# GitHub Release with it. Folder distribution is the only packaging mode.
 
 on:
   push:
@@ -43,10 +44,14 @@ jobs:
         run: Copy-Item -Recurse -Force webui\dist\* src\bpi_vif_manager\webapp\static\
 
       - name: Install build and test dependencies
-        run: python -m pip install -e . -r requirements-runtime.txt pyinstaller pytest httpx
+        run: python -m pip install -e . -r requirements-runtime.txt pytest httpx
 
       - name: Run tests
         run: python -m pytest tests/ -q
+
+      - name: Build portable runtime
+        shell: pwsh
+        run: python packaging/build_portable_runtime.py
 
       - name: Build distribution zip
         shell: pwsh
@@ -61,7 +66,7 @@ jobs:
         run: |
           $v = "$env:VERSION"
           $zip = "dist\bpi-vif-manager-$v.zip"
-          gh release create $v $zip --title $v --notes "免安装使用：下载 zip 解压后双击 bpi-vif-manager-web.exe（无需安装 Python/Node），浏览器自动打开 http://127.0.0.1:8765。SmartScreen 弹窗选「仍要运行」；BPi 首次配置见包内 使用说明.txt。"
+          gh release create $v $zip --title $v --notes "免安装使用：下载 zip 完整解压后双击 启动.bat（包内自带运行时，无需安装 Python/Node、无需联网），浏览器自动打开 http://127.0.0.1:8765。BPi 首次配置见包内 使用说明.txt。"
           if ($LASTEXITCODE -ne 0) {
             gh release upload $v $zip --clobber
           }

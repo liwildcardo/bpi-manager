@@ -1,4 +1,4 @@
-"""Tests for the distribution-package builder (pure functions)."""
+"""Tests for the folder-distribution package builder (pure functions)."""
 
 from __future__ import annotations
 
@@ -18,29 +18,31 @@ mod = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(mod)
 
 README_TEMPLATE = mod.README_TEMPLATE
-check_exe_label = mod.check_exe_label
 check_static_sync = mod.check_static_sync
-has_low_label = mod.has_low_label
+check_prereqs = mod.check_prereqs
 stage_package = mod.stage_package
+smoke_test = mod.smoke_test
 write_readme = mod.write_readme
 
 
-def test_label_check_flags_low_and_passes_clean(tmp_path):
-    # low label present -> reason string
-    low_text = "file S-1-5-18:(F)\n    Mandatory Label\\Low Mandatory Level:(I)(NW)"
-    assert has_low_label(low_text) is True
-    clean = "file NT AUTHORITY\\SYSTEM:(F)\nBUILTIN\\Users:(RX)"
-    assert has_low_label(clean) is False
-
-    exe = tmp_path / "tool.exe"
-    exe.write_bytes(b"MZ fake")
-    # icacls on a non-Windows-text file still runs; simulate via label helper:
-    # check_exe_label must return None for clean output, reason for low/failed
-    result = check_exe_label(exe)
-    assert result is None or isinstance(result, str)  # never a bare bool
-
-    missing = check_exe_label(tmp_path / "nope.exe")
-    assert missing is not None and "icacls" in missing
+def _fake_project(root: Path) -> Path:
+    """Minimal distributable tree: 启动.bat + runtime + src + firmware."""
+    root.mkdir(parents=True, exist_ok=True)
+    (root / "启动.bat").write_text("@echo off\r\n", encoding="utf-8")
+    pydir = root / "runtime" / "python"
+    pydir.mkdir(parents=True)
+    (pydir / "python.exe").write_bytes(b"MZ fake")
+    (pydir / "python312._pth").write_text(
+        "Lib\\site-packages\n..\\..\\src\n", encoding="utf-8"
+    )
+    pkg = root / "src" / "bpi_vif_manager"
+    pkg.mkdir(parents=True)
+    (pkg / "__init__.py").write_text("", encoding="utf-8")
+    fw = root / "firmware"
+    fw.mkdir()
+    (fw / "setup.sh").write_text("# setup", encoding="utf-8")
+    (fw / "curl-8.23.0-r1.apk").write_bytes(b"adb")
+    return root
 
 
 def test_static_sync_check(tmp_path):
@@ -72,26 +74,65 @@ def test_zip_name_embeds_version():
 
 
 def test_readme_template_sections():
-    for needle in ("仍要运行", "setup.sh", "curl", "SSH", "退出", "缺少依赖包", "全选上传"):
+    needles = ("启动.bat", "runtime", "setup.sh", "curl", "SSH", "退出", "缺少依赖包", "全选上传")
+    for needle in needles:
         assert needle in README_TEMPLATE, f"使用说明缺少关键点: {needle}"
+    # The retired exe flow must not leak back in.
+    assert ".exe" not in README_TEMPLATE
 
 
-def test_stage_package_layout(tmp_path):
-    exe = tmp_path / "src" / "bpi-vif-manager-web.exe"
-    exe.parent.mkdir(parents=True)
-    exe.write_bytes(b"MZ fake")
-    firmware = tmp_path / "src" / "firmware"
-    firmware.mkdir()
-    (firmware / "setup.sh").write_text("# setup")
-    (firmware / "curl-8.23.0-r1.apk").write_bytes(b"adb")
+def test_check_prereqs_ok_when_folder_is_complete(tmp_path):
+    assert check_prereqs(_fake_project(tmp_path)) is None
+
+
+def test_check_prereqs_names_missing_runtime(tmp_path):
+    (tmp_path / "启动.bat").write_text("@echo off\r\n", encoding="utf-8")
+    reason = check_prereqs(tmp_path)
+    assert reason is not None
+    assert "runtime" in reason
+
+
+def test_check_prereqs_requires_firmware_payload(tmp_path):
+    project = _fake_project(tmp_path / "proj")
+    for apk in (project / "firmware").glob("*.apk"):
+        apk.unlink()
+    reason = check_prereqs(project)
+    assert reason is not None
+    assert ".apk" in reason
+
+
+def test_stage_package_layout_without_pycache(tmp_path):
+    project = _fake_project(tmp_path / "proj")
+    junk = project / "src" / "bpi_vif_manager" / "__pycache__"
+    junk.mkdir()
+    (junk / "mod.cpython-312.pyc").write_bytes(b"\x00")
+    # Local artifacts living beside the payload must never ship.
+    backup = project / "firmware" / "backup-local"
+    backup.mkdir()
+    (backup / "mtd0.bin").write_bytes(b"\x00")
 
     stage_root = tmp_path / "stage"
-    root = stage_package(exe, None, firmware, stage_root)
+    root = stage_package(project, None, stage_root, version="2026-12-20")
+
     assert root.name == "bpi-vif-manager"
-    assert (root / "bpi-vif-manager-web.exe").is_file()
-    assert (root / "使用说明.txt").is_file()
+    assert (root / "启动.bat").is_file()
+    assert (root / "runtime" / "python" / "python.exe").is_file()
+    assert (root / "src" / "bpi_vif_manager" / "__init__.py").is_file()
+    assert not (root / "src" / "bpi_vif_manager" / "__pycache__").exists()
     assert (root / "firmware" / "setup.sh").is_file()
     assert (root / "firmware" / "curl-8.23.0-r1.apk").is_file()
+    assert not (root / "firmware" / "backup-local").exists()
+    readme = (root / "使用说明.txt").read_text(encoding="utf-8")
+    assert "2026-12-20" in readme
+
+
+def test_smoke_test_reports_missing_runtime_python(tmp_path):
+    staged = tmp_path / "bpi-vif-manager"
+    staged.mkdir()
+    (staged / "启动.bat").write_text("@echo off\r\n", encoding="utf-8")
+    reason = smoke_test(staged)
+    assert reason is not None
+    assert "python" in reason
 
 
 def test_write_readme_embeds_version(tmp_path):

@@ -11,63 +11,45 @@
 前往 [Releases](https://github.com/liwildcardo/bpi-manager/releases) 下载最新的 `bpi-vif-manager-v*.zip`：
 
 1. 下载 zip，解压到任意普通文件夹
-2. 双击 `bpi-vif-manager-web.exe`（内置全部运行时，无需安装 Python/Node）
+2. **完整解压**后双击 `启动.bat`（包内 `runtime/` 自带全部运行时，无需安装 Python/Node、无需联网）
 3. 浏览器自动打开 `http://127.0.0.1:8765`，开始使用
 
-首次运行若 SmartScreen 弹窗，选择「仍要运行」即可。BPi 首次使用请按包内 `使用说明.txt`（或下文「BPi 首次配置」）执行一次设备端配置。
+BPi 首次使用请按包内 `使用说明.txt`（或下文「BPi 首次配置」）执行一次设备端配置。
 
 > 发版全自动：推送 `v*` 标签（如 `git tag v0.2.1 && git push --tags`）后，GitHub Actions 自动构建测试并把免安装包发布到 Releases。
 
 ## 使用
 
-1. 双击 `bpi-vif-manager-web.exe`（任意普通文件夹；无需安装 Python/Node，单文件 16MB）
+1. 双击 `启动.bat`（完整解压后的文件夹内；内置运行时，无需安装 Python/Node）
 2. 默认浏览器自动打开 `http://127.0.0.1:8765`（端口被占自动 +1）
 3. 点击右上角 **退出**：自动清理 BPi 上残留的 VIF / 虚拟有线客户端 / WAN 抑制标记后关闭
 
 命令行参数：`--port <n>` 指定端口、`--no-browser` 不自动开浏览器（服务端部署/调试用）。
+`启动.bat` 支持参数透传：`启动.bat --no-browser --port 9000`。
 运行日志写入 `<工具目录>/logs/app.log`；语言偏好保存在 `<工具目录>/data/config.json`。
 设备清单（`data/devices.json`）、监控数据库（`data/monitor.sqlite`）和导出日志（`data/exports/`）
 同样保存在工具目录下（从源码运行时即项目根目录）；不会写入用户主目录等系统目录。
 
 ### 常见问题
 
-**双击 exe 后弹出「Microsoft Edge 未响应，因为现有实例正在以提升的权限运行。是否要用普通权限重启现有实例？」**
+**双击 `启动.bat` 提示「缺少 runtime 目录」？**
 
-这是浏览器单例进程的完整性级别不匹配提示：新启动的进程完整性低于（或高于）正在运行的浏览器
-实例，无法把页面请求交给它。对本工具而言，根因曾是**构建产物继承了构建环境的
-`Mandatory Label\Low Mandatory Level` 标签**——exe 以 Low 完整性运行时，向正常的（Medium）
-Edge 传递打开请求会被 Windows 拦截，于是 Edge 报“现有实例正在以提升的权限运行”（对 Low
-进程来说 Medium 确实更高）。
+解压不完整：请把整个 zip 完整解压后再运行（`启动.bat`、`runtime/`、`src/` 须在同一文件夹下），
+不要只拷出单个文件。
 
-- 已修复：交付的 exe 已在无标签目录（如桌面）中生成，以正常权限运行，不会再弹此框；
-- 若自行重新打包：务必用 `packaging\build_exe.py --out "$env:USERPROFILE\Desktop"`
-  输出到**项目目录之外**（项目树内的标签无法剥离），脚本会自动检查并提示；
-- 其他可能触发同款弹窗的环境问题：浏览器本身被设为“以管理员身份运行”——与本工具无关，
-  取消该设置即可；
-- 若浏览器仍无法自动打开，程序会弹窗显示访问地址，也可在 `<工具目录>/logs/app.log` 查看。
+**浏览器没自动打开？**
 
-浏览器环境带来的两点说明：
+稍等几秒重试，或手动访问 `http://127.0.0.1:8765`；仍不行请查看运行日志
+`<工具目录>/logs/app.log`（与 `启动.bat` 同级的 `logs/` 目录）。
+
+另外两点说明：
 - APK 安装为**多选 .apk 文件上传**（依赖须一并选中，详见「功能说明 → 软件包安装」），流程为 SSH 上传 /tmp → 一次 `apk add --no-network`
-- 抓包保存路径支持文本输入与「浏览…」弹窗选目录（运行 exe 的 PC 上的路径），留空默认 `<工具目录>/captures` 并自动创建；输入相对路径时以工具文件夹为基准解析
-
-## 双击启动（免环境，随代码分发）
-
-适合把**源码目录**直接发给对方的场景：收件人电脑**无需安装 Python/Node，也无需联网**。
-
-1. 确认对方拿到的是**完整项目文件夹**（至少含 `启动.bat`、`runtime/`、`src/` 三者，需整体拷贝）
-2. 双击 `启动.bat` → 启动服务并自动打开浏览器（端口被占自动 +1，与 Web 版一致）
-3. 关闭命令行窗口即停止服务；**BPi 上的残留清理仍请用页面右上角「退出」**（与直接结束 exe 进程的语义相同）
-
-说明：
-- `runtime/` 内置便携版 Python 3.12 与全部运行时依赖，生成期预装——运行期零网络、零安装、零管理员权限
-- 刷新/重新生成 runtime（依赖升级时，开发机执行）：`.build-venv\Scripts\python.exe packaging\build_portable_runtime.py`
-- 支持参数透传：`启动.bat --no-browser --port 9000`
-- 系统要求：Windows 10/11 x64（自带 Edge）
+- 抓包保存路径支持文本输入与「浏览…」弹窗选目录（运行工具的 PC 上的路径），留空默认 `<工具目录>/captures` 并自动创建；输入相对路径时以工具文件夹为基准解析
 
 ## 硬件要求
 
 - **BPi 设备**: Banana Pi BPI-R3 Mini（MT7986A + MT7976C, WiFi6）
-- **主控 PC**: Windows / Linux / macOS，安装 Python 3.10+
+- **主控 PC**: 分发 zip 仅需 Windows 10/11 x64（自带运行时，免安装）；源码运行支持 Windows / Linux / macOS，需 Python 3.10+
 - **连接方式**: PC 通过网线连接 BPi 的 LAN 口
 
 ## 快速开始
@@ -269,7 +251,7 @@ bpi-vif-manager/
 │   │   └── capture_manager.py  # 抓包管理（monitor 接口 + tcpdump）
 │   └── webapp/                 # FastAPI Web 服务（session/app/ops/launcher + static 前端产物）
 ├── webui/                      # React + antd 前端源码（构建产物同步到 webapp/static）
-├── packaging/                  # exe 与发行包构建脚本
+├── packaging/                  # 分发 zip 与便携运行时构建脚本
 ├── firmware/
 │   ├── setup.sh                # BPi 首次配置脚本
 │   └── *.apk                   # tcpdump/curl 等离线安装包（aarch64）
@@ -286,23 +268,23 @@ uv run ruff check src/ tests/
 uv run ruff format --check src/ tests/
 ```
 
-## 打包 Windows 可执行文件
+## 打包分发 zip
 
-### 构建 bpi-vif-manager-web.exe
-
-前端 + 后端一体打包（PyInstaller 单文件、无控制台）：
+分发物 = 文件夹 zip（`启动.bat` + `runtime/` + `src/` + `firmware/` + `使用说明.txt`），
+收件人解压后双击 `启动.bat` 即可，无需安装任何环境。构建流程（开发机 / CI）：
 
 ```powershell
-# 1. 构建前端（需 Node/pnpm；产物 webui/dist）
+# 1. 构建前端（需 Node/pnpm；产物 webui/dist）并同步到 webapp/static
 cd webui; pnpm install; pnpm build; cd ..
+python packaging/sync_frontend.py
 
-# 2. 集成前端产物并打包 exe（--out 输出到项目目录之外，避免低完整性标签）
-.build-venv\Scripts\python packaging\build_exe.py --out "$env:USERPROFILE\Desktop"
+# 2. 生成便携运行时 runtime/（下载 embeddable Python + 预装依赖；已存在可跳过）
+python packaging/build_portable_runtime.py
+
+# 3. 打包：校验前端同步与前置条件 → 解压冒烟 → dist\bpi-vif-manager-v<版本>.zip
+python packaging/build_dist_package.py --version 0.2.1
 ```
 
-产物位于 `dist\bpi-vif-manager-web.exe`；带 `--out` 时同时复制到指定目录。**注意**：若项目
-树带有 `Mandatory Label\Low Mandatory Level`（沙箱残留），树内构建的 exe 会以低完整性运行
-（浏览器打不开、日志写不了），此时请使用 `--out` 输出到项目外的副本。运行时把临时文件解压
-到 exe 所在目录的 `_MEI*`（正常退出自动清理），无需管理员、不依赖 %TEMP%，
-exe 目录需可写。
-- exe 未签名，首次从网络下载后 Windows SmartScreen 可能弹出「已保护你的电脑」，选择「仍要运行」即可。
+> 说明：2026-12-20 起彻底改为文件夹分发，原 PyInstaller 单文件 exe 模式
+>（`build_exe.py` / `bpi-web.spec` / `entry_web.py`）已移除；发版由
+> `.github/workflows/release.yml` 自动执行上述三步并发布到 Releases。

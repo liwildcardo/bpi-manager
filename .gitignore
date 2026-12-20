@@ -38,6 +38,14 @@ pytest-of-tplink/
 /.tmp/
 /.recon/
 
+# Root-level one-off scratch (device-debugging scripts, build/run logs) —
+# these once got committed wholesale (2518a45); keep them out for good.
+/*.sh
+/*.awk
+/*.log
+/*.out
+/*.err
+
 # Runtime data / logs written beside the tool (never committed)
 /data/
 /logs/

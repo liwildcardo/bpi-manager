@@ -261,6 +261,24 @@ def test_failed_replace_keeps_previous_inventory_and_cleans_temp(tmp_path, monke
     assert [entry.id for entry in store.list()] == [rec.id]
 
 
+def test_unencodable_text_maps_to_store_error_and_keeps_previous_inventory(tmp_path):
+    """M2: a lone-surrogate name/host surfaces as DeviceStoreError, not UnicodeEncodeError."""
+    store = make_store(tmp_path)
+    rec = store.add("10.0.0.1", "root", "pw")
+    before = (tmp_path / "devices.json").read_bytes()
+
+    # json.dump(ensure_ascii=False) raises UnicodeEncodeError on lone surrogates.
+    for kwargs in (
+        {"host": "10.0.0.2", "username": "root", "password": "pw", "name": "bad\ud800"},
+        {"host": "bad\ud800", "username": "root", "password": "pw"},
+    ):
+        with pytest.raises(DeviceStoreError):
+            store.add(**kwargs)
+    assert (tmp_path / "devices.json").read_bytes() == before
+    assert [entry.id for entry in store.list()] == [rec.id]
+    assert [entry.name for entry in tmp_path.iterdir()] == ["devices.json"]
+
+
 def test_concurrent_adds_do_not_lose_records(tmp_path):
     def slow_encrypt(plain: str) -> str:
         time.sleep(0.02)

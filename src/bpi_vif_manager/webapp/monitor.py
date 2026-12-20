@@ -31,23 +31,30 @@ Design notes
   monitor is attached. The in-memory 500-entry ring remains for SSE replay.
 * Sampling probes one device per worker (at most ``SAMPLER_MAX_WORKERS``
   devices concurrently) and each device's clients are probed in parallel by
-  the remote batch script; the run loop schedules the next round from the
-  round start (``max(0, interval_s - elapsed)``).
+  the remote batch script. Devices are committed (inserted + published) as
+  soon as their own worker finishes instead of behind a round-wide barrier;
+  a round waits at most ``min(0.95 * interval_s, SAMPLER_ROUND_WAIT_CAP_S)``
+  for slow workers, which then finish in the background (their late rows are
+  committed by the worker) while the next round skips that in-flight device.
+  The run loop schedules the next round from the round start
+  (``max(0, interval_s - elapsed)``).
 """
 
 from __future__ import annotations
 
+import logging
 import math
 import sqlite3
 import threading
 import time
 from collections.abc import Callable, Iterator
-from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
 from bpi_vif_manager.webapp import probes
 from bpi_vif_manager.webapp.probes import ProbeTargets
+
+logger = logging.getLogger(__name__)
 
 SAMPLE_COLUMNS = (
     "ts",
@@ -86,6 +93,14 @@ DEFAULT_BUCKET_S = 5.0
 DEFAULT_PRUNE_INTERVAL_S = 3600.0
 # At most this many devices are sampled concurrently in one round.
 SAMPLER_MAX_WORKERS = 4
+# Upper bound on how long one sampling round waits for slow device workers.
+# Workers are daemon threads: a timed-out device finishes in the background
+# (its late rows are still written) while healthy devices/next rounds proceed.
+SAMPLER_ROUND_WAIT_CAP_S = 8.0
+# Smallest wait budget: tiny intervals must still let a fast worker finish.
+SAMPLER_ROUND_WAIT_FLOOR_S = 0.25
+# Per-device build-failure warnings are rate-limited to one per this interval.
+SAMPLER_FAILURE_WARN_INTERVAL_S = 60.0
 # Rows fetched per chunk while streaming an export (a private read-only
 # connection is used so a long export never blocks the sampler's writes).
 EXPORT_CHUNK_SIZE = 500
@@ -642,6 +657,15 @@ class MonitorSampler(threading.Thread):
         # Device workers run concurrently; each (device_id, client_type, index)
         # key is owned by one device's worker but guard the map anyway.
         self._rates_lock = threading.Lock()
+        # Devices whose worker from an earlier (timed-out) round is still busy:
+        # a new round skips them instead of stacking more slow calls.
+        self._inflight: set[str] = set()
+        self._inflight_lock = threading.Lock()
+        # Per-device build failure counter + last warning time; both are
+        # bounded by the number of managed devices.
+        self.build_failures: dict[str, int] = {}
+        self._build_warned_at: dict[str, float] = {}
+        self._failure_lock = threading.Lock()
 
     # ------------------------------------------------------------------
     # Lifecycle
@@ -722,6 +746,41 @@ class MonitorSampler(threading.Thread):
             if self._wake.wait(min(remaining, _WAIT_SLICE_S)):
                 return
 
+    def _round_wait_budget_s(self) -> float:
+        """How long one round waits for its device workers before returning."""
+        try:
+            interval = float(self.interval_s)
+        except (TypeError, ValueError):
+            interval = 5.0
+        if not math.isfinite(interval) or interval <= 0:
+            interval = 5.0
+        return max(
+            SAMPLER_ROUND_WAIT_FLOOR_S,
+            min(interval * 0.95, SAMPLER_ROUND_WAIT_CAP_S),
+        )
+
+    def _record_build_failure(self, device_id: str, error: BaseException) -> None:
+        """Count a per-device build/commit failure and rate-limit its warning."""
+        now = time.monotonic()
+        with self._failure_lock:
+            self.build_failures[device_id] = self.build_failures.get(device_id, 0) + 1
+            last = self._build_warned_at.get(device_id)
+            warn = last is None or now - last >= SAMPLER_FAILURE_WARN_INTERVAL_S
+            if warn:
+                self._build_warned_at[device_id] = now
+        if warn:
+            logger.warning("monitor sampling failed for device %s: %s", device_id, error)
+
+    def _commit_rows(self, device_id: str, rows: list[dict]) -> None:
+        """Write one device's rows, then publish its monitor event."""
+        if not rows:
+            return
+        # Write first: a failed insert must not leak a monitor event.
+        self.store.insert(rows)
+        events = getattr(self.fleet, "events", None)
+        if events is not None:
+            events.publish({"type": "monitor", "device_id": device_id, "rows": rows})
+
     # ------------------------------------------------------------------
     # One sampling round
     # ------------------------------------------------------------------
@@ -741,39 +800,107 @@ class MonitorSampler(threading.Thread):
         if not targets:
             return []
 
-        def build(item: tuple[str, Any]) -> tuple[str, list[dict]]:
-            device_id, session = item
-            try:
-                return device_id, self._build_rows(device_id, session, ts)
-            except Exception:  # noqa: BLE001 - one bad session must not starve the rest
-                return device_id, []
+        # A device whose previous worker is still stuck in a slow ubus/SSH call
+        # is skipped until that worker finishes: one bad device can neither
+        # starve the round nor accumulate more in-flight work.
+        with self._inflight_lock:
+            items = [
+                (device_id, session)
+                for device_id, session in targets
+                if device_id not in self._inflight
+            ]
+            if not items:
+                return []
+            self._inflight.update(device_id for device_id, _ in items)
 
-        # Bound device concurrency: at most SAMPLER_MAX_WORKERS probe SSH
-        # batches in flight; results still land in scope order.
-        workers = min(SAMPLER_MAX_WORKERS, len(targets))
-        if workers <= 1:
-            results = [build(item) for item in targets]
-        else:
-            with ThreadPoolExecutor(
-                max_workers=workers, thread_name_prefix="fleet-sampler"
-            ) as pool:
-                results = list(pool.map(build, targets))
+        cond = threading.Condition()
+        completed: list[tuple[str, list[dict]]] = []
+        state = {"pending": len(items), "abandoned": False}
+        results: dict[str, list[dict]] = {}
+        pending_iter = iter(items)
+        pending_lock = threading.Lock()
+
+        def worker() -> None:
+            while True:
+                with pending_lock:
+                    item = next(pending_iter, None)
+                if item is None:
+                    return
+                device_id, session = item
+                try:
+                    try:
+                        rows = self._build_rows(device_id, session, ts)
+                    except Exception as exc:  # noqa: BLE001 - one bad session must not starve the rest
+                        self._record_build_failure(device_id, exc)
+                        rows = []
+                    with cond:
+                        if not state["abandoned"]:
+                            completed.append((device_id, rows))
+                            state["pending"] -= 1
+                            cond.notify_all()
+                            continue
+                    # The round already returned while this device was slow:
+                    # commit its late rows here so the sample is not lost, but
+                    # never hold up healthy devices or the next round for it.
+                    if rows and not self._stopped.is_set():
+                        try:
+                            self._commit_rows(device_id, rows)
+                        except Exception as exc:  # noqa: BLE001 - late write: log only
+                            self._record_build_failure(device_id, exc)
+                finally:
+                    with self._inflight_lock:
+                        self._inflight.discard(device_id)
+
+        # Bound device concurrency: at most SAMPLER_MAX_WORKERS workers pull
+        # devices; each device is committed independently as it completes.
+        workers = min(SAMPLER_MAX_WORKERS, len(items))
+        threads = [
+            threading.Thread(
+                target=worker, name=f"fleet-sampler-{index}", daemon=True
+            )
+            for index in range(workers)
+        ]
+        try:
+            for thread in threads:
+                thread.start()
+        except Exception:
+            with self._inflight_lock:
+                for device_id, _ in items:
+                    self._inflight.discard(device_id)
+            raise
+
+        deadline = time.monotonic() + self._round_wait_budget_s()
+
+        def drain_completed() -> None:
+            while completed:
+                device_id, device_rows = completed.pop(0)
+                results[device_id] = device_rows
+                self._commit_rows(device_id, device_rows)
+
+        try:
+            with cond:
+                while state["pending"] > 0:
+                    drain_completed()
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    cond.wait(remaining)
+                # Still holding the lock: no completion can slip past here.
+                drain_completed()
+                if state["pending"] > 0:
+                    # Slow devices are abandoned by the round; their daemon
+                    # workers finish and commit late on their own.
+                    state["abandoned"] = True
+                    cond.notify_all()
+        except Exception:
+            with cond:
+                state["abandoned"] = True
+                cond.notify_all()
+            raise
 
         rows: list[dict] = []
-        per_device: dict[str, list[dict]] = {}
-        for device_id, session_rows in results:
-            if not session_rows:
-                continue
-            per_device[device_id] = session_rows
-            rows.extend(session_rows)
-        if not rows:
-            return []
-        # Write first: a failed insert must not leak a monitor event.
-        self.store.insert(rows)
-        events = getattr(self.fleet, "events", None)
-        if events is not None:
-            for device_id, session_rows in per_device.items():
-                events.publish({"type": "monitor", "device_id": device_id, "rows": session_rows})
+        for device_id, _session in targets:
+            rows.extend(results.get(device_id, []))
         return rows
 
     def _build_rows(self, device_id: str, session: Any, ts: float) -> list[dict]:
@@ -787,27 +914,6 @@ class MonitorSampler(threading.Thread):
         host = str(getattr(session, "host", "") or record_host)
         username = str(getattr(session, "username", "") or "")
 
-        netdevs: dict = {}
-        vif_bindings: dict = {}
-        manager = getattr(session, "manager", None)
-        if manager is not None:
-            try:
-                netdevs = manager.get_vif_netdevs() or {}
-            except Exception:  # noqa: BLE001 - missing netdev => iface ""
-                netdevs = {}
-            try:
-                # Resolved once per session per sample (never per client): the
-                # DUT is the client's gateway, not the AP's BSSID MAC.
-                vif_bindings = manager.get_vif_bindings() or {}
-            except Exception:  # noqa: BLE001 - missing bindings => no DUT target
-                vif_bindings = {}
-        wired_bindings: dict = {}
-        wired_manager = getattr(session, "wired_manager", None)
-        if wired_manager is not None:
-            try:
-                wired_bindings = wired_manager.get_client_bindings() or {}
-            except Exception:  # noqa: BLE001 - missing bindings => host fallback
-                wired_bindings = {}
         try:
             vif_statuses = list(session.cached_vif_statuses() or [])
         except Exception:  # noqa: BLE001
@@ -816,6 +922,32 @@ class MonitorSampler(threading.Thread):
             wired_statuses = list(session.cached_wired_statuses() or [])
         except Exception:  # noqa: BLE001
             wired_statuses = []
+        if not vif_statuses and not wired_statuses:
+            return []  # nothing to record: skip every ubus/SSH metadata call
+        targets = self.targets
+        netdevs: dict = {}
+        vif_bindings: dict = {}
+        manager = getattr(session, "manager", None)
+        if manager is not None and vif_statuses:
+            try:
+                netdevs = manager.get_vif_netdevs() or {}
+            except Exception:  # noqa: BLE001 - missing netdev => iface ""
+                netdevs = {}
+            if not targets.dut:
+                try:
+                    # Resolved once per session per sample (never per client):
+                    # the DUT is the client's gateway, not the AP's BSSID MAC.
+                    # With an explicit DUT override no binding lookup is needed.
+                    vif_bindings = manager.get_vif_bindings() or {}
+                except Exception:  # noqa: BLE001 - missing bindings => no DUT target
+                    vif_bindings = {}
+        wired_bindings: dict = {}
+        wired_manager = getattr(session, "wired_manager", None)
+        if wired_manager is not None and wired_statuses and not targets.dut:
+            try:
+                wired_bindings = wired_manager.get_client_bindings() or {}
+            except Exception:  # noqa: BLE001 - missing bindings => host fallback
+                wired_bindings = {}
 
         def gateway_of(bindings: dict, index: int) -> str:
             binding = bindings.get(index)
@@ -825,7 +957,6 @@ class MonitorSampler(threading.Thread):
                 return ""
             return str(binding.get("gateway", "") or "").strip()
 
-        targets = self.targets
         entries: list[dict] = []
         for status in vif_statuses:
             index = _as_int(status.get("index"))

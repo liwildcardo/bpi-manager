@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import threading
 import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -747,3 +749,138 @@ def test_apply_lan_ip_refused_while_wireless_sim_running(monkeypatch):
     start_sim(s, "wireless")
     with pytest.raises(session_mod.SessionError, match="Stop capture"):
         s.apply_lan_ip("10.9.9.9")
+
+
+# ---------------------------------------------------------------------------
+# Round-2 review fixes: M6 poll interval, M7 capture snapshot, M8 stale wired
+# tick, M14 capture-stats channel/bandwidth
+# ---------------------------------------------------------------------------
+
+
+def test_poll_interval_clamps_non_finite_and_huge_values(monkeypatch):
+    """M6: inf / nan / 1e309 can never poison state serialization or Event.wait."""
+    import json
+
+    s = make_session(monkeypatch)
+    for bad in (float("inf"), 1e309, float("-inf"), float("nan")):
+        s.set_poll_interval("vif", bad)
+        s.set_poll_interval("wired", bad)
+        snap = s.state_snapshot()
+        assert snap["poll"]["vif_interval"] in (
+            session_mod.MIN_POLL_INTERVAL_S,
+            session_mod.MAX_POLL_INTERVAL_S,
+        )
+        assert snap["poll"]["wired_interval"] in (
+            session_mod.MIN_POLL_INTERVAL_S,
+            session_mod.MAX_POLL_INTERVAL_S,
+        )
+        json.dumps(snap, allow_nan=False)  # must be strict JSON
+
+    s.set_poll_interval("vif", 1e309)
+    assert s.vif_interval_s == session_mod.MAX_POLL_INTERVAL_S
+    s.set_poll_interval("vif", 0.001)
+    assert s.vif_interval_s == session_mod.MIN_POLL_INTERVAL_S
+    s.set_poll_interval("vif", 3)
+    assert s.vif_interval_s == 3.0
+
+    vif_poller = session_mod._VifPoller(s, [0])
+    vif_poller.set_interval(float("inf"))
+    assert vif_poller.interval_s == session_mod.MAX_POLL_INTERVAL_S
+    wired_poller = session_mod._WiredPoller(s)
+    wired_poller.set_interval(float("inf"))
+    assert wired_poller.interval_s == session_mod.MAX_POLL_INTERVAL_S
+    vif_poller.set_interval(float("nan"))
+    assert vif_poller.interval_s == session_mod.MIN_POLL_INTERVAL_S
+
+
+def test_capture_statuses_survives_concurrent_done_pop(monkeypatch):
+    """M7: capture_statuses iterates a snapshot, not the live captures dict."""
+    s = make_session(monkeypatch)
+    popped = {"done": False}
+
+    class PoppingRun:
+        channel = 1
+        bandwidth = "HT20"
+        ui_packets = 0
+        ui_bytes = 0
+
+        @property
+        def ui_state(self) -> str:
+            if not popped["done"]:
+                popped["done"] = True
+                # Simulates a capture thread finishing (pop in _on_capture_done)
+                # while the status list is being built.
+                s.captures.pop("mon1", None)
+            return "capturing"
+
+    s.captures["mon0"] = PoppingRun()
+    s.captures["mon1"] = SimpleNamespace(
+        channel=6, bandwidth="HT20", ui_state="capturing", ui_packets=0, ui_bytes=0
+    )
+    statuses = s.capture_statuses()
+    assert {row["iface"] for row in statuses} == {"mon0", "mon1"}
+    assert statuses[1]["channel"] == 6
+
+
+def test_wired_poller_tick_started_before_disconnect_does_not_republish(monkeypatch):
+    """M8: a wired tick in flight during disconnect() must not resurrect rows."""
+    s = make_connected(monkeypatch)
+    seen: list[dict] = []
+    original_publish = s.events.publish
+
+    def recording(event: dict) -> None:
+        seen.append(event)
+        original_publish(event)
+
+    monkeypatch.setattr(s.events, "publish", recording)
+    started = threading.Event()
+    release = threading.Event()
+
+    class SlowWired(FakeWiredManager):
+        def get_client_statuses(self):
+            started.set()
+            assert release.wait(2.0)
+            return [{"index": 0, "state": "online", "ip_address": "10.0.1.2"}]
+
+    manager = SlowWired()
+    s.wired_manager = manager
+    poller = session_mod._WiredPoller(s)
+    poller.set_interval(5.0)
+    s._wired_poller = poller
+    poller.start()
+    assert started.wait(2.0), "wired poller never entered get_client_statuses"
+    threading.Timer(0.05, release.set).start()
+    s.disconnect()
+    poller.join(timeout=2.0)
+
+    assert not poller.is_alive()
+    assert s.wired_manager is None
+    # disconnect() publishes the cleared view; the stale tick never republishes.
+    wired_events = [e for e in seen if e.get("type") == "wired"]
+    assert wired_events and wired_events[-1]["items"] == []
+    assert [e for e in wired_events if e["items"]] == []
+    assert s.cached_wired_statuses() == []
+
+
+def test_capture_stats_event_carries_channel_and_bandwidth(monkeypatch):
+    """M14: a stats frame that beats GET /capture/status includes capture params."""
+    s = make_connected(monkeypatch)
+    seen: list[dict] = []
+    original_publish = s.events.publish
+
+    def recording(event: dict) -> None:
+        seen.append(event)
+        original_publish(event)
+
+    monkeypatch.setattr(s.events, "publish", recording)
+    s.captures["mon0"] = SimpleNamespace(
+        channel=36, bandwidth="HT40", ui_state="capturing", ui_packets=0, ui_bytes=0
+    )
+    s._on_capture_stats("mon0", "capturing", 9, 1800)
+    event = [e for e in seen if e.get("type") == "capture-stats"][-1]
+    assert event["iface"] == "mon0"
+    assert event["channel"] == 36 and event["bandwidth"] == "HT40"
+    assert event["packets"] == 9 and event["size_bytes"] == 1800
+    assert event["device_id"] == s.device_id
+    run = s.captures["mon0"]
+    assert run.ui_state == "capturing" and run.ui_packets == 9 and run.ui_bytes == 1800

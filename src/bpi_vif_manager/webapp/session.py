@@ -8,6 +8,7 @@ tool. Device access uses the shared Qt-free core modules unchanged.
 from __future__ import annotations
 
 import ipaddress
+import math
 import threading
 import time
 from pathlib import Path
@@ -40,6 +41,26 @@ class SessionError(UserError):
         self.code = code
 
 
+MIN_POLL_INTERVAL_S = 1.0
+MAX_POLL_INTERVAL_S = 3600.0
+
+
+def _coerce_poll_interval(seconds: float) -> float:
+    """Clamp a client-supplied poll interval to a finite, waitable range.
+
+    ``1e309`` parses to ``inf``: storing that in the session state poisons
+    JSON serialisation and makes ``Event.wait(inf)`` raise ``OverflowError``
+    in the poller thread. Non-finite / out-of-range input is clamped instead.
+    """
+    try:
+        value = float(seconds)
+    except (TypeError, ValueError):
+        return MIN_POLL_INTERVAL_S
+    if not math.isfinite(value):
+        return MAX_POLL_INTERVAL_S if value > 0 else MIN_POLL_INTERVAL_S
+    return min(max(MIN_POLL_INTERVAL_S, value), MAX_POLL_INTERVAL_S)
+
+
 def capture_filename(device_id: str, band: str, ts: str) -> str:
     """Build a device-tagged capture filename.
 
@@ -61,7 +82,7 @@ class _VifPoller(threading.Thread):
         self._wake = threading.Event()
 
     def set_interval(self, seconds: float) -> None:
-        self.interval_s = max(1.0, float(seconds))
+        self.interval_s = _coerce_poll_interval(seconds)
 
     def wake(self) -> None:
         self._wake.set()
@@ -90,7 +111,7 @@ class _WiredPoller(threading.Thread):
         self._wake = threading.Event()
 
     def set_interval(self, seconds: float) -> None:
-        self.interval_s = max(1.0, float(seconds))
+        self.interval_s = _coerce_poll_interval(seconds)
 
     def wake(self) -> None:
         self._wake.set()
@@ -107,7 +128,14 @@ class _WiredPoller(threading.Thread):
                     statuses = manager.get_client_statuses()
                 except Exception:  # noqa: BLE001
                     statuses = None  # transient read failure: no update this cycle
-                if statuses is not None:
+                # The tick may have started before disconnect() cleared the
+                # manager and published []; never let that late read resurrect
+                # wired rows on a disconnected device (nor publish after stop).
+                if (
+                    statuses is not None
+                    and self._running
+                    and self._session.wired_manager is manager
+                ):
                     self._session.publish_wired_statuses(statuses)
             self._wake.wait(self.interval_s)
 
@@ -149,6 +177,9 @@ class DeviceSession:
         self._wired_statuses: list[dict] = []
         self._shutdown_done = False
         self._ever_connected = False
+        # Bumped by every disconnect(): an in-flight connect/_on_connected that
+        # captured an older value must not attach a late zombie session.
+        self._disconnect_generation = 0
 
     # ------------------------------------------------------------------
     # Helpers
@@ -295,7 +326,7 @@ class DeviceSession:
             self._wired_poller = None
 
     def set_poll_interval(self, target: str, seconds: float) -> None:
-        value = max(1.0, float(seconds))
+        value = _coerce_poll_interval(seconds)
         if target == "vif":
             self.vif_interval_s = value
             if self._poller:
@@ -393,6 +424,8 @@ class DeviceSession:
         )
 
     def _job_connect(self, job: Job, host: str, username: str, password: str) -> dict:
+        with self._lock:
+            generation = self._disconnect_generation
         if job.cancelled:
             raise JobCancelledError()
         self.log("INFO", "connecting_to", host=host)
@@ -412,7 +445,16 @@ class DeviceSession:
         # flight must not let the late success attach a live session.
         if job.cancelled:
             raise JobCancelledError()
-        self._on_connected(wm, radios, host, username, password)
+        self._on_connected(wm, radios, host, username, password, generation=generation)
+        if job.cancelled:
+            # If the attach happened to win the race just before the cancel,
+            # finish the teardown here; never disconnect a newer connect's
+            # manager that may have replaced ours in the meantime.
+            with self._lock:
+                ours = self.manager is wm
+            if ours:
+                self.disconnect()
+            raise JobCancelledError()
         return {"radios": len(radios)}
 
     def _on_connected(
@@ -422,13 +464,34 @@ class DeviceSession:
         host: str,
         username: str,
         password: str,
+        *,
+        generation: int | None = None,
     ) -> None:
+        """Attach a freshly logged-in manager and start its workers.
+
+        ``generation`` is the disconnect generation captured when the connect
+        job started. The discovery / fan / policy-route work below blocks for
+        seconds, and a manual disconnect (or a lifeline drop) may run in that
+        window. Every attach stage re-checks the generation so a late success
+        cannot re-create ``wired_manager`` / ``simulations`` / pollers after
+        ``disconnect()`` already cleared them. Direct callers (LAN-IP success,
+        tests) omit it and keep the old unconditional attach semantics.
+        """
+        def stale() -> bool:
+            return generation is not None and self._disconnect_generation != generation
+
+        if stale():
+            return
         # This flow also runs on LAN-IP-change success: a simulation started
         # against the old address must be stopped before its session object
         # is replaced, or its poll thread + device downloads become
         # unstoppable and it keeps publishing phantom progress.
         self._stop_all_simulations()
+        if stale():
+            return
         with self._lock:
+            if stale():
+                return
             self.manager = manager
             self._ever_connected = True
             self.radios = radios
@@ -444,6 +507,8 @@ class DeviceSession:
                 self.log("INFO", "fan_mode_set", mode="auto")
             else:
                 self.log("ERROR", "fan_mode_failed")
+        if stale():
+            return
 
         # Discover residual VIFs from previous sessions
         existing = manager.discover_existing_vifs()
@@ -459,57 +524,72 @@ class DeviceSession:
         else:
             self.vif_indices = {}
             self.next_vif_index = 0
+        if stale():
+            return
 
         # Virtual wired clients: discover residuals and self-heal the wan
         # suppression only when no residual wcl_* clients remain.
-        self.wired_manager = WiredManager(manager.client)
+        wired_manager = WiredManager(manager.client)
         existing_wired: dict = {}
         wired_statuses: list = []
         try:
-            existing_wired = self.wired_manager.discover_existing()
+            existing_wired = wired_manager.discover_existing()
             if not existing_wired:
-                self.wired_manager.restore_wan_if_ours()
+                wired_manager.restore_wan_if_ours()
             else:
-                wired_statuses = self.wired_manager.get_client_statuses()
+                wired_statuses = wired_manager.get_client_statuses()
                 try:
-                    self.wired_manager.ensure_policy_routes()
+                    wired_manager.ensure_policy_routes()
                 except Exception as e:  # noqa: BLE001 - self-heal must not fail the connect
                     self.log("WARN", "policy_route_failed", error=e)
         except Exception:  # noqa: BLE001
             self.log("WARN", "wired_probe_failed")
             existing_wired, wired_statuses = {}, []
+        if stale():
+            return
         if existing_wired:
-            self.publish_wired_statuses(wired_statuses)
-            self._start_wired_polling()
+            with self._lock:
+                if stale():
+                    return
+                self.wired_manager = wired_manager
+                self.publish_wired_statuses(wired_statuses)
+                self._start_wired_polling()
         else:
-            self.publish_wired_statuses([])
+            with self._lock:
+                if stale():
+                    return
+                self.wired_manager = wired_manager
+                self.publish_wired_statuses([])
 
         # Independent sessions per client type (spec §5.1): separate /tmp
         # state and PID files, queues and concurrency caps — never shared.
-        self.simulations = {
-            "wired": SimulationSession(
-                self.host,
-                self.username,
-                self.events,
-                log=self.log,
-                status_path="/tmp/bpi-sim-wired-status",
-                pid_path="/tmp/bpi-sim-wired-pids",
-                client_type="wired",
-                device_id=self.device_id,
-            ),
-            "wireless": SimulationSession(
-                self.host,
-                self.username,
-                self.events,
-                log=self.log,
-                status_path="/tmp/bpi-sim-wireless-status",
-                pid_path="/tmp/bpi-sim-wireless-pids",
-                client_type="wireless",
-                device_id=self.device_id,
-            ),
-        }
-        self._start_polling()
-        self.publish_state()
+        with self._lock:
+            if stale():
+                return
+            self.simulations = {
+                "wired": SimulationSession(
+                    self.host,
+                    self.username,
+                    self.events,
+                    log=self.log,
+                    status_path="/tmp/bpi-sim-wired-status",
+                    pid_path="/tmp/bpi-sim-wired-pids",
+                    client_type="wired",
+                    device_id=self.device_id,
+                ),
+                "wireless": SimulationSession(
+                    self.host,
+                    self.username,
+                    self.events,
+                    log=self.log,
+                    status_path="/tmp/bpi-sim-wireless-status",
+                    pid_path="/tmp/bpi-sim-wireless-pids",
+                    client_type="wireless",
+                    device_id=self.device_id,
+                ),
+            }
+            self._start_polling()
+            self.publish_state()
 
     def disconnect(self) -> None:
         """Desktop _on_disconnect: drop the session view, keep device state.
@@ -518,6 +598,11 @@ class DeviceSession:
         so a running simulation is stopped here (its downloads cannot outlive
         the connection that drives them).
         """
+        # Invalidate any in-flight _on_connected before the first blocking
+        # teardown step, so a late attach cannot interleave with (or survive)
+        # the clears below.
+        with self._lock:
+            self._disconnect_generation += 1
         self._stop_all_simulations()
         self.simulations.clear()
         self._stop_polling()
@@ -1174,7 +1259,9 @@ class DeviceSession:
 
     def capture_statuses(self) -> list[dict]:
         out = []
-        for iface, run in self.captures.items():
+        # Capture threads pop from ``self.captures`` in _on_capture_done; a
+        # snapshot avoids "dictionary changed size during iteration".
+        for iface, run in list(self.captures.items()):
             out.append(
                 {
                     "iface": iface,
@@ -1250,6 +1337,11 @@ class DeviceSession:
                 "state": state,
                 "packets": packets,
                 "size_bytes": size_bytes,
+                # Carry the capture parameters too: a stats frame can beat the
+                # GET /capture/status response, and the UI should not flip the
+                # row's channel/bandwidth back to 0/"" from this event.
+                "channel": getattr(run, "channel", 0) if run is not None else 0,
+                "bandwidth": getattr(run, "bandwidth", "") if run is not None else "",
                 "device_id": self.device_id,
             }
         )
@@ -1304,6 +1396,14 @@ class DeviceSession:
         :class:`SessionError` (``not_connected`` / ``cleanup_failed`` /
         ``cleanup_skipped_lan_change``) so removal keeps the inventory record.
         """
+        # Snapshot the live objects before any blocking cleanup call: a
+        # concurrent disconnect() (e.g. during removal or exit) must not make
+        # a later decision see manager/wired_manager/vif_indices as None and
+        # skip the required wired cleanup while the record is still deleted.
+        with self._lock:
+            manager = self.manager
+            wired_manager = self.wired_manager
+            vif_indices = {k: list(v) for k, v in self.vif_indices.items()}
         lan_change_in_flight = self._lan_ip_active
         if lan_change_in_flight and self._lan_ip_job is not None:
             self._lan_ip_job.cancel()
@@ -1320,18 +1420,17 @@ class DeviceSession:
                 pass
         self.captures.clear()
         self._stop_all_simulations()
-        manager = self.manager
         if for_removal and manager is None:
             raise SessionError(self.tr("not_connected"))
         # Cleanup covers both kinds of residuals: wireless VIFs and wired
         # clients. A failing wired probe must never abort shutdown.
         try:
-            wired_residuals = bool(self.wired_manager and self.wired_manager.discover_existing())
-            marker_present = bool(self.wired_manager and self.wired_manager.has_wan_marker())
+            wired_residuals = bool(wired_manager and wired_manager.discover_existing())
+            marker_present = bool(wired_manager and wired_manager.has_wan_marker())
         except Exception:  # noqa: BLE001
             wired_residuals = False
             marker_present = False
-        needs_cleanup = bool(manager and self.vif_indices) or wired_residuals or marker_present
+        needs_cleanup = bool(manager and vif_indices) or wired_residuals or marker_present
         if needs_cleanup and not lan_change_in_flight:
             self.log("INFO", "cleanup_vifs")
             if manager:
@@ -1340,9 +1439,9 @@ class DeviceSession:
                 except Exception as e:  # noqa: BLE001 - exit swallows, removal reports
                     if for_removal:
                         raise SessionError(self.tr("cleanup_failed", error=e)) from e
-            if self.wired_manager is not None:
+            if wired_manager is not None:
                 try:
-                    self.wired_manager.cleanup_all()
+                    wired_manager.cleanup_all()
                 except Exception as e:  # noqa: BLE001 - exit swallows, removal reports
                     if for_removal:
                         raise SessionError(self.tr("cleanup_failed", error=e)) from e

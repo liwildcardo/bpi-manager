@@ -17,6 +17,11 @@ from typing import Any
 
 from bpi_vif_manager.webapp.events import EventBus
 
+# Terminal jobs are kept for history / late status polls, but bounded: a
+# long-running app must not grow the registry without limit. Queued/running
+# jobs are never evicted.
+MAX_TERMINAL_JOBS = 500
+
 
 class JobCancelledError(Exception):
     """Raised inside a job fn when cooperative cancellation was requested."""
@@ -93,6 +98,19 @@ class JobManager:
             if not isinstance(e, UserError):
                 traceback.print_exc()
         self._emit(job)
+        self._prune_terminal()
+
+    def _prune_terminal(self) -> None:
+        """Drop the oldest terminal jobs once more than MAX_TERMINAL_JOBS exist."""
+        with self._lock:
+            terminal = [
+                job_id
+                for job_id, job in self._jobs.items()
+                if job.state not in ("queued", "running")
+            ]
+            overflow = len(terminal) - MAX_TERMINAL_JOBS
+            for job_id in terminal[: max(0, overflow)]:
+                del self._jobs[job_id]
 
     def _emit(self, job: Job) -> None:
         self._events.publish(

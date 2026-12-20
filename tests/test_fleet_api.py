@@ -11,11 +11,13 @@ from __future__ import annotations
 import json
 import subprocess as sp
 import time
+from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
 
 import bpi_vif_manager.webapp.fleet as fleet_mod
+from bpi_vif_manager.webapp import device_api as device_api_mod
 from bpi_vif_manager.webapp import i18n
 from bpi_vif_manager.webapp import session as session_mod
 from bpi_vif_manager.webapp.app import create_app
@@ -448,6 +450,66 @@ def test_upload_job_carries_device_id(api, monkeypatch):
     assert job["state"] == "done", job
     assert job["kind"] == "install_packages"
     assert job["device_id"] == api.device_id
+
+
+def test_upload_duplicate_basenames_keep_both_files_and_clean_tempdir(api, monkeypatch):
+    """M13: same-named uploads are disambiguated, not overwritten; tmpdir is removed."""
+    from bpi_vif_manager.webapp import ops as ops_mod
+
+    fake_cp = lambda *a, **k: sp.CompletedProcess(  # noqa: E731
+        args="", returncode=0, stdout="", stderr=""
+    )
+    seen: list[tuple[str, str, bytes]] = []
+
+    def fake_upload(host, username, src, dst):
+        seen.append((src, dst, Path(src).read_bytes()))
+        return fake_cp()
+
+    monkeypatch.setattr(ops_mod, "upload_file", fake_upload)
+    monkeypatch.setattr(ops_mod, "ssh_exec", fake_cp)
+    connect(api)
+    body = api.client.post(
+        f"{api.base}/system/packages",
+        files=[
+            ("files", ("libpcap.apk", b"\x00one", "application/octet-stream")),
+            ("files", ("libpcap.apk", b"\x00two", "application/octet-stream")),
+        ],
+    ).json()
+    assert body["ok"] is True, body
+    assert body["data"]["files"] == ["libpcap.apk", "libpcap-2.apk"]
+    job = wait_job(api.client, body["data"]["job_id"])
+    assert job["state"] == "done", job
+    assert [Path(src).name for src, _, _ in seen] == ["libpcap.apk", "libpcap-2.apk"]
+    assert [dst for _, dst, _ in seen] == ["/tmp/libpcap.apk", "/tmp/libpcap-2.apk"]
+    # Both files existed with their own content when the job read them.
+    assert [data for _, _, data in seen] == [b"\x00one", b"\x00two"]
+    tmpdir = Path(seen[0][0]).parent
+    assert not tmpdir.exists()  # cleaned in the job's finally
+
+
+def test_upload_failure_before_job_submit_removes_tempdir(api, monkeypatch, tmp_path):
+    """M13: a write error before job submit must not leak the upload temp dir."""
+    made: list[Path] = []
+
+    def fake_mkdtemp(prefix="tmp"):
+        path = tmp_path / f"{prefix}{len(made)}"
+        path.mkdir()
+        made.append(path)
+        return str(path)
+
+    def boom(src, dst):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(device_api_mod.tempfile, "mkdtemp", fake_mkdtemp)
+    monkeypatch.setattr(device_api_mod.shutil, "copyfileobj", boom)
+    body = api.client.post(
+        f"{api.base}/system/packages",
+        files=[("files", ("libpcap.apk", b"\x00one", "application/octet-stream"))],
+    ).json()
+    assert body["ok"] is False
+    assert "disk full" in body["error"]["message"]
+    assert len(made) == 1 and not made[0].exists()
+    assert api.fleet.jobs.active_jobs() == []
 
 
 # ---------------------------------------------------------------------------

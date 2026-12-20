@@ -232,11 +232,21 @@ class FleetManager:
         with ThreadPoolExecutor(max_workers=PROBE_MAX_WORKERS) as pool:
             results = list(pool.map(check, records))
         now = self._clock()
+        changed = False
         with self._lock:
             for device_id, ok in results:
+                previous = self._online_cache.get(device_id)
+                previous_ok = bool(previous[1]) if previous is not None else False
                 self._online_cache[device_id] = (now, ok)
                 if ok:
                     self._ever_online.add(device_id)
+                if previous_ok != ok:
+                    changed = True
+        if changed:
+            # Liveness is part of the fleet snapshot the frontend holds. Publish
+            # a fleet refresh whenever a flag flips so clients reconcile online
+            # state without waiting for an unrelated inventory mutation.
+            self.events.publish({"type": "fleet"})
 
     # ------------------------------------------------------------------
     # Snapshot / scope / language
@@ -371,6 +381,12 @@ class FleetManager:
         """
         self.get(device_id)
         with self._lock:
+            if device_id in self._removing:
+                # A removal owns the session and is about to clean it up: a
+                # concurrent disconnect would clear the managers mid-cleanup.
+                raise FleetError(
+                    i18n.tr("device_removal_in_progress", self.language, id=device_id)
+                )
             session = self._sessions.get(device_id)
             self._manual_off.add(device_id)
             if session is not None and session.manager is not None:
@@ -407,10 +423,18 @@ class FleetManager:
     def remove_device(self, device_id: str) -> Job:
         """Clean the device first, then delete its record (cleanup failure keeps it)."""
         self.get(device_id)
+        with self._lock:
+            if device_id in self._removing:
+                # Reject a concurrent duplicate remove synchronously: one
+                # removal at a time owns the cleanup/delete sequence.
+                raise FleetError(
+                    i18n.tr("device_removal_in_progress", self.language, id=device_id)
+                )
+            # Mark synchronously (before the job thread starts) so a connect,
+            # disconnect or second remove arriving immediately already sees it.
+            self._removing.add(device_id)
 
         def _run(_job: Job) -> dict:
-            with self._lock:
-                self._removing.add(device_id)  # lifeline must not start new connects
             try:
                 # A manual/lifeline connect may still be in flight. Wait for it
                 # to settle (bounded) before deciding: a late success would
@@ -445,7 +469,12 @@ class FleetManager:
                 with self._lock:
                     self._removing.discard(device_id)
 
-        return self.jobs.submit("remove_device", _run, device_id=device_id)
+        try:
+            return self.jobs.submit("remove_device", _run, device_id=device_id)
+        except Exception:
+            with self._lock:
+                self._removing.discard(device_id)
+            raise
 
     # ------------------------------------------------------------------
     # Bounded fan-out
@@ -480,6 +509,7 @@ class FleetManager:
                         "state": "error",
                         "result": None,
                         "error": str(e) or e.__class__.__name__,
+                        "code": getattr(e, "code", None),
                         "started_at": started_at,
                     }
                 return device_id, {

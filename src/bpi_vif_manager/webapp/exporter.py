@@ -17,12 +17,19 @@ Formats
   already contains ``device_name`` once), one row per sample point.
 * ``summary_csv``: one row per ``(device_id, client_type, index)`` with
   ``samples``, ``avg_rx_bps``, ``avg_tx_bps``, ``avg_rssi``,
-  ``disconnect_count`` and ``wan_ok_rate``. Averages skip missing readings
+  ``disconnect_count`` and ``wan_ok_rate``. Rows from a >7-day export mix 5 s
+  raw samples with 60 s rollup rows; each row carries its bucket width as
+  ``_bucket_s`` and is weighted in 5 s sample equivalents (raw weight 1,
+  rollup weight 12). ``samples`` and ``disconnect_count`` are time-weighted
+  counts; averages and ``wan_ok_rate`` are time-weighted too, so one old
+  minute counts as 12 samples and not as one. Averages skip missing readings
   (``None``) instead of treating them as zero and are rounded to 2 decimals;
-  ``disconnect_count`` counts samples whose cached client state is
-  ``"disconnect"``; ``wan_ok_rate`` is the fraction of samples with a WAN ping
-  reading (``ping_wan_loss is not None``) whose loss is below 1.0, rounded to
-  4 decimals. A metric with no underlying reading is written as an empty cell.
+  ``disconnect_count`` counts 5 s-equivalents whose cached client state is
+  ``"disconnect"``; ``wan_ok_rate`` is the time-weighted fraction of samples
+  with a WAN ping reading (``ping_wan_loss is not None``) whose loss is below
+  1.0, rounded to 4 decimals. A metric with no underlying reading is written
+  as an empty cell. Rows built directly (no ``_bucket_s``) count as one 5 s
+  sample each.
 * ``events_csv``: ``ts, device_id, level, text``. ``ts`` is rendered as an
   ISO-ish local timestamp (``YYYY-MM-DD HH:MM:SS``) from the event's epoch
   seconds; a non-numeric ``ts`` is passed through unchanged. Callers filter
@@ -45,7 +52,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, TextIO
 
-from bpi_vif_manager.webapp.monitor import SAMPLE_COLUMNS
+from bpi_vif_manager.webapp.monitor import DEFAULT_BUCKET_S, SAMPLE_COLUMNS
 
 # One row per (device_id, client_type, index) grouping of the exported samples.
 SUMMARY_COLUMNS = (
@@ -155,12 +162,28 @@ def _is_disconnect(row: dict) -> bool:
     return str(row.get("state") or "").strip().lower() == "disconnect"
 
 
+def _row_weight(row: dict) -> float:
+    """Time weight of an exported row in 5 s sample equivalents.
+
+    ``_iter_export_rows`` tags raw rows with ``_bucket_s = 5`` (weight 1) and
+    60 s rollup rows with ``_bucket_s = 60`` (weight 12). A row without the
+    tag (direct builder callers / old fixtures) counts as one 5 s sample.
+    """
+    bucket = _finite_number(row.get("_bucket_s"))
+    if bucket is None or bucket <= 0:
+        return 1.0
+    return bucket / DEFAULT_BUCKET_S
+
+
 class SummaryAccumulator:
     """Streaming per-client summary: only running aggregates are retained.
 
     ``add(row)`` folds one exported sample into its
     ``(device_id, client_type, index)`` group and ``csv()`` renders the same
-    CSV as ``summary_csv(rows)`` without keeping the rows themselves.
+    CSV as ``summary_csv(rows)`` without keeping the rows themselves. Running
+    sums and counts are weighted by the row's bucket width (see
+    :func:`_row_weight`), so mixing 60 s rollups with 5 s raw rows stays
+    proportional to elapsed time instead of biasing averages 12:1.
     """
 
     def __init__(self) -> None:
@@ -185,34 +208,35 @@ class SummaryAccumulator:
                 "wan_ok": 0,
             }
             self._groups[key] = group
-        group["samples"] += 1
+        weight = _row_weight(row)
+        group["samples"] = float(group["samples"]) + weight
         for column, prefix in (("rx_bps", "rx"), ("tx_bps", "tx"), ("rssi", "rssi")):
             number = _finite_number(row.get(column))
             if number is not None:
-                group[f"{prefix}_sum"] = float(group[f"{prefix}_sum"]) + number
-                group[f"{prefix}_count"] = int(group[f"{prefix}_count"]) + 1
+                group[f"{prefix}_sum"] = float(group[f"{prefix}_sum"]) + number * weight
+                group[f"{prefix}_count"] = float(group[f"{prefix}_count"]) + weight
         if _is_disconnect(row):
-            group["disconnect_count"] = int(group["disconnect_count"]) + 1
+            group["disconnect_count"] = float(group["disconnect_count"]) + weight
         loss = _finite_number(row.get("ping_wan_loss"))
         if loss is not None:
-            group["wan_attempts"] = int(group["wan_attempts"]) + 1
+            group["wan_attempts"] = float(group["wan_attempts"]) + weight
             if loss < 1.0:
-                group["wan_ok"] = int(group["wan_ok"]) + 1
+                group["wan_ok"] = float(group["wan_ok"]) + weight
 
     def rows(self) -> list[list[Any]]:
         out: list[list[Any]] = []
         for key in sorted(self._groups, key=_group_sort_key):
             group = self._groups[key]
-            rx_count = int(group["rx_count"])
-            tx_count = int(group["tx_count"])
-            rssi_count = int(group["rssi_count"])
-            attempts = int(group["wan_attempts"])
+            rx_count = float(group["rx_count"])
+            tx_count = float(group["tx_count"])
+            rssi_count = float(group["rssi_count"])
+            attempts = float(group["wan_attempts"])
             out.append(
                 [
                     key[0],
                     key[1],
                     key[2],
-                    int(group["samples"]),
+                    int(round(float(group["samples"]))),
                     _rounded(
                         float(group["rx_sum"]) / rx_count if rx_count else None, 2
                     ),
@@ -222,8 +246,8 @@ class SummaryAccumulator:
                     _rounded(
                         float(group["rssi_sum"]) / rssi_count if rssi_count else None, 2
                     ),
-                    int(group["disconnect_count"]),
-                    round(int(group["wan_ok"]) / attempts, 4) if attempts else "",
+                    int(round(float(group["disconnect_count"]))),
+                    round(float(group["wan_ok"]) / attempts, 4) if attempts else "",
                 ]
             )
         return out
@@ -358,6 +382,14 @@ def export_summary(detail_path: Path | str, content: str) -> Path:
     detail = Path(detail_path)
     path = detail.with_name(f"{detail.stem}.summary.csv")
     path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("w", encoding="utf-8-sig", newline="") as handle:
-        handle.write(content)
+    try:
+        with path.open("w", encoding="utf-8-sig", newline="") as handle:
+            handle.write(content)
+    except Exception:
+        # Never leave a half-written summary next to a complete detail CSV.
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
     return path

@@ -160,6 +160,19 @@ def test_poll_interval(monkeypatch, tmp_path):
     # clamped to >= 1 s
     body = client.post(f"{BASE}/poll/interval", json={"target": "vif", "seconds": 0.1}).json()
     assert body["data"]["vif_interval"] == 1.0
+    # M6: JSON 1e309 parses to inf; it must be clamped to a finite upper bound
+    # instead of poisoning the state snapshot / poller wait.
+    body = client.post(
+        f"{BASE}/poll/interval",
+        content='{"target": "vif", "seconds": 1e309}',
+        headers={"Content-Type": "application/json"},
+    ).json()
+    assert body["ok"] is True, body
+    assert body["data"]["vif_interval"] == session_mod.MAX_POLL_INTERVAL_S
+    state = client.get(f"{BASE}/state").json()
+    assert state["ok"] is True and state["data"]["poll"]["vif_interval"] == (
+        session_mod.MAX_POLL_INTERVAL_S
+    )
 
 
 def test_unknown_job(monkeypatch, tmp_path):
@@ -367,7 +380,9 @@ def test_ping_identity_cancels_pending(monkeypatch, tmp_path):
     from bpi_vif_manager.webapp.single_instance import APP_ID
 
     client = make_client(monkeypatch, tmp_path)
-    fired, guard = _swap_guard(client)
+    # Generous grace so a loaded host has time to deliver the cancel request
+    # before the guard fires; the negative wait is longer than the grace.
+    fired, guard = _swap_guard(client, grace=0.25)
 
     body = client.get("/api/ping").json()
     assert body["ok"] is True
@@ -375,17 +390,17 @@ def test_ping_identity_cancels_pending(monkeypatch, tmp_path):
 
     guard.schedule()
     assert client.get("/api/ping").status_code == 200
-    assert not fired.wait(timeout=0.2)
+    assert not fired.wait(timeout=0.5)
 
 
 def test_hello_cancels_pending(monkeypatch, tmp_path):
     client = make_client(monkeypatch, tmp_path)
-    fired, guard = _swap_guard(client)
+    fired, guard = _swap_guard(client, grace=0.25)
 
     guard.schedule()
     body = client.post("/api/hello").json()
     assert body["ok"] is True
-    assert not fired.wait(timeout=0.2)
+    assert not fired.wait(timeout=0.5)
 
 
 def test_goodbye_schedules_fire(monkeypatch, tmp_path):

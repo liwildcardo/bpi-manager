@@ -358,6 +358,73 @@ def test_summary_groups_by_device_and_client():
     assert _parse_csv(empty) == []
 
 
+def test_summary_weights_rollup_rows_by_time():
+    """B4: 60 s rollup rows count as twelve 5 s samples in every summary metric."""
+    rows = [
+        # index 0: old minute at 50 Mbps + one recent 5 s sample at 100 Mbps.
+        _sample(
+            "dev-a",
+            60.0,
+            index=0,
+            rx_bps=50.0,
+            state="online",
+            ping_wan_loss=0.0,
+            _bucket_s=60.0,
+        ),
+        _sample(
+            "dev-a",
+            120.0,
+            index=0,
+            rx_bps=100.0,
+            state="disconnect",
+            ping_wan_loss=1.0,
+            _bucket_s=5.0,
+        ),
+        # index 1: an old disconnected minute (12 weight) + a recent online row.
+        _sample(
+            "dev-a",
+            60.0,
+            index=1,
+            iface="phy1-sta1",
+            rx_bps=0.0,
+            state="disconnect",
+            ping_wan_loss=None,
+            _bucket_s=60.0,
+        ),
+        _sample(
+            "dev-a",
+            120.0,
+            index=1,
+            iface="phy1-sta1",
+            rx_bps=10.0,
+            state="online",
+            ping_wan_loss=0.0,
+            _bucket_s=5.0,
+        ),
+    ]
+    parsed = _parse_csv(exporter.summary_csv(rows))
+    assert len(parsed) == 2
+    group0, group1 = parsed
+    assert group0["index"] == "0" and group1["index"] == "1"
+
+    # 12 five-second equivalents for the old minute + 1 for the recent sample.
+    assert group0["samples"] == "13"
+    assert float(group0["avg_rx_bps"]) == pytest.approx(round((12 * 50.0 + 100.0) / 13.0, 2))
+    assert group0["disconnect_count"] == "1"  # only the recent 5 s row
+    assert float(group0["wan_ok_rate"]) == pytest.approx(round(12.0 / 13.0, 4))
+
+    assert group1["samples"] == "13"
+    assert float(group1["avg_rx_bps"]) == pytest.approx(round(10.0 / 13.0, 2))
+    assert group1["disconnect_count"] == "12"  # the old minute weights 12
+    # Only the recent row has a WAN reading, so the weighted rate is 1/1.
+    assert float(group1["wan_ok_rate"]) == pytest.approx(1.0)
+
+    # Rows without a bucket tag (direct builder callers / old fixtures) still
+    # count as one 5 s sample each.
+    plain = _parse_csv(exporter.summary_csv([_sample("dev-a", 1.0, rx_bps=50.0)]))[0]
+    assert plain["samples"] == "1"
+
+
 def test_events_csv_formats_columns():
     ts = 1_700_000_000.0
     events = [
@@ -859,7 +926,8 @@ def test_events_export_survives_store_reopen(api, tmp_path):
         reopened.close()
 
 
-def test_export_events_uses_live_log_history(api):
+def test_export_events_reads_persisted_table_in_range(api):
+    """Events are exported from the persisted monitor table for the scope/range."""
     t0 = 1_700_000_600.0
     api.fleet.events.publish(_log(api.device_a, t0, "first", level="INFO"))
     api.fleet.events.publish(_log(api.device_b, t0 + 1.0, "second", level="WARN"))
@@ -1034,13 +1102,16 @@ def test_export_includes_rollup_older_than_raw_retention(api):
     # The recent part keeps raw 5 s resolution (not rounded to a minute bucket).
     assert float(recent_rows[0]["ts"]) == pytest.approx(recent_ts)
     assert float(recent_rows[0]["rx_bps"]) == pytest.approx(100.0)
-    # The summary covers both parts in the same pass.
+    # The summary covers both parts in the same pass, weighted by bucket width:
+    # the old minute is 12 five-second equivalents, the recent raw row is 1.
     summary = _parse_csv(
         Path(job["result"]["summary_path"]).read_text(encoding="utf-8-sig")
     )
     assert len(summary) == 1
-    assert summary[0]["samples"] == "2"
-    assert float(summary[0]["avg_rx_bps"]) == pytest.approx(75.0)
+    assert summary[0]["samples"] == "13"
+    assert float(summary[0]["avg_rx_bps"]) == pytest.approx(
+        round((12 * 50.0 + 100.0) / 13.0, 2)
+    )
     assert float(summary[0]["wan_ok_rate"]) == pytest.approx(1.0)
 
 
@@ -1085,6 +1156,21 @@ def test_export_streams_rows_in_chunks_and_accumulates_summary(api, monkeypatch)
     )
     assert summary[0]["samples"] == "11"
     assert float(summary[0]["avg_rx_bps"]) == pytest.approx(5.0)
+
+
+def test_export_summary_failure_removes_detail_csv(api, monkeypatch):
+    """M13: a throwing export_summary must not leave a detail CSV behind."""
+    t0 = time.time() - 60.0
+    api.monitor_store.insert([_sample(api.device_a, t0, rx_bps=10.0)])
+
+    def boom(detail_path, content):
+        raise OSError("disk full writing summary")
+
+    monkeypatch.setattr(exporter, "export_summary", boom)
+    job = _export(api, kind="samples", start=t0 - 10.0, end=t0 + 30.0)
+    assert job["state"] == "error"
+    assert "disk full writing summary" in job["error"]["message"]
+    assert list(api.export_dir.glob("fleet-samples-*.csv")) == []
 
 
 class _RecordingQueryStore:
@@ -1150,3 +1236,24 @@ def test_export_range_split_is_minute_aligned_without_boundary_overlap():
     store.iter_query = spy_iter  # type: ignore[method-assign]
     list(_iter_export_rows(store, ["dev-a"], 0.0, 65.0, "wired", now=now))
     assert filters == ["wired", "wired"]
+
+
+def test_export_rollup_start_floors_non_aligned_from_and_tags_bucket_width():
+    """M1/B4: a from inside a rollup bucket keeps that bucket; rows carry _bucket_s."""
+    # raw_floor = now - 7d = 130.0 → the boundary bucket is [120, 180).
+    now = 7 * 86400.0 + 130.0
+    rows = [_sample("dev-a", 0.0, rx_bps=10.0)]
+    store = _RecordingQueryStore(rows)
+
+    # from=50.0 is inside bucket [0, 60): the rollup row is stamped 0.0 and must
+    # not be dropped just because 0.0 < 50.0.
+    out = list(_iter_export_rows(store, ["dev-a"], 50.0, 65.0, "all", now=now))
+    assert store.calls == [(0.0, 65.0, 60.0)]
+    assert [row["ts"] for row in out] == [0.0]
+    assert out[0]["_bucket_s"] == monitor_module.ROLLUP_BUCKET_S
+
+    # Raw rows are tagged with the raw bucket width for time-weighted summaries.
+    raw_store = _RecordingQueryStore([_sample("dev-a", 140.0, rx_bps=20.0)])
+    raw_out = list(_iter_export_rows(raw_store, ["dev-a"], 140.0, 150.0, "all", now=now))
+    assert raw_store.calls == [(140.0, 150.0, 5.0)]
+    assert raw_out[0]["_bucket_s"] == monitor_module.DEFAULT_BUCKET_S

@@ -414,6 +414,43 @@ def test_monitor_samples_defaults_to_last_300_seconds(api):
     )
 
 
+@pytest.mark.parametrize(
+    "query",
+    [
+        "from=inf",
+        "from=-inf",
+        "from=nan",
+        "from=1e309",
+        "to=inf",
+        "to=nan",
+        "bucket=inf",
+        "bucket=nan",
+        "bucket=1e309",
+    ],
+)
+def test_monitor_samples_rejects_non_finite_from_to_bucket(api, query):
+    """M12: non-finite from/to/bucket is an invalid_query, never reaches SQLite."""
+    calls: list[tuple] = []
+    real_query = api.monitor_store.query
+
+    def spy(*args, **kwargs):
+        calls.append((args, kwargs))
+        return real_query(*args, **kwargs)
+
+    api.monitor_store.query = spy  # type: ignore[method-assign]
+    body = api.client.get(
+        f"/api/monitor/samples?devices={api.device_a}&{query}"
+    ).json()
+    assert body == {
+        "ok": False,
+        "error": {
+            "message": "from, to and bucket must be finite numbers",
+            "code": "invalid_query",
+        },
+    }
+    assert calls == []
+
+
 def test_monitor_samples_caps_oversized_results(api, monkeypatch):
     """The samples API keeps only the most recent N rows (bounded response)."""
     monkeypatch.setattr(app_module, "MONITOR_SAMPLES_MAX_ROWS", 5)

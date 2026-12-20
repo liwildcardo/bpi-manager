@@ -215,6 +215,10 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "en": "Device {id} is being removed; connect was refused.",
         "zh": "设备 {id} 正在移除中，已拒绝连接。",
     },
+    "device_removal_in_progress": {
+        "en": "Device {id} is already being removed.",
+        "zh": "设备 {id} 正在移除中。",
+    },
     # Tabs
     "tab_scan_create": {"en": "Virtual Wireless Clients", "zh": "虚拟无线客户端"},
     "tab_clients": {"en": "Clients", "zh": "客户端"},

@@ -218,21 +218,33 @@ def build_device_router(fleet: FleetManager) -> APIRouter:
     async def packages(device_id: str, files: list[UploadFile] = File(...)) -> JSONResponse:
         s = fleet.session(device_id)
         tmpdir = Path(tempfile.mkdtemp(prefix="bpi-apks-"))
-        paths: list[Path] = []
-        for uf in files:
-            name = Path(uf.filename or "pkg.apk").name
-            dest = tmpdir / name
-            with dest.open("wb") as f:
-                shutil.copyfileobj(uf.file, f)
-            paths.append(dest)
+        try:
+            paths: list[Path] = []
+            for uf in files:
+                name = Path(uf.filename or "pkg.apk").name
+                dest = tmpdir / name
+                # Two uploads with the same basename must both survive until
+                # install: disambiguate instead of overwriting the earlier file.
+                counter = 2
+                while dest.exists():
+                    dest = tmpdir / f"{Path(name).stem}-{counter}{Path(name).suffix}"
+                    counter += 1
+                with dest.open("wb") as f:
+                    shutil.copyfileobj(uf.file, f)
+                paths.append(dest)
 
-        def _run(job):
-            try:
-                return s._job_install_packages(job, paths)  # noqa: SLF001
-            finally:
-                shutil.rmtree(tmpdir, ignore_errors=True)
+            def _run(job):
+                try:
+                    return s._job_install_packages(job, paths)  # noqa: SLF001
+                finally:
+                    shutil.rmtree(tmpdir, ignore_errors=True)
 
-        job = s.jobs.submit("install_packages", _run, device_id=s.device_id)
+            job = s.jobs.submit("install_packages", _run, device_id=s.device_id)
+        except Exception:
+            # A failed upload before the job owns the directory must not leak
+            # the temp dir (nor a partial file set).
+            shutil.rmtree(tmpdir, ignore_errors=True)
+            raise
         return ok({"job_id": job.id, "files": [p.name for p in paths]})
 
     # ------------------------------------------------------------------

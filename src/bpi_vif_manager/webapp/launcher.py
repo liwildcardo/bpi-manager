@@ -155,15 +155,12 @@ def main(argv: list[str] | None = None) -> None:
 
     app = create_app(fleet)
 
-    # Start the reconnect lifeline, the monitor sampler and warm the
-    # online-probe cache off the startup path: state_snapshot() and
-    # GET /api/devices only read that cache (online stays false until the first
-    # refresh finishes).
+    # Start the reconnect lifeline and the monitor sampler. The lifeline's
+    # immediate first tick also warms the online-probe cache off the startup
+    # path (state_snapshot()/GET /api/devices only read that cache); a second
+    # warm thread here would double the startup probe storm.
     fleet.start_lifeline()
     sampler.start()
-    threading.Thread(
-        target=fleet.refresh_online, name="fleet-online-warm", daemon=True
-    ).start()
 
     config = uvicorn.Config(
         app,

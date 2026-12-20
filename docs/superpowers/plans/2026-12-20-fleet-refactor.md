@@ -276,8 +276,8 @@ def test_lifeline_reconnects_after_drop_and_gives_up_after_five(monkeypatch):
 # probes.py
 @dataclass(frozen=True)
 class ProbeTargets:
-    dut: str = ""        # "" → 无线用客户端 bssid（DUT/AP），有线用设备 host
-    wan: str = "223.5.5.5"; dns: str = "223.5.5.5"; http_url: str = ""
+    dut: str = ""        # "" → 客户端网关（无线/有线分别取 DHCP 绑定，无线无绑定时留空，有线回退设备 host）
+    wan: str = "223.5.5.5"; dns: str = "www.baidu.com"; http_url: str = ""
 def parse_ping(text: str) -> tuple[float | None, float | None]   # (avg_rtt_ms, loss 0..1)
 def parse_netdev(text: str) -> dict[str, tuple[int, int]]        # iface → (rx_bytes, tx_bytes)
 def parse_station_dump(text: str) -> dict[str, float | int | None]

@@ -215,7 +215,7 @@ class DeviceStore:
                 dir=self.path.parent,
                 delete=False,
             )
-        except OSError as exc:
+        except (OSError, UnicodeError) as exc:
             raise DeviceStoreError(f"could not save device inventory: {self.path}") from exc
         temp_path = Path(handle.name)
         try:
@@ -225,7 +225,7 @@ class DeviceStore:
                 handle.flush()
                 os.fsync(handle.fileno())
             os.replace(temp_path, self.path)
-        except OSError as exc:
+        except (OSError, UnicodeError) as exc:
             raise DeviceStoreError(f"could not save device inventory: {self.path}") from exc
         finally:
             try:

@@ -159,6 +159,10 @@ def _iter_export_rows(
     the retention floor is emitted from the rollup (it aggregates the whole
     minute) and the raw part starts at the NEXT minute boundary, so no minute
     is counted twice (even when the floor falls mid-minute).
+
+    Every yielded row is tagged with ``_bucket_s`` (60 for rollup rows, 5 for
+    raw rows) so the summary accumulator can weight them by elapsed time. The
+    CSV writer ignores the extra key.
     """
     current = time.time() if now is None else float(now)
     raw_floor = current - monitor.RAW_RETENTION_S
@@ -170,17 +174,23 @@ def _iter_export_rows(
         boundary = (
             math.floor(raw_floor / monitor.ROLLUP_BUCKET_S) * monitor.ROLLUP_BUCKET_S
         )
-        rollup_start = min(start, boundary)
+        # Rollup rows are stamped with their bucket start: floor a non-aligned
+        # start to its bucket so the first partial minute is not dropped.
+        start_bucket = (
+            math.floor(start / monitor.ROLLUP_BUCKET_S) * monitor.ROLLUP_BUCKET_S
+        )
+        rollup_start = min(start_bucket, boundary)
         rollup_end = min(end, boundary)
         if rollup_start <= rollup_end:
-            yield from store.iter_query(
+            for row in store.iter_query(
                 device_ids,
                 rollup_start,
                 rollup_end,
                 bucket_s=monitor.ROLLUP_BUCKET_S,
                 client_type=filter_type,
                 chunk_size=monitor.EXPORT_CHUNK_SIZE,
-            )
+            ):
+                yield {**row, "_bucket_s": monitor.ROLLUP_BUCKET_S}
         # Recent part starts at the next minute boundary (the boundary bucket
         # already covers its raw rows).
         raw_start = max(start, boundary + monitor.ROLLUP_BUCKET_S)
@@ -188,14 +198,15 @@ def _iter_export_rows(
         raw_start = start
     # Recent part: raw 5 s samples for full resolution.
     if raw_start <= end:
-        yield from store.iter_query(
+        for row in store.iter_query(
             device_ids,
             raw_start,
             end,
             bucket_s=monitor.DEFAULT_BUCKET_S,
             client_type=filter_type,
             chunk_size=monitor.EXPORT_CHUNK_SIZE,
-        )
+        ):
+            yield {**row, "_bucket_s": monitor.DEFAULT_BUCKET_S}
 
 
 def _history_events(
@@ -249,14 +260,15 @@ def _export_samples(
                 writer.write(item)
                 summary.add(item)
             rows_written = writer.rows
+        summary_path = exporter.export_summary(path, summary.csv())
     except Exception:
-        # A failed write must not leave a truncated CSV that looks complete.
+        # A failed write OR summary must not leave a truncated detail CSV that
+        # looks complete.
         try:
             path.unlink(missing_ok=True)
         except OSError:
             pass
         raise
-    summary_path = exporter.export_summary(path, summary.csv())
     return {"path": str(path), "rows": rows_written, "summary_path": str(summary_path)}
 
 

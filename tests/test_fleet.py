@@ -14,6 +14,7 @@ from pathlib import Path
 import pytest
 
 import bpi_vif_manager.webapp.fleet as fleet_mod
+import bpi_vif_manager.webapp.jobs as jobs_mod
 from bpi_vif_manager.simulation import DownloadTarget
 from bpi_vif_manager.webapp import i18n
 from bpi_vif_manager.webapp import session as session_mod
@@ -1862,3 +1863,342 @@ def test_cleanup_for_removal_stops_local_workers_even_when_not_connected(monkeyp
         s.cleanup_for_removal()
     assert stopped == ["capture", "sim"]
     assert s.captures == {}
+
+
+# ---------------------------------------------------------------------------
+# Round-2 review fixes: B1 (connect/disconnect race), B2/M10 (removal races),
+# B5 (online reconciliation), M9 (bounded job registry), M15 (fan-out code)
+# ---------------------------------------------------------------------------
+
+
+class _ResidualWired(FakeWiredManager):
+    """Wired manager reporting one residual wcl_* client."""
+
+    def __init__(self, client=None) -> None:
+        super().__init__(client)
+        self.residuals = {0: {"macaddr": "02:00:00:00:00:02", "vlan_id": None}}
+
+
+def test_manual_disconnect_during_connect_discovery_leaves_no_zombie(tmp_path, monkeypatch):
+    """B1: disconnect while _on_connected blocks must not attach wired/sims/pollers."""
+    events = EventBus()
+    jobs = JobManager(events)
+    store = make_store(tmp_path)
+    a = store.add("10.0.0.1", "root", "pw", name="alpha").id
+    entered = threading.Event()
+    release = threading.Event()
+    pollers: list = []
+
+    class BlockingDiscoveryWireless(FakeWirelessManager):
+        def __init__(self, client=None, username: str = "root") -> None:
+            super().__init__(client, username)
+            self.residuals = {"radio0": [0]}
+
+        def discover_existing_vifs(self) -> dict[str, list[int]]:
+            entered.set()
+            assert release.wait(5.0)
+            return super().discover_existing_vifs()
+
+    class RecordingVifPoller(session_mod._VifPoller):
+        def __init__(self, session, indices) -> None:
+            super().__init__(session, indices)
+            pollers.append(self)
+
+    class RecordingWiredPoller(session_mod._WiredPoller):
+        def __init__(self, session) -> None:
+            super().__init__(session)
+            pollers.append(self)
+
+    monkeypatch.setattr(session_mod, "UbusClient", FakeUbusClient)
+    monkeypatch.setattr(session_mod, "WirelessManager", BlockingDiscoveryWireless)
+    monkeypatch.setattr(session_mod, "WiredManager", _ResidualWired)
+    monkeypatch.setattr(session_mod, "_VifPoller", RecordingVifPoller)
+    monkeypatch.setattr(session_mod, "_WiredPoller", RecordingWiredPoller)
+    fleet = FleetManager(events, jobs, store, probe=lambda host: True)
+    session = fleet.session(a)
+
+    connect_job = fleet.connect_device(a)
+    assert entered.wait(2.0), "connect job never reached discovery"
+    assert session.manager is not None  # login succeeded; discovery is in flight
+
+    fleet.disconnect_device(a)
+    assert connect_job.cancelled is True
+    release.set()
+    wait_done(connect_job)
+
+    assert connect_job.state == "done"
+    assert session.manager is None and session.wired_manager is None
+    assert session.simulations == {}
+    assert session._poller is None and session._wired_poller is None
+    assert pollers == []
+    # Manual-off survives later lifeline ticks: no reconnect, no zombie.
+    for t in (100.0, 110.0, 120.0):
+        fleet.lifeline_tick(now=t)
+    assert session.manager is None and session.wired_manager is None
+    assert session.simulations == {}
+
+    # Removal still follows cleanup-first: it had connected before and the
+    # manager is gone, so the record is kept — but no worker was left alive.
+    remove_job = fleet.remove_device(a)
+    wait_done(remove_job)
+    assert remove_job.state == "error"
+    assert "Not connected" in remove_job.error["message"]
+    assert store.get(a) is not None
+    assert session.manager is None and session.simulations == {}
+    assert pollers == []
+
+
+def test_lifeline_drop_during_connect_discovery_leaves_no_zombie(tmp_path, monkeypatch):
+    """B1: a lifeline drop that disconnects mid-discovery also invalidates the attach."""
+    events = EventBus()
+    jobs = JobManager(events)
+    store = make_store(tmp_path)
+    a = store.add("10.0.0.1", "root", "pw", name="alpha").id
+    entered = threading.Event()
+    release = threading.Event()
+    pollers: list = []
+
+    class BlockingDiscoveryWireless(FakeWirelessManager):
+        def __init__(self, client=None, username: str = "root") -> None:
+            super().__init__(client, username)
+            self.residuals = {"radio0": [0]}
+
+        def discover_existing_vifs(self) -> dict[str, list[int]]:
+            entered.set()
+            assert release.wait(5.0)
+            return super().discover_existing_vifs()
+
+    class RecordingVifPoller(session_mod._VifPoller):
+        def __init__(self, session, indices) -> None:
+            super().__init__(session, indices)
+            pollers.append(self)
+
+    class RecordingWiredPoller(session_mod._WiredPoller):
+        def __init__(self, session) -> None:
+            super().__init__(session)
+            pollers.append(self)
+
+    monkeypatch.setattr(session_mod, "UbusClient", FakeUbusClient)
+    monkeypatch.setattr(session_mod, "WirelessManager", BlockingDiscoveryWireless)
+    monkeypatch.setattr(session_mod, "WiredManager", _ResidualWired)
+    monkeypatch.setattr(session_mod, "_VifPoller", RecordingVifPoller)
+    monkeypatch.setattr(session_mod, "_WiredPoller", RecordingWiredPoller)
+    online = {"ok": True}
+    fleet = FleetManager(events, jobs, store, probe=lambda host: online["ok"])
+    session = fleet.session(a)
+
+    fleet.lifeline_tick(now=100.0)  # starts an auto-connect that blocks in discovery
+    assert entered.wait(2.0), "auto-connect never reached discovery"
+    first_job = fleet._connect_jobs[a]
+    assert first_job.state == "running" and session.manager is not None
+
+    online["ok"] = False
+    fleet.lifeline_tick(110.0)  # drop branch: session.disconnect() mid-discovery
+    assert session.manager is None
+    release.set()
+    wait_done(first_job)
+
+    assert first_job.state == "done"  # late success ignored, not an error
+    assert session.manager is None and session.wired_manager is None
+    assert session.simulations == {}
+    assert session._poller is None and session._wired_poller is None
+    assert pollers == []
+
+    # When the device comes back the lifeline reconnects cleanly (a fresh
+    # connect job captures the new generation).
+    online["ok"] = True
+    fleet.lifeline_tick(125.0)
+    reconnect_job = fleet._connect_jobs.get(a)
+    assert reconnect_job is not None and reconnect_job is not first_job
+    wait_done(reconnect_job)
+    assert session.manager is not None
+    assert session.wired_manager is not None
+    assert session.simulations != {}
+    assert len(pollers) >= 1  # the fresh connect did attach its pollers
+
+
+def test_disconnect_refused_during_removal_cleanup_wired_still_cleaned(tmp_path, monkeypatch):
+    """B2: disconnect during removal cleanup is refused and wired cleanup still runs."""
+    events = EventBus()
+    jobs = JobManager(events)
+    store = make_store(tmp_path)
+    a = store.add("10.0.0.1", "root", "pw", name="alpha").id
+    entered = threading.Event()
+    release = threading.Event()
+
+    class BlockingCleanupWireless(FakeWirelessManager):
+        def __init__(self, client=None, username: str = "root") -> None:
+            super().__init__(client, username)
+            self.residuals = {"radio0": [0]}
+
+        def cleanup_all_vifs(self) -> None:
+            entered.set()
+            assert release.wait(5.0)
+            super().cleanup_all_vifs()
+
+    monkeypatch.setattr(session_mod, "UbusClient", FakeUbusClient)
+    monkeypatch.setattr(session_mod, "WirelessManager", BlockingCleanupWireless)
+    monkeypatch.setattr(session_mod, "WiredManager", _ResidualWired)
+    fleet = FleetManager(events, jobs, store, probe=lambda host: True)
+    session = fleet.session(a)
+    manager = BlockingCleanupWireless()
+    session._on_connected(manager, manager.get_radios(), "h", "root", "pw")
+    wired = session.wired_manager
+    assert wired is not None
+    assert session.vif_indices == {"radio0": [0]}
+
+    remove_job = fleet.remove_device(a)
+    assert entered.wait(2.0), "removal never entered cleanup_all_vifs"
+    with pytest.raises(FleetError, match="already being removed"):
+        fleet.disconnect_device(a)
+    # Refused before touching the session: cleanup still owns the live state.
+    assert session.manager is manager and session.wired_manager is wired
+
+    release.set()
+    wait_done(remove_job)
+    assert remove_job.state == "done", remove_job.error
+    assert manager.cleanup_calls == 1
+    assert wired.cleanup_calls == 1
+    assert store.get(a) is None and a not in fleet.scope()
+
+
+def test_cleanup_snapshot_still_cleans_wired_after_direct_disconnect(monkeypatch):
+    """B2: even a direct state clear mid-cleanup cannot skip the snapshot's wired cleanup."""
+    entered = threading.Event()
+    release = threading.Event()
+
+    class BlockingCleanupWireless(FakeWirelessManager):
+        def __init__(self, client=None, username: str = "root") -> None:
+            super().__init__(client, username)
+            self.residuals = {"radio0": [0]}
+
+        def cleanup_all_vifs(self) -> None:
+            entered.set()
+            assert release.wait(5.0)
+            super().cleanup_all_vifs()
+
+    s = make_real_session(monkeypatch)
+    monkeypatch.setattr(session_mod, "WirelessManager", BlockingCleanupWireless)
+    monkeypatch.setattr(session_mod, "WiredManager", _ResidualWired)
+    manager = BlockingCleanupWireless()
+    s._on_connected(manager, manager.get_radios(), "h", "root", "pw")
+    wired = s.wired_manager
+    assert wired is not None
+    errors: list[BaseException] = []
+
+    def run_cleanup() -> None:
+        try:
+            s.cleanup_for_removal()
+        except BaseException as exc:  # noqa: BLE001 - surfaced via assertion below
+            errors.append(exc)
+
+    worker = threading.Thread(target=run_cleanup, daemon=True)
+    worker.start()
+    assert entered.wait(2.0)
+    s.disconnect()  # clears manager / wired_manager while cleanup_all_vifs is blocked
+    assert s.manager is None and s.wired_manager is None
+    release.set()
+    worker.join(timeout=5.0)
+    assert not worker.is_alive()
+    assert errors == []
+    assert manager.cleanup_calls == 1
+    assert wired.cleanup_calls == 1
+
+
+def test_duplicate_remove_is_refused_while_removal_in_progress(world):
+    """M10: a second remove while one is in flight is rejected, not double-run."""
+    fleet, fake_session = world.fleet, world.fake_a
+    fake_session.hold_connect = True
+    connect_job = fleet.connect_device(world.a)
+    assert connect_job.state == "running"
+    remove_job = fleet.remove_device(world.a)
+    assert wait_for(lambda: remove_job.state == "running", timeout=2.0)
+    # Synchronously marked at submit, so the duplicate is refused immediately.
+    assert world.a in fleet._removing
+    with pytest.raises(FleetError, match="already being removed"):
+        fleet.remove_device(world.a)
+    assert world.store.get(world.a) is not None
+    assert world.a in fleet._removing
+
+    connect_job.state = "error"
+    connect_job.error = {"message": "connect failed"}
+    wait_done(remove_job)
+    assert remove_job.state == "done" and remove_job.result == {"removed": world.a}
+    assert world.a not in fleet._removing
+    assert world.store.get(world.a) is None
+
+
+def test_refresh_online_publishes_fleet_when_online_flag_flips(world):
+    """B5: the cache diff emits a fleet event so clients reconcile liveness."""
+    fleet, published = world.fleet, world.published
+    published.clear()
+    fleet.refresh_online()
+    # First probe changes unknown (False) -> True for both devices.
+    assert [e for e in published if e["type"] == "fleet"] == [{"type": "fleet"}]
+
+    published.clear()
+    fleet.refresh_online()  # unchanged -> no event
+    assert [e for e in published if e["type"] == "fleet"] == []
+
+    world.probe_result["online"] = False
+    fleet.refresh_online()  # True -> False flip
+    assert [e for e in published if e["type"] == "fleet"] == [{"type": "fleet"}]
+
+    published.clear()
+    fleet.refresh_online()  # still False -> no event
+    assert [e for e in published if e["type"] == "fleet"] == []
+
+    world.probe_result["online"] = True
+    fleet.refresh_online()  # False -> True flip
+    assert [e for e in published if e["type"] == "fleet"] == [{"type": "fleet"}]
+
+
+def test_job_manager_caps_terminal_jobs_without_evicting_active(monkeypatch):
+    """M9: terminal job history is bounded; queued/running jobs are never evicted."""
+    monkeypatch.setattr(jobs_mod, "MAX_TERMINAL_JOBS", 3)
+    events = EventBus()
+    manager = JobManager(events)
+    gate = threading.Event()
+    blocked = manager.submit("blocked", lambda _job: gate.wait(5.0) and "ok")
+    assert wait_for(lambda: blocked.state == "running", timeout=2.0)
+    fast_jobs = []
+    for index in range(6):
+        job = manager.submit("fast", lambda _job, index=index: index)
+        wait_done(job)
+        fast_jobs.append(job)
+    # Job.state flips to done just before _prune_terminal runs; wait for it.
+    assert wait_for(lambda: len(manager._jobs) == 4, timeout=2.0)
+    with manager._lock:
+        keys = list(manager._jobs)
+    assert len(keys) == 4  # 1 active + 3 newest terminal
+    assert blocked.id in keys  # active job never evicted
+    assert [job.id for job in fast_jobs[-3:]] == [job_id for job_id in keys if job_id != blocked.id]
+    assert fast_jobs[0].id not in keys and manager.get(fast_jobs[0].id) is None
+
+    gate.set()
+    wait_done(blocked)
+    assert blocked.state == "done"
+    assert wait_for(lambda: len(manager._jobs) == 3, timeout=2.0)
+    with manager._lock:
+        keys = list(manager._jobs)
+    assert len(keys) == 3  # now all terminal: oldest (the formerly active job) goes
+    assert blocked.id not in keys
+    assert [job.id for job in fast_jobs[-3:]] == keys
+
+
+def test_fanout_error_entries_include_session_error_code(world):
+    """M15: per-device fan-out failures carry the SessionError.code when present."""
+
+    def fn(session):
+        if session.device_id == world.b:
+            raise SessionError("device is busy", code="busy")
+        return "ok"
+
+    job = world.fleet.fanout("probe_fan", fn)
+    wait_done(job)
+    per_device = job.result["per_device"]
+    assert per_device[world.a]["state"] == "done"
+    assert per_device[world.a].get("code") is None
+    assert per_device[world.b]["state"] == "error"
+    assert per_device[world.b]["code"] == "busy"
+    assert "device is busy" in per_device[world.b]["error"]

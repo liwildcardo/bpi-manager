@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import threading
 import urllib.error
 import urllib.request
 
@@ -46,6 +47,9 @@ class UbusClient:
         self.base_url = f"http://{host}:{port}/ubus"
         self.session_token: str | None = None
         self._request_id = 0
+        self._username = ""
+        self._password = ""
+        self._auth_lock = threading.Lock()
 
     @property
     def is_connected(self) -> bool:
@@ -75,6 +79,8 @@ class UbusClient:
             )
             if isinstance(result, dict) and "ubus_rpc_session" in result:
                 self.session_token = result["ubus_rpc_session"]
+                self._username = username
+                self._password = password
                 return True
             return False
         except UbusError as e:
@@ -86,16 +92,51 @@ class UbusClient:
                 raise
             return False
 
+    @staticmethod
+    def _is_session_expired(error: UbusError) -> bool:
+        """True when the router rejected the call because the session is gone.
+
+        rpcd expires an idle ubus session (``timeout`` 300 s by default on
+        OpenWrt): the next call then fails with ubus status 6 or a JSON-RPC
+        "Access denied" error.  A stop/restart of rpcd or a router reboot has
+        the same effect.  A genuine ACL denial looks identical, so the caller
+        only retries once with fresh credentials.
+        """
+        if error.status_code == 6:
+            return True
+        text = str(error).lower()
+        return "access denied" in text or "permission denied" in text
+
+    def _call_with_token(
+        self, token: str, obj: str, method: str, params: dict | list | None
+    ) -> dict | list:
+        call_params: list = [token, obj, method, params if params is not None else {}]
+        return self._raw_call("call", call_params)
+
     def call(self, obj: str, method: str, params: dict | list | None = None) -> dict | list:
-        """Make a ubus call. Raises UbusAuthError if not logged in."""
-        if not self.session_token:
+        """Make a ubus call. Raises UbusAuthError if not logged in.
+
+        An idle ubus session expires on the router (rpcd timeout ~300 s), so a
+        device that nobody polls would start answering "Access denied" to
+        every call.  On such a rejection re-authenticate with the credentials
+        of the last successful ``login`` and retry the call once.
+        """
+        token = self.session_token
+        if not token:
             raise UbusAuthError()
-
-        call_params: list = [self.session_token, obj, method]
-        call_params.append(params if params is not None else {})
-
-        result = self._raw_call("call", call_params)
-        return result
+        try:
+            return self._call_with_token(token, obj, method, params)
+        except UbusError as e:
+            if not self._is_session_expired(e) or not self._username:
+                raise
+            with self._auth_lock:
+                if self.session_token == token:
+                    if not self.login(self._username, self._password):
+                        raise
+                new_token = self.session_token
+            if not new_token:
+                raise
+            return self._call_with_token(new_token, obj, method, params)
 
     def _raw_call(self, method: str, params: list) -> dict | list:
         self._request_id += 1

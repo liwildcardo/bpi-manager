@@ -156,3 +156,81 @@ class TestUbusClientUci:
         client.login("root", "testpass")
         result = client.uci_commit("wireless")
         assert result is True
+
+class TestUbusClientSessionExpiry:
+    """rpcd expires idle ubus sessions (~300 s): the client must re-login once."""
+
+    def test_call_relogin_after_session_expired(self, client: UbusClient):
+        assert client.login("root", "testpass") is True
+        old_token = client.session_token
+        # Simulate rpcd expiring the idle session on the router.
+        FakeUbusHandler.valid_sessions.discard(old_token)
+        before = FakeUbusHandler.session_counter
+
+        result = client.call("network.wireless", "status")
+
+        assert isinstance(result, dict)
+        assert client.session_token != old_token
+        assert FakeUbusHandler.session_counter == before + 1
+        # The refreshed token is the one used from now on.
+        assert FakeUbusHandler.valid_sessions == {client.session_token}
+
+    def test_expired_session_with_rejected_credentials_raises(self, client: UbusClient):
+        from bpi_vif_manager.ubus_client import UbusError
+
+        assert client.login("root", "testpass") is True
+        FakeUbusHandler.valid_sessions.clear()  # expire on the router
+        client._password = "stale-wrong"  # noqa: SLF001 - stored credential no longer valid
+
+        with pytest.raises(UbusError):
+            client.call("network.wireless", "status")
+        assert client.session_token is None
+
+    def test_non_permission_error_does_not_re_login(self, client: UbusClient, monkeypatch):
+        from bpi_vif_manager.ubus_client import UbusError
+
+        assert client.login("root", "testpass") is True
+        calls: list[str] = []
+
+        def raw(method: str, params: list):
+            calls.append(method)
+            raise UbusError(3, "Method not found")
+
+        monkeypatch.setattr(client, "_raw_call", raw)
+        with pytest.raises(UbusError, match="Method not found"):
+            client.call("network.wireless", "status")
+        assert calls == ["call"]  # no re-login attempt
+
+    def test_no_re_login_without_stored_credentials(self, client: UbusClient, monkeypatch):
+        from bpi_vif_manager.ubus_client import UbusError
+
+        client.session_token = "expired-token"  # logged in elsewhere; no stored credentials
+        attempts: list[list] = []
+
+        def raw(method: str, params: list):
+            attempts.append(params)
+            raise UbusError(6, "Access denied")
+
+        monkeypatch.setattr(client, "_raw_call", raw)
+        with pytest.raises(UbusError):
+            client.call("iwinfo", "scan", {"device": "phy1"})
+        assert len(attempts) == 1  # original error propagates, no retry loop
+
+    def test_jsonrpc_access_denied_is_treated_as_expired_session(self, client: UbusClient, monkeypatch):
+        from bpi_vif_manager.ubus_client import UbusError
+
+        assert client.login("root", "testpass") is True
+        calls: list[list] = []
+
+        def raw(method: str, params: list):
+            calls.append(params)
+            if params[1] == "session" and params[2] == "login":
+                return {"ubus_rpc_session": "fresh-token"}  # the re-login succeeds
+            if len(calls) == 1:
+                raise UbusError(-32002, "Access denied")  # rpcd JSON-RPC error on expired session
+            return {"results": []}
+
+        monkeypatch.setattr(client, "_raw_call", raw)
+        assert client.call("iwinfo", "scan", {"device": "phy1"}) == {"results": []}
+        assert client.session_token == "fresh-token"
+        assert calls[2][1:] == ["iwinfo", "scan", {"device": "phy1"}]

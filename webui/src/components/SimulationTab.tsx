@@ -60,6 +60,7 @@ import { runErrorText, type RunResult } from '../fleet-run';
 import { downloadPresets } from '../data/downloadPresets';
 import { formatSize } from '../format';
 import { useI18n } from '../i18n';
+import { clientCountFor } from '../simulation-count';
 import { fitColumnWidths, useTableWidth } from '../use-table-width';
 import type { PageKey } from './NavRail';
 import DeviceTag, { deviceLabel } from './DeviceTag';
@@ -129,6 +130,11 @@ interface SimDeviceRow {
   progressKnown: boolean;
   /** Last non-empty terminal status, used when every row was deleted. */
   lastKind?: SimDeviceStatus;
+  /**
+   * Clients of the selected type that exist on this device (wireless VIFs /
+   * wired clients) — shown in the Clients column while no run is known.
+   */
+  availableClients: number;
 }
 
 type SimDeviceStatus =
@@ -302,6 +308,7 @@ export default function SimulationTab({ onNavigate }: SimulationTabProps): JSX.E
     setLastSimConfig,
     simOutcomes,
     setSimOutcomes,
+    clientCountsByType,
   } = useFleet();
 
   const scopedIds = useMemo(() => scoped.map((d) => d.id), [scoped]);
@@ -430,8 +437,9 @@ export default function SimulationTab({ onNavigate }: SimulationTabProps): JSX.E
         rows: progress[d.id]?.[clientType]?.rows ?? [],
         progressKnown: Boolean(progress[d.id]?.[clientType]),
         lastKind: progress[d.id]?.[clientType]?.lastKind,
+        availableClients: clientCountsByType[clientType]?.[d.id] ?? 0,
       })),
-    [scoped, outcomesForType, progress, clientType]
+    [scoped, outcomesForType, progress, clientType, clientCountsByType]
   );
 
   const typeRunning = deviceRows.some((row) => row.running);
@@ -439,7 +447,7 @@ export default function SimulationTab({ onNavigate }: SimulationTabProps): JSX.E
     let clients = 0;
     let running = 0;
     for (const row of deviceRows) {
-      clients += row.rows.length;
+      clients += clientCountFor(row) ?? 0;
       for (const item of row.rows) {
         if (item.state === 'running') running += 1;
       }
@@ -632,21 +640,9 @@ export default function SimulationTab({ onNavigate }: SimulationTabProps): JSX.E
         render: (_value: unknown, row: SimDeviceRow) => {
           const outcome = row.outcome;
           const result = outcome?.state === 'done' ? outcome.result : null;
-          let main = '—';
+          const count = clientCountFor(row);
+          const main = count === null ? '—' : String(count);
           let sub: string[] = [];
-          // Current SSE rows are the live count (they drop when a finished
-          // entry is deleted). When rows were received and are now empty, show
-          // 0 — never fall back to the old started + queued result. Only before
-          // the first progress snapshot may the start result be shown.
-          if (row.rows.length > 0) {
-            main = String(row.rows.length);
-          } else if (row.outcome?.state === 'error') {
-            main = '—';
-          } else if (row.progressKnown) {
-            main = '0';
-          } else if (result) {
-            main = String(toCount(result.started) + toCount(result.queued));
-          }
           // started / queued always come from this device's start result.
           if (result) {
             const started = toCount(result.started);

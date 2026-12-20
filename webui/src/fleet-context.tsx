@@ -133,6 +133,15 @@ export interface FleetContextValue {
   connecting: Record<string, boolean>;
   /** Per-device client count (wireless VIFs + wired clients) for the strip. */
   clientCounts: Record<string, number>;
+  /**
+   * Per-device client counts split by client type. Used where the *type*
+   * matters — e.g. the simulation page shows how many wireless (VIFs) or
+   * wired clients a device has when no run has started yet.
+   */
+  clientCountsByType: {
+    wireless: Record<string, number>;
+    wired: Record<string, number>;
+  };
   /** True until the first `GET /api/fleet/state` settles. */
   loading: boolean;
   error: string | null;
@@ -609,8 +618,12 @@ export function FleetProvider({ children }: { children: ReactNode }): JSX.Elemen
     return out;
   }, [simByDevice]);
 
-  const clientCounts = useMemo<Record<string, number>>(() => {
-    const out: Record<string, number> = {};
+  const clientCountsByType = useMemo<{
+    wireless: Record<string, number>;
+    wired: Record<string, number>;
+  }>(() => {
+    const wireless: Record<string, number> = {};
+    const wired: Record<string, number> = {};
     for (const d of devices) {
       const fallback = Object.values(d.vif_indices ?? {}).reduce<number>(
         (n, indices) => n + (Array.isArray(indices) ? indices.length : 0),
@@ -619,11 +632,20 @@ export function FleetProvider({ children }: { children: ReactNode }): JSX.Elemen
       // `vif_indices` updates with every state event (e.g. right after a
       // create), while `vifs` events arrive on poll/delete; taking the larger
       // of the two avoids a stale lag in either direction.
-      const wireless = Math.max(vifCounts[d.id] ?? 0, fallback);
-      out[d.id] = wireless + (wiredCounts[d.id] ?? 0);
+      wireless[d.id] = Math.max(vifCounts[d.id] ?? 0, fallback);
+      wired[d.id] = wiredCounts[d.id] ?? 0;
+    }
+    return { wireless, wired };
+  }, [devices, vifCounts, wiredCounts]);
+
+  const clientCounts = useMemo<Record<string, number>>(() => {
+    const out: Record<string, number> = {};
+    for (const d of devices) {
+      out[d.id] =
+        (clientCountsByType.wireless[d.id] ?? 0) + (clientCountsByType.wired[d.id] ?? 0);
     }
     return out;
-  }, [devices, vifCounts, wiredCounts]);
+  }, [devices, clientCountsByType]);
 
   const value = useMemo<FleetContextValue>(
     () => ({
@@ -646,6 +668,7 @@ export function FleetProvider({ children }: { children: ReactNode }): JSX.Elemen
       simRunning,
       connecting,
       clientCounts,
+      clientCountsByType,
       loading,
       error,
     }),
@@ -669,6 +692,7 @@ export function FleetProvider({ children }: { children: ReactNode }): JSX.Elemen
       simRunning,
       connecting,
       clientCounts,
+      clientCountsByType,
       loading,
       error,
     ]

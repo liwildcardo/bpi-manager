@@ -4,11 +4,19 @@ from __future__ import annotations
 
 import sys
 
+import pytest
+
 from bpi_vif_manager.webapp import i18n as web_i18n
 from bpi_vif_manager.webapp import launcher
 from bpi_vif_manager.webapp.devices import DeviceStore
 from bpi_vif_manager.webapp.fleet import FleetManager
 from bpi_vif_manager.webapp.monitor import MonitorStore
+
+
+@pytest.fixture(autouse=True)
+def _no_log_file(monkeypatch):
+    """Launcher tests must not append to the real <tool>/logs/app.log."""
+    monkeypatch.setattr(launcher, "_ensure_logging", lambda: None)
 
 
 def test_reuse_opens_browser_and_skips_server(monkeypatch):

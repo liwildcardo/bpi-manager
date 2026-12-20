@@ -178,10 +178,11 @@ def test_custom_encrypt_decrypt_are_injected(tmp_path):
     ]
 
 
-def test_default_path_is_home_dot_bpi_fleet(tmp_path, monkeypatch):
-    monkeypatch.setattr(devices_mod.Path, "home", classmethod(lambda cls: tmp_path))
+def test_default_path_is_tool_folder_data(tmp_path, monkeypatch):
+    """Default inventory lives beside the tool (data/), not in ~/.bpi-fleet."""
+    monkeypatch.setattr(devices_mod, "data_dir", lambda: tmp_path)
     rec = DeviceStore().add("10.0.0.1", "root", "pw")
-    assert (tmp_path / ".bpi-fleet" / "devices.json").is_file()
+    assert (tmp_path / "devices.json").is_file()
     assert DeviceStore().get(rec.id) == rec
 
 

@@ -13,6 +13,8 @@ from pathlib import Path
 from typing import Any
 
 DEFAULT_SAVE_DIR_NAME = "captures"
+APP_DATA_DIR_NAME = "data"
+APP_LOGS_DIR_NAME = "logs"
 
 
 def tool_folder() -> Path:
@@ -20,6 +22,24 @@ def tool_folder() -> Path:
     if getattr(sys, "frozen", False):
         return Path(sys.executable).resolve().parent
     return Path(__file__).resolve().parents[3]
+
+
+def data_dir() -> Path:
+    """Persistent app data directory beside the tool: ``<tool folder>/data``.
+
+    Device inventory, monitor database, config and exported CSV logs all live
+    here — never in the user's home / system directory. Created on demand.
+    """
+    path = tool_folder() / APP_DATA_DIR_NAME
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def logs_dir() -> Path:
+    """Runtime log directory beside the tool: ``<tool folder>/logs``."""
+    path = tool_folder() / APP_LOGS_DIR_NAME
+    path.mkdir(parents=True, exist_ok=True)
+    return path
 
 
 def resolve_save_dir(raw: str) -> Path:

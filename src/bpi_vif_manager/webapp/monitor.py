@@ -52,6 +52,7 @@ from pathlib import Path
 from typing import Any
 
 from bpi_vif_manager.webapp import probes
+from bpi_vif_manager.webapp.localfs import data_dir
 from bpi_vif_manager.webapp.probes import ProbeTargets
 
 logger = logging.getLogger(__name__)
@@ -84,7 +85,6 @@ SAMPLE_COLUMNS = (
     "tx_bytes",
 )
 
-DEFAULT_DB_DIR = ".bpi-fleet"
 DEFAULT_DB_NAME = "monitor.sqlite"
 RAW_RETENTION_S = 7 * 86400.0
 ROLLUP_RETENTION_S = 30 * 86400.0
@@ -328,7 +328,7 @@ class MonitorStore:
 
     def __init__(self, path: Path | None = None) -> None:
         if path is None:
-            path = Path.home() / DEFAULT_DB_DIR / DEFAULT_DB_NAME
+            path = data_dir() / DEFAULT_DB_NAME
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()

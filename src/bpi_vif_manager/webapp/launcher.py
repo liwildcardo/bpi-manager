@@ -18,7 +18,6 @@ import socket
 import sys
 import threading
 import webbrowser
-from pathlib import Path
 
 import uvicorn
 
@@ -27,7 +26,7 @@ from bpi_vif_manager.webapp.devices import DeviceStore
 from bpi_vif_manager.webapp.events import EventBus
 from bpi_vif_manager.webapp.fleet import FleetManager
 from bpi_vif_manager.webapp.jobs import JobManager
-from bpi_vif_manager.webapp.localfs import tool_folder
+from bpi_vif_manager.webapp.localfs import logs_dir, tool_folder
 from bpi_vif_manager.webapp.monitor import MonitorSampler, MonitorStore
 from bpi_vif_manager.webapp.single_instance import (
     find_running_instance,
@@ -73,21 +72,59 @@ def _open_browser(url: str) -> bool:
     return False
 
 
-def _ensure_logging() -> None:
-    """Windowed exe has no console: send stdout/stderr to a home log file.
+class _LogTee:
+    """Writes go to the original console stream (when any) and the log file."""
 
-    PyInstaller's windowed bootloader replaces stdio with a NullWriter (not
-    ``None``), so only the ``frozen`` check reliably catches that case —
-    without it the log file never appears and diagnosis is blind.
+    def __init__(self, stream: object | None, log: object) -> None:
+        self._stream = stream
+        self._log = log
+
+    def write(self, text: str) -> int:
+        if self._stream is not None:
+            try:
+                self._stream.write(text)  # type: ignore[attr-defined]
+            except Exception:  # noqa: BLE001 - logging must never break the tool
+                pass
+        try:
+            self._log.write(text)  # type: ignore[attr-defined]
+        except Exception:  # noqa: BLE001
+            pass
+        return len(text)
+
+    def flush(self) -> None:
+        for target in (self._stream, self._log):
+            if target is None:
+                continue
+            try:
+                target.flush()  # type: ignore[attr-defined]
+            except Exception:  # noqa: BLE001
+                pass
+
+    def isatty(self) -> bool:
+        return False
+
+    def writable(self) -> bool:
+        return True
+
+
+def _ensure_logging() -> None:
+    """Send stdout/stderr to ``<tool folder>/logs/app.log`` (mirroring to console).
+
+    The windowed exe has no console (PyInstaller replaces stdio with a
+    NullWriter), so the log file is the only place to diagnose a failed start.
+    In source runs the console stays attached AND every line is mirrored to
+    the same log file. Logs live beside the tool, never in the user's home.
     """
-    if not getattr(sys, "frozen", False) and sys.stdout is not None:
-        return
     try:
-        log = open(Path.home() / ".bpi-vif-manager-web.log", "a", encoding="utf-8")  # noqa: SIM115
+        # Line-buffered: a log line must reach the file even if the process
+        # hangs or is killed (block buffering would hold it in memory).
+        log = open(logs_dir() / "app.log", "a", encoding="utf-8", buffering=1)  # noqa: SIM115
     except OSError:
+        if not getattr(sys, "frozen", False) and sys.stdout is not None:
+            return  # tool folder not writable: keep the console, never crash
         log = open(os.devnull, "w")  # noqa: SIM115
-    sys.stdout = log
-    sys.stderr = log
+    sys.stdout = _LogTee(sys.stdout, log)  # type: ignore[assignment]
+    sys.stderr = _LogTee(sys.stderr, log)  # type: ignore[assignment]
 
 
 def find_free_port(host: str, start: int, tries: int = 20) -> int:

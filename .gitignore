@@ -37,3 +37,7 @@ pytest-of-tplink/
 # Local scratch / recon artifacts
 /.tmp/
 /.recon/
+
+# Runtime data / logs written beside the tool (never committed)
+/data/
+/logs/

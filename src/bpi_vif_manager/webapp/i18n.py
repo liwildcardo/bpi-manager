@@ -13,6 +13,8 @@ import json
 import threading
 from pathlib import Path
 
+from bpi_vif_manager.webapp.localfs import data_dir
+
 _lock = threading.Lock()
 
 TECHNICAL_TERMS = frozenset(
@@ -535,8 +537,12 @@ def tr(key: str, lang: str = "en", **kwargs: object) -> str:
 
 
 def config_path() -> Path:
-    """User config file holding the persisted language preference."""
-    return Path.home() / ".bpi-vif-manager.json"
+    """Config file holding the persisted language / last-host preferences.
+
+    Lives beside the tool (``<tool folder>/data/config.json``), not in the
+    user's home directory.
+    """
+    return data_dir() / "config.json"
 
 
 def load_language() -> str:

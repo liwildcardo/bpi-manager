@@ -34,7 +34,7 @@ Formats
   ISO-ish local timestamp (``YYYY-MM-DD HH:MM:SS``) from the event's epoch
   seconds; a non-numeric ``ts`` is passed through unchanged. Callers filter
   event history before calling this builder.
-* ``export_to_file``: writes under ``~/.bpi-fleet/exports`` as
+* ``export_to_file``: writes under ``<tool folder>/data/exports`` as
   ``fleet-{kind}-{ts}.csv``, UTF-8 with BOM (``utf-8-sig``) so Excel detects
   Chinese device names, and keeps the CSV's CRLF line endings intact
   (``newline=""``). A name collision within the same second gets a ``-2``,
@@ -52,6 +52,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, TextIO
 
+from bpi_vif_manager.webapp.localfs import data_dir
 from bpi_vif_manager.webapp.monitor import DEFAULT_BUCKET_S, SAMPLE_COLUMNS
 
 # One row per (device_id, client_type, index) grouping of the exported samples.
@@ -71,7 +72,7 @@ SUMMARY_COLUMNS = (
 EVENT_COLUMNS = ("ts", "device_id", "level", "text")
 
 # Destination directory for exported CSVs. ``None`` resolves to
-# ``~/.bpi-fleet/exports`` at call time; tests point it at a temp directory.
+# ``<tool folder>/data/exports`` at call time; tests point it at a temp dir.
 EXPORT_DIR: Path | None = None
 
 # ``kind`` is used as a filename component: keep it to a single safe segment.
@@ -329,7 +330,7 @@ def events_csv(events: list[dict]) -> str:
 def _export_dir() -> Path:
     if EXPORT_DIR is not None:
         return Path(EXPORT_DIR)
-    return Path.home() / ".bpi-fleet" / "exports"
+    return data_dir() / "exports"
 
 
 def open_export_file(kind: str) -> tuple[Path, TextIO]:
@@ -359,7 +360,7 @@ def open_export_file(kind: str) -> tuple[Path, TextIO]:
 
 
 def export_to_file(kind: str, content: str) -> Path:
-    """Write ``content`` to ``~/.bpi-fleet/exports/fleet-{kind}-{ts}.csv``.
+    """Write ``content`` to ``<tool folder>/data/exports/fleet-{kind}-{ts}.csv``.
 
     ``kind`` becomes part of the filename, so only a single safe path segment
     is accepted. The directory is created on demand. If a file with the same

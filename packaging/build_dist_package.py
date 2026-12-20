@@ -80,7 +80,7 @@ curl（业务仿真下载所需），无需联网。
 --------------------------------
 - 双击没反应/没开浏览器：稍等几秒重试，或手动访问
   http://127.0.0.1:8765 ；仍不行请查看运行日志
-  %USERPROFILE%\\.bpi-vif-manager-web.log
+  工具目录\\logs\\app.log（与 exe 同级）
 - 提示「无法通过 SSH 连接设备」：在 BPi 上开启 SSH 服务
   （LuCI「系统→启动项」启用 dropbear，或串口执行
   /etc/init.d/dropbear enable && /etc/init.d/dropbear start）。

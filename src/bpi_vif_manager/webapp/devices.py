@@ -1,6 +1,6 @@
 """Persistent multi-router inventory with DPAPI-protected credentials.
 
-The inventory lives in ``~/.bpi-fleet/devices.json`` as
+The inventory lives in ``<tool folder>/data/devices.json`` as
 ``{"devices": [DeviceRecord, ...]}``. Passwords never reach disk in plaintext:
 ``add``/``update`` encrypt them through ``secrets.protect`` (Windows DPAPI,
 bound to the current user) and ``password_of`` decrypts them on demand.
@@ -23,6 +23,7 @@ from typing import Any, cast
 
 from bpi_vif_manager.webapp import secrets
 from bpi_vif_manager.webapp.jobs import UserError
+from bpi_vif_manager.webapp.localfs import data_dir
 
 _TEXT_FIELDS = ("id", "host", "username", "name", "password_cipher")
 
@@ -100,7 +101,7 @@ class DeviceStore:
         encrypt: Callable[[str], str] = secrets.protect,
         decrypt: Callable[[str], str] = secrets.unprotect,
     ) -> None:
-        self.path = Path(path) if path is not None else Path.home() / ".bpi-fleet" / "devices.json"
+        self.path = Path(path) if path is not None else data_dir() / "devices.json"
         self._encrypt = encrypt
         self._decrypt = decrypt
         lock_key = os.path.normcase(str(self.path.resolve()))

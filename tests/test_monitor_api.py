@@ -671,6 +671,7 @@ def test_launcher_wires_monitor_and_stops_sampler_on_exit(monkeypatch, tmp_path)
     monkeypatch.setattr(launcher, "find_running_instance", lambda host: None)
     monkeypatch.setattr(launcher.uvicorn, "Server", FakeServer)
     monkeypatch.setattr(launcher, "find_free_port", lambda host, start, tries=20: start)
+    monkeypatch.setattr(launcher, "_ensure_logging", lambda: None)
 
     assert launcher.main(["--no-browser"]) is None
 

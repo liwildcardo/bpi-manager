@@ -370,6 +370,29 @@ def test_missing_device_is_disconnect():
     assert states[0].state == "offline"  # carrier up, no ip in dump
 
 
+def test_status_reports_wired_link_speed_as_negotiated_rate():
+    """Wired clients have no iw station dump, so the monitor's 协商速率 used to
+    be empty for them. `network.device status` reports the Ethernet link
+    speed ("1000F") — surface it as link_speed (Mbps)."""
+    client = _status_client(
+        _DISCOVER,
+        {
+            "wcl0": {"carrier": True, "speed": "1000F"},
+            "wcl1": {"carrier": True, "speed": "unknown"},
+        },
+        {
+            "interface": [
+                {"interface": "wcl0_net", "ipv4-address": [{"address": "192.168.1.8"}]},
+                {"interface": "wcl1_net", "ipv4-address": [{"address": "192.168.1.9"}]},
+            ]
+        },
+    )
+    wm = WiredManager(client)
+    states = {s.index: s for s in wm.get_client_statuses()}
+    assert states[0].link_speed == 1000
+    assert states[1].link_speed is None  # unparseable / unknown -> no invented rate
+
+
 def test_create_client_stages_metric():
     client = MagicMock()
     wm = WiredManager(client)

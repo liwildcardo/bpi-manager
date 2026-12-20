@@ -11,9 +11,17 @@ from bpi_vif_manager.ubus_client import UbusClient
 _WCL_DEV_RE = re.compile(r"^wcl(\d+)_dev$")
 _WCL_NET_RE = re.compile(r"^wcl(\d+)_net$")
 _VLAN_IFNAME_RE = re.compile(r"^eth1\.(\d+)$")
+_LINK_SPEED_RE = re.compile(r"^\s*(\d+)")
 
 # Policy-routing table base: client N uses table/priority/metric _TABLE_BASE + N.
 _TABLE_BASE = 1000
+
+
+def _link_speed_mbps(raw: object) -> int | None:
+    """Parse netifd's link-speed string (``"1000F"`` full duplex, ``"100H"``
+    half duplex, ``"unknown"``) into Mbps; None when it is not a number."""
+    match = _LINK_SPEED_RE.match(str(raw or ""))
+    return int(match.group(1)) if match else None
 
 
 class WiredManager:
@@ -198,8 +206,10 @@ class WiredManager:
             try:
                 device = self._client.call("network.device", "status", {"name": f"wcl{index}"})
                 carrier = bool(device.get("carrier"))
+                link_speed = _link_speed_mbps(device.get("speed"))
             except Exception:
                 carrier = False
+                link_speed = None
             ip_address = ip_by_net.get(f"wcl{index}_net", "")
             if not carrier:
                 state, ip_address = "disconnect", ""
@@ -214,6 +224,7 @@ class WiredManager:
                     vlan_id=info["vlan_id"],
                     ip_address=ip_address,
                     state=state,
+                    link_speed=link_speed,
                 )
             )
         return statuses

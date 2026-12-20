@@ -86,3 +86,7 @@ class WiredClientStatus:
     vlan_id: int | None
     ip_address: str = ""
     state: str = "disconnect"  # online | offline | disconnect
+    # Negotiated Ethernet link speed in Mbps, from `network.device status`
+    # (netifd reports e.g. "1000F" full duplex). None when unknown / link down.
+    # Wired clients have no iw station dump, so this is their 协商速率.
+    link_speed: int | None = None

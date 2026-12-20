@@ -1591,6 +1591,41 @@ def test_sampler_wired_dut_prefers_gateway_and_falls_back_to_host(store):
     assert len(rows) == 2
 
 
+def test_sampler_wired_negotiated_rate_uses_link_speed(store):
+    """Wired clients have no iw station dump (RSSI stays None -> '—'), but they
+    do have a negotiated rate: the Ethernet link speed from
+    `network.device status` (carried as link_speed on the wired status)."""
+    events = _RecordingBus()
+    wired0 = {**_wired_status(0), "link_speed": 1000}
+    wired1 = _wired_status(1, ip="10.0.1.3")  # no link_speed known -> stays None
+    session = _FakeSession(
+        "a",
+        host="192.168.1.1",
+        wired_statuses=[wired0, wired1],
+        wired_bindings={
+            0: {"ip": "10.0.1.2", "gateway": "10.0.1.1"},
+            1: {"ip": "10.0.1.3", "gateway": "10.0.1.1"},
+        },
+    )
+    fleet = _FakeFleet(
+        events,
+        {"a": session},
+        records={"a": _FakeRecord("a", "192.168.1.1", "A")},
+    )
+
+    def fake_probe(host, username, clients, targets):
+        return {iface: _probe_payload() for iface, _ in clients}
+
+    sampler = MonitorSampler(fleet, store, probe_fn=fake_probe)
+    rows = sampler.sample_once(100.0)
+    by = {r["index"]: r for r in rows}
+
+    assert by[0]["tx_rate"] == 1000
+    assert by[1]["tx_rate"] is None
+    assert by[0]["rx_rate"] is None
+    assert by[0]["rssi"] is None  # wired has no RSSI -> the UI shows '—'
+
+
 def test_sampler_resolves_bindings_once_per_session_per_sample(store):
     events = _RecordingBus()
     session = _FakeSession(

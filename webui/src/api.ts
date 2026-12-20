@@ -48,6 +48,8 @@ export interface WiredClientStatus {
   vlan_id: number | null;
   ip_address: string;
   state: ClientState;
+  /** Ethernet link speed in Mbps (from network.device status); null/absent when unknown. */
+  link_speed?: number | null;
 }
 
 export type CaptureState = 'capturing' | 'stopped' | 'idle';

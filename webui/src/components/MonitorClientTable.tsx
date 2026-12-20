@@ -430,7 +430,11 @@ export default function MonitorClientTable({ rows, scopeKey }: MonitorClientTabl
                     <td>
                       <span
                         className="mon-rate"
-                        title={`TX ${formatLinkRate(row.latest.tx_rate)} · RX ${formatLinkRate(row.latest.rx_rate)}`}
+                        title={
+                          row.client_type === 'wired'
+                            ? formatLinkRate(row.latest.tx_rate)
+                            : `TX ${formatLinkRate(row.latest.tx_rate)} · RX ${formatLinkRate(row.latest.rx_rate)}`
+                        }
                       >
                         <span className="mon-rate__value mono">
                           {formatLinkRate(row.latest.tx_rate)}

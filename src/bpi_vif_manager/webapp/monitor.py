@@ -1028,7 +1028,11 @@ class MonitorSampler(threading.Thread):
                 "iface": iface,
                 "mac": str(status.get("macaddr", "") or ""),
                 "state": str(status.get("state", "") or ""),
-                "tx_rate": data.get("tx_rate") if wireless else None,
+                # Wired clients have no iw station dump, but they do have a
+                # negotiated rate: the Ethernet link speed (wired_manager's
+                # `link_speed`, e.g. 1000 Mbps). Without it the monitor's
+                # 协商速率 column showed '—' for every wired client.
+                "tx_rate": data.get("tx_rate") if wireless else status.get("link_speed"),
                 "rx_rate": data.get("rx_rate") if wireless else None,
                 "rssi": data.get("rssi") if wireless else None,
                 "ip": str(status.get("ip_address", "") or ""),

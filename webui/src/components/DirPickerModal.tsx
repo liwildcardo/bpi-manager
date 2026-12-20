@@ -16,7 +16,7 @@ function join(base: string, name: string): string {
   return /[\\/]$/.test(base) ? base + name : base + '/' + name;
 }
 
-export interface DirPickerBodyProps {
+interface DirPickerBodyProps {
   path: string | null; // null = roots view (This PC)
   roots: string[];
   dirs: string[];
@@ -28,8 +28,8 @@ export interface DirPickerBodyProps {
   onCancel: () => void;
 }
 
-/** Presentational body of the picker (kept separate so it can be SSR-smoked). */
-export function DirPickerBody({
+/** Presentational body of the picker (internal to the modal). */
+function DirPickerBody({
   path,
   roots,
   dirs,

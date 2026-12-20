@@ -8,10 +8,17 @@
  *   - `state`  → patch that device (preserving inventory fields);
  *   - `scope`  → adopt the backend's scope mirror (unless local POSTs are in
  *     flight — then our own optimistic state is authoritative);
- *   - `fleet`  → re-fetch fleet state (inventory changed: add/update/remove);
+ *   - `fleet`  → re-fetch fleet state (inventory changed: add/update/remove, or
+ *     the backend's online probe cache flipped);
  *   - `log`    → append to the shared log buffer (`logs`);
  *   - `sim-progress` / `vifs` / `wired` → lightweight per-device activity used
  *     by the channel strip (simulation lamp, client counts).
+ *
+ * `online` lives only on the backend (`refresh_online()` / the lifeline update
+ * its probe cache silently and publish a `fleet` event when it flips), so the
+ * provider also runs a slow visible-tab poll as a safety net for a missed
+ * `fleet` event. Every `loadFleet` call gets a monotonic token: an older
+ * in-flight response can never overwrite a newer snapshot.
  *
  * Scope rules live in `scope.ts` (pure). Every scope change is applied
  * optimistically, POSTed to `/api/fleet/scope`, and the returned cleaned id
@@ -41,7 +48,7 @@ import {
   type SimClientType,
 } from './fleet-api';
 import { on, startEvents, stopEvents, type LogEvent } from './events';
-import { translateLogEvent, useI18n } from './i18n';
+import { hasStoredLang, translateLogEvent, useI18n } from './i18n';
 import {
   emptyScope,
   pruneScope,
@@ -180,7 +187,7 @@ function loadLastSimConfig(): SimConfig | null {
 // ────────────────────────────── provider ──
 
 export function FleetProvider({ children }: { children: ReactNode }): JSX.Element {
-  const { t } = useI18n();
+  const { t, setLang } = useI18n();
   // Latest translator, so log events always translate in the current language
   // without re-subscribing the SSE handlers.
   const tRef = useRef(t);
@@ -218,6 +225,12 @@ export function FleetProvider({ children }: { children: ReactNode }): JSX.Elemen
   const loadFleetRef = useRef<(initial: boolean) => Promise<string | null>>(async () => null);
   const logIdRef = useRef(0);
   const refreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  // Monotonic fleet-state request token: only the newest in-flight load may
+  // apply its snapshot (an older response cannot overwrite newer state).
+  const loadSeqRef = useRef(0);
+  // Set once the fresh-browser language seed has been considered, so a newer
+  // load that supersedes the first one still seeds the UI language.
+  const langSeededRef = useRef(false);
 
   const syncDevices = useCallback((next: DeviceState[]) => {
     devicesRef.current = next;
@@ -293,12 +306,27 @@ export function FleetProvider({ children }: { children: ReactNode }): JSX.Elemen
 
   const loadFleet = useCallback(
     async (initial: boolean): Promise<string | null> => {
+      const seq = (loadSeqRef.current += 1);
       const epochAtStart = epochRef.current;
       try {
         const data = await apiGetFleetState();
+        // A newer load (fleet event, poll, refresh) started while this request
+        // was in flight: its snapshot is at least as fresh, so drop this one
+        // instead of overwriting the newer devices / scope / error state.
+        if (seq !== loadSeqRef.current) return null;
         const nextDevices = Array.isArray(data?.devices) ? data.devices : [];
         syncDevices(nextDevices);
-        setLanguage(data?.language === 'zh' ? 'zh' : 'en');
+        const serverLang: 'en' | 'zh' = data?.language === 'zh' ? 'zh' : 'en';
+        setLanguage(serverLang);
+        // A fresh browser has no stored choice: seed the UI language from the
+        // backend's persisted `fleet.language` (even when a newer load
+        // superseded the initial one). Once the user picks a language (NavRail
+        // writes it to localStorage and POSTs /api/language), the stored
+        // choice is the source of truth.
+        if (!langSeededRef.current && !hasStoredLang()) {
+          langSeededRef.current = true;
+          setLang(serverLang);
+        }
         const allIds = nextDevices.map((d) => d.id);
         const prev = scopeRef.current;
         let next = pruneScope(prev, allIds);
@@ -321,6 +349,7 @@ export function FleetProvider({ children }: { children: ReactNode }): JSX.Elemen
         setError(null);
         return null;
       } catch (e) {
+        if (seq !== loadSeqRef.current) return null;
         const message = e instanceof ApiError ? e.message : String(e);
         // A failed manual/background refresh after a successful first load
         // must not be silent: surface it in `error` (and to callers such as
@@ -331,7 +360,7 @@ export function FleetProvider({ children }: { children: ReactNode }): JSX.Elemen
         if (initial) setLoading(false);
       }
     },
-    [syncDevices, writeScope]
+    [setLang, syncDevices, writeScope]
   );
   // Latest loader for the failed-POST reconciliation closure above.
   loadFleetRef.current = loadFleet;
@@ -364,7 +393,13 @@ export function FleetProvider({ children }: { children: ReactNode }): JSX.Elemen
       const deviceId = event.device_id;
       if (!deviceId) return;
       const existing = devicesRef.current.find((d) => d.id === deviceId);
-      if (!existing) return; // initial fetch has not landed yet; its snapshot is newer
+      if (!existing) {
+        // A state frame can beat the initial fleet-state response (or refer to
+        // a device added elsewhere): never drop it silently — schedule a
+        // coalesced re-fetch. The load token keeps the newest snapshot.
+        scheduleRefresh();
+        return;
+      }
       const { type: _eventType, ...rest } = event;
       void _eventType;
       const patch = rest as Partial<DeviceState>;
@@ -408,6 +443,8 @@ export function FleetProvider({ children }: { children: ReactNode }): JSX.Elemen
       writeScope({ ids, restore: cur.restore }, true);
     });
 
+    // The backend publishes `fleet` on inventory changes and when the online
+    // probe cache flips (online ↔ offline), including after a failed connect.
     const offFleet = on('fleet', () => {
       void loadFleet(false);
     });
@@ -482,6 +519,23 @@ export function FleetProvider({ children }: { children: ReactNode }): JSX.Elemen
       stopEvents();
     };
   }, [loadFleet, syncDevices, writeScope]);
+
+  // ── Slow online reconciliation poll (visible tab only) ──
+  // Startup probe races and any missed `fleet` event are healed by a 12 s
+  // re-fetch. Hidden tabs do not poll; becoming visible triggers one refresh.
+  useEffect(() => {
+    if (typeof document === 'undefined') return undefined;
+    const POLL_MS = 12_000;
+    const refreshIfVisible = () => {
+      if (document.visibilityState === 'visible') void loadFleet(false);
+    };
+    const timer = setInterval(refreshIfVisible, POLL_MS);
+    document.addEventListener('visibilitychange', refreshIfVisible);
+    return () => {
+      clearInterval(timer);
+      document.removeEventListener('visibilitychange', refreshIfVisible);
+    };
+  }, [loadFleet]);
 
   const setLastSimConfig = useCallback((cfg: SimConfig | null) => {
     setLastSimConfigState(cfg);

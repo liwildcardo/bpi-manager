@@ -12,7 +12,7 @@ import type { DeviceState } from '../fleet-api';
 import { useFleet } from '../fleet-context';
 
 /** Must match the `--dev-1` … `--dev-6` tokens in styles.css. */
-export const DEVICE_COLOR_COUNT = 6;
+const DEVICE_COLOR_COUNT = 6;
 
 export function deviceColorIndex(devices: DeviceState[], deviceId: string): number {
   const index = devices.findIndex((d) => d.id === deviceId);

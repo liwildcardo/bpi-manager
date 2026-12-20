@@ -184,9 +184,26 @@ export default function LogsTab({ onNavigate }: LogsTabProps): JSX.Element {
   const [kind, setKind] = useState<FleetExportKind>('samples');
   const [clientType, setClientType] = useState<FleetExportClientType>('all');
   const [range, setRange] = useState<{ from: string; to: string }>(initialRange);
+  // True once the user edited either end of the range. While untouched the
+  // default stays "the last 30 minutes": it is refreshed on a timer and again
+  // right before export, so a stale mount-time `to` is never sent.
+  const [rangeTouched, setRangeTouched] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [outcome, setOutcome] = useState<ExportOutcome | null>(null);
+
+  // Any form edit invalidates the previous export error (it described the old
+  // inputs).
+  useEffect(() => {
+    setError(null);
+  }, [kind, clientType, range.from, range.to]);
+
+  // Keep the untouched default range honest while the page stays open.
+  useEffect(() => {
+    if (rangeTouched) return undefined;
+    const timer = setInterval(() => setRange(initialRange()), 30_000);
+    return () => clearInterval(timer);
+  }, [rangeTouched]);
 
   const fromEpoch = parseLocalInput(range.from);
   const toEpoch = parseLocalInput(range.to);
@@ -210,10 +227,23 @@ export default function LogsTab({ onNavigate }: LogsTabProps): JSX.Element {
     if (busy || emptyScope || rangeError !== null || fromEpoch === null || toEpoch === null) {
       return;
     }
+    // The user never touched the range: export the last 30 minutes as of now
+    // (not as of when the page mounted) and show that range in the inputs.
+    let exportFrom = fromEpoch;
+    let exportTo = toEpoch;
+    if (!rangeTouched) {
+      const fresh = initialRange();
+      const freshFrom = parseLocalInput(fresh.from);
+      const freshTo = parseLocalInput(fresh.to);
+      if (freshFrom === null || freshTo === null) return;
+      setRange(fresh);
+      exportFrom = freshFrom;
+      exportTo = freshTo;
+    }
     const payload: FleetExportPayload = {
       kind,
-      from: fromEpoch,
-      to: toEpoch,
+      from: exportFrom,
+      to: exportTo,
       // Event exports ignore the filter, but the payload always carries it.
       client_type: clientType,
     };
@@ -350,9 +380,10 @@ export default function LogsTab({ onNavigate }: LogsTabProps): JSX.Element {
                   type="datetime-local"
                   step={1}
                   value={range.from}
-                  onChange={(event) =>
-                    setRange((prev) => ({ ...prev, from: event.target.value }))
-                  }
+                  onChange={(event) => {
+                    setRangeTouched(true);
+                    setRange((prev) => ({ ...prev, from: event.target.value }));
+                  }}
                   disabled={busy}
                   status={rangeError ? 'error' : undefined}
                   data-logs-from="1"
@@ -366,7 +397,10 @@ export default function LogsTab({ onNavigate }: LogsTabProps): JSX.Element {
                   type="datetime-local"
                   step={1}
                   value={range.to}
-                  onChange={(event) => setRange((prev) => ({ ...prev, to: event.target.value }))}
+                  onChange={(event) => {
+                    setRangeTouched(true);
+                    setRange((prev) => ({ ...prev, to: event.target.value }));
+                  }}
                   disabled={busy}
                   status={rangeError ? 'error' : undefined}
                   data-logs-to="1"

@@ -48,18 +48,6 @@ export const PAGE_KEYS: readonly PageKey[] = [
   'logs',
 ];
 
-/** i18n key for each page's display label. */
-export const PAGE_LABELS: Record<PageKey, string> = {
-  overview: 'nav_overview',
-  devices: 'nav_devices',
-  wireless: 'nav_wireless',
-  wired: 'nav_wired',
-  simulation: 'nav_simulation',
-  monitor: 'nav_monitor',
-  capture: 'nav_capture',
-  logs: 'nav_logs',
-};
-
 interface NavItem {
   key: PageKey;
   labelKey: string;

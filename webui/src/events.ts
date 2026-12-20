@@ -10,7 +10,7 @@
  *   {type:"state", ...AppState, device_id?}
  *   {type:"vifs", items: VifStatus[], device_id?}
  *   {type:"wired", items: WiredClientStatus[], device_id?}
- *   {type:"capture-stats", iface, state, packets, size_bytes, channel?, device_id?}
+ *   {type:"capture-stats", iface, state, packets, size_bytes, channel?, bandwidth?, device_id?}
  *   {type:"scan", radio, aps: ApInfo[], device_id?}
  *   {type:"sim-progress", client_type, running, rows: SimRow[], device_id?}
  *   {type:"monitor", device_id, rows: Record<string, unknown>[]}
@@ -75,6 +75,7 @@ export interface CaptureStatsEvent {
   packets: number;
   size_bytes: number;
   channel?: number;
+  bandwidth?: string;
 }
 
 export interface ScanEvent {

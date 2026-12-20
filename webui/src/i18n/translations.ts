@@ -17,7 +17,6 @@ export const translations: Translations = {
   username: { en: 'Username:', zh: '用户名:' },
   password: { en: 'Password:', zh: '密码:' },
   connect: { en: 'Connect', zh: '连接' },
-  connect_hint: { en: 'Enter the device address and connect.', zh: '填写设备地址后点击连接。' },
   disconnect: { en: 'Disconnect', zh: '断开' },
   disconnected: { en: 'Disconnected', zh: '未连接' },
   connected: { en: 'Connected', zh: '已连接' },
@@ -274,7 +273,6 @@ export const translations: Translations = {
   cap_idle: { en: 'Idle', zh: '空闲' },
 
   // ── Web-only keys ──────────────────────────────────────────────
-  app_title: { en: 'BPi VIF Manager', zh: 'BPi VIF Manager' },
   exit: { en: 'Exit', zh: '退出' },
   exit_confirm_title: { en: 'Confirm Exit', zh: '退出确认' },
   exit_confirm: {
@@ -319,27 +317,18 @@ export const translations: Translations = {
   cap_browse_roots: { en: 'This PC', zh: '此电脑' },
   busy: { en: 'Busy...', zh: '处理中...' },
   wired_deleted: { en: 'Wired clients deleted.', zh: '有线客户端已删除。' },
-  wired_create_failed: {
-    en: 'Create wired clients failed: {error}',
-    zh: '创建有线客户端失败: {error}',
-  },
   wired_delete_failed: {
     en: 'Delete wired clients failed: {error}',
     zh: '删除有线客户端失败: {error}',
   },
-  cap_started_ok: { en: 'Capture started.', zh: '抓包已开始。' },
   cap_stopped_ok: { en: 'Capture stopped.', zh: '抓包已停止。' },
   cap_start_failed: { en: 'Start capture failed: {error}', zh: '开始抓包失败: {error}' },
   cap_stop_failed: { en: 'Stop capture failed: {error}', zh: '停止抓包失败: {error}' },
   // Business simulation (download)
-  sim_title: { en: 'Business Simulation', zh: '业务仿真' },
   sim_type: { en: 'Type:', zh: '业务类型:' },
   sim_type_download: { en: 'Large File Download', zh: '大文件下载' },
   sim_url: { en: 'Download URL:', zh: '下载链接:' },
   sim_rate_limit: { en: 'Per-client limit (Mbps):', zh: '单客户端限速(Mbps):' },
-  sim_start_selected: { en: 'Run Selected', zh: '按选中执行' },
-  sim_start_all: { en: 'Run All', zh: '全部执行' },
-  sim_stop: { en: 'Stop', zh: '停止' },
   sim_status_queued: { en: 'Queued', zh: '排队中' },
   sim_status_running: { en: 'Downloading', zh: '下载中' },
   sim_status_success: { en: 'Success', zh: '下载成功' },
@@ -706,6 +695,17 @@ export const translations: Translations = {
     en: 'No client progress rows have arrived yet.',
     zh: '尚未收到客户端进度行。',
   },
+  // Simulate selected clients (Wireless / Wired selection toolbars)
+  sim_selected_action: { en: 'Simulate selected', zh: '仿真所选' },
+  sim_selected_title: { en: 'Simulate selected clients', zh: '仿真所选客户端' },
+  sim_selected_hint: {
+    en: 'Starts a download simulation on the selected {type} clients only: {clients} client(s) on {devices} device(s).',
+    zh: '仅在所选{type}客户端上启动下载仿真：{devices} 台设备上的 {clients} 个客户端。',
+  },
+  sim_selected_started: {
+    en: 'Simulation started for {clients} selected client(s) on {devices} device(s).',
+    zh: '已为 {devices} 台设备上的 {clients} 个所选客户端启动仿真。',
+  },
   // Top bar aggregation (fleet sim buttons)
   top_sim_starting: { en: 'Starting simulation…', zh: '正在启动仿真…' },
   top_sim_stopping: { en: 'Stopping simulation…', zh: '正在停止仿真…' },
@@ -968,7 +968,6 @@ export const translations: Translations = {
     en: 'Writes one CSV of log events recorded for the scoped devices.',
     zh: '生成一份作用域内设备日志事件的 CSV。',
   },
-  logs_range_label: { en: 'Time range (local time)', zh: '时间范围（本机时间）' },
   logs_from_label: { en: 'From', zh: '开始时间' },
   logs_to_label: { en: 'To', zh: '结束时间' },
   logs_range_hint: {

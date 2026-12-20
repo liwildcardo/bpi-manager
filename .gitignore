@@ -33,3 +33,7 @@ pytest-of-tplink/
 
 # Worktrees
 .worktrees/
+
+# Local scratch / recon artifacts
+/.tmp/
+/.recon/

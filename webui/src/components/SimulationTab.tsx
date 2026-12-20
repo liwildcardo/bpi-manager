@@ -96,7 +96,22 @@ const SIM_TONE: Record<SimState, ChipTone> = {
 /** Order the per-device status breakdown is shown in. */
 const ROW_STATES: SimState[] = ['running', 'queued', 'success', 'failed', 'stopped'];
 
-type SimProgress = { running: boolean; rows: SimRow[] };
+type SimProgress = {
+  running: boolean;
+  rows: SimRow[];
+  /**
+   * True once a progress snapshot for this run was received (SSE push or
+   * hydration GET) — including an empty row list. Distinguishes "no progress
+   * yet" (fall back to the start result) from "rows were received and are now
+   * empty" (e.g. the user deleted the last finished row).
+   */
+  received: boolean;
+  /**
+   * Last non-empty status of the run (terminal kinds only), kept after all
+   * rows are deleted so the row does not flip back to 已启动 / invent success.
+   */
+  lastKind?: SimDeviceStatus;
+};
 type SimProgressMap = Record<string, Partial<Record<SimClientType, SimProgress>>>;
 type SimOutcomeMap = Record<string, FanoutDeviceResult<FleetSimDeviceResult>>;
 /** Per-client detail row inside an expanded device row. */
@@ -110,6 +125,10 @@ interface SimDeviceRow {
   running: boolean;
   /** Client rows of the latest SSE progress push for this type. */
   rows: SimRow[];
+  /** A progress snapshot exists for this run (rows were pushed/hydrated). */
+  progressKnown: boolean;
+  /** Last non-empty terminal status, used when every row was deleted. */
+  lastKind?: SimDeviceStatus;
 }
 
 type SimDeviceStatus =
@@ -173,43 +192,81 @@ function runResultsFrom(perDevice: SimOutcomeMap): RunResult<unknown>[] {
   );
 }
 
+/** Status derived purely from the client rows of the latest progress snapshot. */
+function kindFromRows(rows: SimRow[]): SimDeviceStatus {
+  if (rows.length === 0) return 'idle';
+  if (rows.some((r) => r.state === 'running')) return 'running';
+  if (rows.some((r) => r.state === 'queued')) return 'queued';
+  const failed = rows.filter((r) => r.state === 'failed').length;
+  if (failed > 0) return failed === rows.length ? 'failed' : 'partial';
+  if (rows.some((r) => r.state === 'stopped')) return 'stopped';
+  return 'success';
+}
+
+const STATUS_VIEWS: Record<SimDeviceStatus, SimStatusView> = {
+  idle: { kind: 'idle', tone: 'neutral', pulse: false, labelKey: 'sim_device_idle' },
+  started: { kind: 'started', tone: 'ok', pulse: false, labelKey: 'sim_device_started' },
+  error: { kind: 'error', tone: 'bad', pulse: false, labelKey: 'sim_device_error' },
+  running: { kind: 'running', tone: 'live', pulse: true, labelKey: 'sim_status_running' },
+  queued: { kind: 'queued', tone: 'neutral', pulse: false, labelKey: 'sim_status_queued' },
+  success: { kind: 'success', tone: 'ok', pulse: false, labelKey: 'sim_status_success' },
+  failed: { kind: 'failed', tone: 'bad', pulse: false, labelKey: 'sim_status_failed' },
+  partial: { kind: 'partial', tone: 'bad', pulse: false, labelKey: 'sim_device_partial' },
+  stopped: { kind: 'stopped', tone: 'warn', pulse: false, labelKey: 'sim_status_stopped' },
+};
+
+/** Only settled kinds are remembered across the "all rows deleted" state. */
+function settledKind(kind: SimDeviceStatus | undefined): SimDeviceStatus | undefined {
+  if (kind === 'success' || kind === 'failed' || kind === 'partial' || kind === 'stopped') {
+    return kind;
+  }
+  return undefined;
+}
+
+/**
+ * Store one progress snapshot (SSE push or hydration GET) for a device/type.
+ * `received` is set even when `rows` is empty; `lastKind` keeps the last
+ * non-empty settled status so deleting every row does not turn the run back
+ * into 已启动.
+ */
+function withProgress(
+  prev: SimProgressMap,
+  deviceId: string,
+  type: SimClientType,
+  running: boolean,
+  rows: SimRow[]
+): SimProgressMap {
+  const current = prev[deviceId]?.[type];
+  const kind = rows.length > 0 ? kindFromRows(rows) : undefined;
+  const lastKind = settledKind(kind) ?? current?.lastKind;
+  return {
+    ...prev,
+    [deviceId]: {
+      ...prev[deviceId],
+      [type]: { running, rows, received: true, ...(lastKind ? { lastKind } : {}) },
+    },
+  };
+}
+
 /**
  * Per-device status for the selected client type. Result-level failure always
  * wins (the user just tried to start and it failed); otherwise live SSE rows
- * decide running/queued/terminal, then a done result without rows yet shows
- * 已启动 and a device with neither is 未启动.
+ * decide running/queued/terminal. When rows were received for the run and are
+ * now empty (the last finished row was deleted), keep the run's last settled
+ * status instead of falling back to 已启动; a done result without any progress
+ * snapshot yet still shows 已启动, and a device with neither is 未启动.
  */
 function simStatusFor(row: SimDeviceRow): SimStatusView {
-  if (row.outcome?.state === 'error') {
-    return { kind: 'error', tone: 'bad', pulse: false, labelKey: 'sim_device_error' };
+  if (row.outcome?.state === 'error') return STATUS_VIEWS.error;
+  if (row.rows.length > 0) return STATUS_VIEWS[kindFromRows(row.rows)];
+  if (row.running) return STATUS_VIEWS.running;
+  if (row.progressKnown) {
+    // Rows were received for this run and are empty now (the last finished
+    // entry was deleted): keep the last settled status, never 已启动.
+    return STATUS_VIEWS[settledKind(row.lastKind) ?? 'idle'];
   }
-  const rows = row.rows;
-  if (rows.length === 0) {
-    if (row.running) {
-      return { kind: 'running', tone: 'live', pulse: true, labelKey: 'sim_status_running' };
-    }
-    if (row.outcome?.state === 'done') {
-      return { kind: 'started', tone: 'ok', pulse: false, labelKey: 'sim_device_started' };
-    }
-    return { kind: 'idle', tone: 'neutral', pulse: false, labelKey: 'sim_device_idle' };
-  }
-  if (rows.some((r) => r.state === 'running')) {
-    return { kind: 'running', tone: 'live', pulse: true, labelKey: 'sim_status_running' };
-  }
-  if (rows.some((r) => r.state === 'queued')) {
-    return { kind: 'queued', tone: 'neutral', pulse: false, labelKey: 'sim_status_queued' };
-  }
-  const failed = rows.filter((r) => r.state === 'failed').length;
-  if (failed > 0) {
-    if (failed === rows.length) {
-      return { kind: 'failed', tone: 'bad', pulse: false, labelKey: 'sim_status_failed' };
-    }
-    return { kind: 'partial', tone: 'bad', pulse: false, labelKey: 'sim_device_partial' };
-  }
-  if (rows.some((r) => r.state === 'stopped')) {
-    return { kind: 'stopped', tone: 'warn', pulse: false, labelKey: 'sim_status_stopped' };
-  }
-  return { kind: 'success', tone: 'ok', pulse: false, labelKey: 'sim_status_success' };
+  if (row.outcome?.state === 'done') return STATUS_VIEWS.started;
+  return STATUS_VIEWS.idle;
 }
 
 /**
@@ -249,6 +306,13 @@ export default function SimulationTab({ onNavigate }: SimulationTabProps): JSX.E
 
   const scopedIds = useMemo(() => scoped.map((d) => d.id), [scoped]);
   const scopeKey = scopedIds.join('\u0001');
+  // Re-hydrate when a device connects: its status GET may have failed while it
+  // was offline, and the run started on it (e.g. from the top bar) then has
+  // rows the page has never seen.
+  const connectedKey = scoped
+    .filter((d) => d.connected)
+    .map((d) => d.id)
+    .join('\u0001');
 
   // Seed the form from the last successfully started config so reopening the
   // page (or the persisted localStorage entry) picks up where the user left off.
@@ -275,13 +339,9 @@ export default function SimulationTab({ onNavigate }: SimulationTabProps): JSX.E
       const rows = Array.isArray(event.rows) ? event.rows : [];
       const key = `${deviceId}\u0001${type}`;
       sseVersionRef.current[key] = (sseVersionRef.current[key] ?? 0) + 1;
-      setProgress((prev) => ({
-        ...prev,
-        [deviceId]: {
-          ...prev[deviceId],
-          [type]: { running: Boolean(event.running), rows },
-        },
-      }));
+      setProgress((prev) =>
+        withProgress(prev, deviceId, type, Boolean(event.running), rows)
+      );
     });
   }, []);
 
@@ -295,39 +355,51 @@ export default function SimulationTab({ onNavigate }: SimulationTabProps): JSX.E
   // bumps the version and discards the older snapshot.
   useEffect(() => {
     const token = (scopeTokenRef.current += 1);
-    if (scopedIds.length === 0) return;
+    if (scopedIds.length === 0) return undefined;
+    const timers: ReturnType<typeof setTimeout>[] = [];
     const types: SimClientType[] = ['wired', 'wireless'];
+
+    const hydrate = (deviceId: string, type: SimClientType, attempt: number): void => {
+      const key = `${deviceId}\u0001${type}`;
+      const sseVersion = sseVersionRef.current[key] ?? 0;
+      void apiGetSimulationStatus(deviceId, type)
+        .then((status) => {
+          if (scopeTokenRef.current !== token) return; // scope changed / unmounted
+          if ((sseVersionRef.current[key] ?? 0) !== sseVersion) return; // SSE won
+          const rows = Array.isArray(status?.rows) ? status.rows : [];
+          setProgress((prev) =>
+            withProgress(prev, deviceId, type, Boolean(status?.running), rows)
+          );
+        })
+        .catch(() => {
+          // A transient failure (e.g. a reconnect race) must not leave the
+          // page without rows until remount: retry once after a short delay,
+          // unless SSE already delivered a fresher snapshot for this key.
+          // Permanently offline/removed devices simply stay on their last-known
+          // rows and never break the page.
+          if (scopeTokenRef.current !== token || attempt > 0) return;
+          const retry = setTimeout(() => {
+            if (scopeTokenRef.current !== token) return;
+            if ((sseVersionRef.current[key] ?? 0) !== sseVersion) return;
+            hydrate(deviceId, type, attempt + 1);
+          }, 1500);
+          timers.push(retry);
+        });
+    };
+
     for (const deviceId of scopedIds) {
-      for (const type of types) {
-        const key = `${deviceId}\u0001${type}`;
-        const sseVersion = sseVersionRef.current[key] ?? 0;
-        void apiGetSimulationStatus(deviceId, type)
-          .then((status) => {
-            if (scopeTokenRef.current !== token) return; // scope changed / unmounted
-            if ((sseVersionRef.current[key] ?? 0) !== sseVersion) return; // SSE won
-            const rows = Array.isArray(status?.rows) ? status.rows : [];
-            setProgress((prev) => ({
-              ...prev,
-              [deviceId]: {
-                ...prev[deviceId],
-                [type]: { running: Boolean(status?.running), rows },
-              },
-            }));
-          })
-          .catch(() => {
-            /* best effort: an offline/removed device keeps its SSE/last-known
-               rows and never breaks the page */
-          });
-      }
+      for (const type of types) hydrate(deviceId, type, 0);
     }
     return () => {
-      // Invalidate in-flight hydration when the scope changes or we unmount.
+      // Invalidate in-flight hydration and pending retries on scope change/unmount.
       scopeTokenRef.current += 1;
+      for (const timer of timers) clearTimeout(timer);
     };
     // `scopedIds` is fully described by `scopeKey`; the array identity changes
     // every render, so the effect keys on the stable joined key instead.
+    // `connectedKey` re-hydrates when a device connects.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [scopeKey]);
+  }, [scopeKey, connectedKey]);
 
   // A scope change invalidates the previous action's per-device summary (the
   // table keeps showing the last start result/progress of devices still in
@@ -356,6 +428,8 @@ export default function SimulationTab({ onNavigate }: SimulationTabProps): JSX.E
         outcome: outcomesForType[d.id],
         running: progress[d.id]?.[clientType]?.running ?? false,
         rows: progress[d.id]?.[clientType]?.rows ?? [],
+        progressKnown: Boolean(progress[d.id]?.[clientType]),
+        lastKind: progress[d.id]?.[clientType]?.lastKind,
       })),
     [scoped, outcomesForType, progress, clientType]
   );
@@ -415,6 +489,24 @@ export default function SimulationTab({ onNavigate }: SimulationTabProps): JSX.E
       const fanout = parseFanout(job.result);
       const perDevice = fanout?.per_device ?? {};
       setSimOutcomes(type, perDevice);
+      // A previous run whose rows were all deleted leaves an empty progress
+      // snapshot behind. Drop those stale empty entries for the devices that
+      // just started so they show 已启动 until the new run's first push — a
+      // non-empty snapshot (the new rows already arrived over SSE) is kept.
+      setProgress((prev) => {
+        let next = prev;
+        for (const [id, entry] of Object.entries(perDevice)) {
+          if (entry.state !== 'done') continue;
+          if ((next[id]?.[type]?.rows.length ?? -1) !== 0) continue;
+          const byType = { ...next[id] };
+          delete byType[type];
+          const copy = { ...next };
+          if (Object.keys(byType).length === 0) delete copy[id];
+          else copy[id] = byType;
+          next = copy;
+        }
+        return next;
+      });
       const results = runResultsFrom(perDevice);
       const ok = results.filter((r) => r.ok).length;
       const failed = results.length - ok;
@@ -482,7 +574,7 @@ export default function SimulationTab({ onNavigate }: SimulationTabProps): JSX.E
       if (settled.size > 0) {
         setProgress((prev) => {
           let changed = false;
-          const next: SimProgressMap = { ...prev };
+          let next = prev;
           for (const id of settled) {
             const current = prev[id]?.[type];
             if (!current) continue;
@@ -491,17 +583,12 @@ export default function SimulationTab({ onNavigate }: SimulationTabProps): JSX.E
             );
             if (!stillActive) continue;
             changed = true;
-            next[id] = {
-              ...prev[id],
-              [type]: {
-                running: false,
-                rows: current.rows.map((item) =>
-                  item.state === 'running' || item.state === 'queued'
-                    ? { ...item, state: 'stopped' as const, speed_bps: 0 }
-                    : item
-                ),
-              },
-            };
+            const rows = current.rows.map((item) =>
+              item.state === 'running' || item.state === 'queued'
+                ? { ...item, state: 'stopped' as const, speed_bps: 0 }
+                : item
+            );
+            next = withProgress(next, id, type, false, rows);
           }
           return changed ? next : prev;
         });
@@ -548,9 +635,15 @@ export default function SimulationTab({ onNavigate }: SimulationTabProps): JSX.E
           let main = '—';
           let sub: string[] = [];
           // Current SSE rows are the live count (they drop when a finished
-          // entry is deleted); before the first push, use the start result.
+          // entry is deleted). When rows were received and are now empty, show
+          // 0 — never fall back to the old started + queued result. Only before
+          // the first progress snapshot may the start result be shown.
           if (row.rows.length > 0) {
             main = String(row.rows.length);
+          } else if (row.outcome?.state === 'error') {
+            main = '—';
+          } else if (row.progressKnown) {
+            main = '0';
           } else if (result) {
             main = String(toCount(result.started) + toCount(result.queued));
           }

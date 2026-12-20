@@ -42,8 +42,6 @@ export interface MonitorSamplesState {
   loading: boolean;
   error: string | null;
   reload: () => void;
-  /** Epoch seconds of the last live `monitor` batch accepted (or null). */
-  lastEventAt: number | null;
 }
 
 export function useMonitorSamples(scopedIds: readonly string[]): MonitorSamplesState {
@@ -57,7 +55,6 @@ export function useMonitorSamples(scopedIds: readonly string[]): MonitorSamplesS
   const [samples, setSamples] = useState<MonitorSample[]>([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [lastEventAt, setLastEventAt] = useState<number | null>(null);
   const [reloadTick, setReloadTick] = useState(0);
   // Which scope the latest history request settled for. Combined with
   // `loading`, this keeps the very first render after a scope change in the
@@ -131,7 +128,6 @@ export function useMonitorSamples(scopedIds: readonly string[]): MonitorSamplesS
         const scoped = prev.filter((row) => scopeRef.current.has(row.device_id));
         return mergeMonitorSamples(scoped, rows, now);
       });
-      setLastEventAt(now);
     };
     const off = on('monitor', (event) => {
       const deviceId = event.device_id;
@@ -175,8 +171,7 @@ export function useMonitorSamples(scopedIds: readonly string[]): MonitorSamplesS
       loading: loading || pendingScope,
       error,
       reload,
-      lastEventAt,
     }),
-    [samples, loading, pendingScope, error, reload, lastEventAt]
+    [samples, loading, pendingScope, error, reload]
   );
 }

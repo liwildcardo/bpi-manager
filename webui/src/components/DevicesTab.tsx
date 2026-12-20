@@ -4,7 +4,9 @@
  *   - table: lamp / host / name / client count / online / actions
  *     (details · test connection · edit · disconnect · solo · remove);
  *   - clicking a row (or 详情) expands the per-device `DeviceDetail` row —
- *     system info, temperatures, fan, LAN IP and APK install;
+ *     system info, temperatures, fan, LAN IP and APK install. Above 200 devices
+ *     the table switches to AntD's virtual body (spec §5.8; expandable rows are
+ *     incompatible with virtual), and the same detail opens in a Drawer;
  *   - ＋添加路由器 / 编辑 share one modal (host, username defaulting to root,
  *     password, name) with a 测试连接 button backed by `apiTestConnection`;
  *   - 移除 first asks for confirmation with the destructive cleanup warning and
@@ -28,6 +30,7 @@ import {
   Alert,
   App as AntdApp,
   Button,
+  Drawer,
   Input,
   Modal,
   Table,
@@ -48,10 +51,38 @@ import {
 } from '../fleet-api';
 import { useFleet } from '../fleet-context';
 import { useI18n } from '../i18n';
+import { useTableWidth } from '../use-table-width';
 import StatusChip from './StatusChip';
 import DeviceDetail from './DeviceDetail';
 
 type FormMode = 'add' | 'edit' | 'test';
+
+/** Above this many inventory rows the table switches to AntD's virtual body. */
+const VIRTUAL_THRESHOLD = 200;
+/** Minimum column widths used in virtual mode (the host/name columns grow with
+ *  the wrapper; every column needs a numeric width and the sum must equal the
+ *  numeric scroll.x). */
+const VIRTUAL_COL_WIDTHS = {
+  lamp: 58,
+  host: 200,
+  name: 200,
+  clients: 96,
+  online: 118,
+  actions: 420,
+} as const;
+const VIRTUAL_TABLE_X =
+  VIRTUAL_COL_WIDTHS.lamp +
+  VIRTUAL_COL_WIDTHS.host +
+  VIRTUAL_COL_WIDTHS.name +
+  VIRTUAL_COL_WIDTHS.clients +
+  VIRTUAL_COL_WIDTHS.online +
+  VIRTUAL_COL_WIDTHS.actions;
+/** Fixed columns that do not flex in virtual mode. */
+const VIRTUAL_FIXED_WIDTH =
+  VIRTUAL_COL_WIDTHS.lamp +
+  VIRTUAL_COL_WIDTHS.clients +
+  VIRTUAL_COL_WIDTHS.online +
+  VIRTUAL_COL_WIDTHS.actions;
 
 interface FormState {
   mode: FormMode;
@@ -358,9 +389,20 @@ export default function DevicesTab(): JSX.Element {
   // `fleet.devices[].username` is the session snapshot and may be empty/stale.
   const inventoryRef = useRef<Record<string, DeviceRecord>>({});
   const disconnectingRef = useRef<Set<string>>(new Set());
+  // AntD virtual tables need a numeric scroll.x and explicit column widths; the
+  // wrapper width is observed so virtual body rows fill it exactly (same
+  // approach as the merged client tables). Non-virtual mode ignores the value.
+  const [tableRef, tableWidth] = useTableWidth(VIRTUAL_TABLE_X);
 
   const devices = fleet.devices;
   const onlineCount = devices.filter((d) => d.online || d.connected).length;
+  // >200 devices: virtual body (no expandable rows); DeviceDetail moves to a
+  // Drawer opened by the same 详情 button / row click.
+  const virtual = devices.length > VIRTUAL_THRESHOLD;
+  const virtualTableX = Math.max(VIRTUAL_TABLE_X, tableWidth);
+  const virtualHostWidth = Math.floor((virtualTableX - VIRTUAL_FIXED_WIDTH) / 2);
+  const virtualNameWidth = virtualTableX - VIRTUAL_FIXED_WIDTH - virtualHostWidth;
+  const drawerDevice = selectedId ? devices.find((d) => d.id === selectedId) : undefined;
 
   // Warm the cache on mount; opening Edit/Test re-fetches the list anyway.
   useEffect(() => {
@@ -508,7 +550,7 @@ export default function DevicesTab(): JSX.Element {
     {
       title: t('dev_col_lamp'),
       key: 'lamp',
-      width: 58,
+      width: VIRTUAL_COL_WIDTHS.lamp,
       render: (_value, d) => (
         <span className="devices__lamp-wrap">
           <span
@@ -522,12 +564,14 @@ export default function DevicesTab(): JSX.Element {
       title: t('dev_host'),
       dataIndex: 'host',
       key: 'host',
+      width: virtual ? virtualHostWidth : undefined,
       render: (_value, d) => <span className="devices__host mono">{d.host}</span>,
     },
     {
       title: t('dev_name'),
       dataIndex: 'name',
       key: 'name',
+      width: virtual ? virtualNameWidth : undefined,
       render: (_value, d) =>
         d.name ? (
           <span className="devices__name" title={d.name}>
@@ -540,7 +584,7 @@ export default function DevicesTab(): JSX.Element {
     {
       title: t('dev_col_clients'),
       key: 'clients',
-      width: 96,
+      width: VIRTUAL_COL_WIDTHS.clients,
       align: 'right',
       render: (_value, d) =>
         d.online || d.connected ? (
@@ -554,7 +598,7 @@ export default function DevicesTab(): JSX.Element {
     {
       title: t('dev_col_online'),
       key: 'online',
-      width: 118,
+      width: VIRTUAL_COL_WIDTHS.online,
       render: (_value, d) => {
         const online = d.online || d.connected;
         return (
@@ -575,6 +619,7 @@ export default function DevicesTab(): JSX.Element {
       title: t('dev_col_actions'),
       key: 'actions',
       align: 'right',
+      width: virtual ? VIRTUAL_COL_WIDTHS.actions : undefined,
       render: (_value, d) => {
         const online = d.online || d.connected;
         const expanded = selectedId === d.id;
@@ -623,7 +668,9 @@ export default function DevicesTab(): JSX.Element {
               className="devices__act devices__act--solo"
               data-action="dev-solo"
               aria-pressed={isSolo}
-              disabled={!online}
+              // Offline soloed devices must remain un-soloable (restore the
+              // previous scope), so only block soloing an offline channel.
+              disabled={!online && !isSolo}
               title={isSolo ? t('ch_restore') : t('ch_solo_hint')}
               onClick={() => solo(d.id)}
             >
@@ -705,7 +752,7 @@ export default function DevicesTab(): JSX.Element {
           </button>
         </div>
       ) : (
-        <div className="devices__table-wrap" data-devices-table="1">
+        <div className="devices__table-wrap" data-devices-table="1" ref={tableRef}>
           <Table<DeviceState>
             className="devices__table"
             rowKey="id"
@@ -713,22 +760,41 @@ export default function DevicesTab(): JSX.Element {
             dataSource={devices}
             pagination={false}
             size="middle"
+            virtual={virtual}
+            scroll={virtual ? { x: virtualTableX, y: 560 } : undefined}
             rowClassName={(d) =>
               selectedId === d.id ? 'devices__row devices__row--open' : 'devices__row'
             }
             onRow={(d) => ({ onClick: () => toggleDetail(d.id) })}
-            expandable={{
-              // rc-table keeps a previously expanded row mounted (hidden) even
-              // after it is collapsed; render nothing unless it is the open
-              // one so the 5s system-info poll stops when the detail is closed.
-              expandedRowRender: (d) =>
-                selectedId === d.id ? <DeviceDetail deviceId={d.id} /> : null,
-              expandedRowKeys: selectedId ? [selectedId] : [],
-              showExpandColumn: false,
-            }}
+            expandable={
+              virtual
+                ? undefined
+                : {
+                    // rc-table keeps a previously expanded row mounted (hidden) even
+                    // after it is collapsed; render nothing unless it is the open
+                    // one so the 5s system-info poll stops when the detail is closed.
+                    expandedRowRender: (d) =>
+                      selectedId === d.id ? <DeviceDetail deviceId={d.id} /> : null,
+                    expandedRowKeys: selectedId ? [selectedId] : [],
+                    showExpandColumn: false,
+                  }
+            }
           />
         </div>
       )}
+
+      {virtual ? (
+        <Drawer
+          className="devices__drawer"
+          open={selectedId !== null}
+          onClose={() => setSelectedId(null)}
+          title={drawerDevice ? targetLabel(drawerDevice) : t('dev_detail_title')}
+          width={760}
+          destroyOnClose
+        >
+          {selectedId ? <DeviceDetail deviceId={selectedId} /> : null}
+        </Drawer>
+      ) : null}
 
       {formState ? (
         <DeviceFormModal

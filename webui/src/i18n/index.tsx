@@ -1,6 +1,8 @@
 /**
- * React i18n context. Language is persisted in localStorage and mirrored
- * to the backend via POST /api/language (see NavRail).
+ * React i18n context. Once the user picks a language it is persisted in
+ * localStorage (the source of truth) and mirrored to the backend via
+ * POST /api/language (see NavRail). A fresh browser without a stored choice is
+ * seeded from `fleet.language` by FleetProvider on its first fleet-state load.
  */
 
 import React, { createContext, useCallback, useContext, useMemo, useState } from 'react';
@@ -10,14 +12,23 @@ export type { Lang };
 
 const STORAGE_KEY = 'bpi-vif-manager-lang';
 
-export function loadLang(): Lang {
+function storedLang(): Lang | null {
   try {
     const saved = localStorage.getItem(STORAGE_KEY);
     if (saved === 'en' || saved === 'zh') return saved;
   } catch {
     /* localStorage unavailable */
   }
-  return 'en';
+  return null;
+}
+
+export function loadLang(): Lang {
+  return storedLang() ?? 'en';
+}
+
+/** True when the user already has an explicit stored language choice. */
+export function hasStoredLang(): boolean {
+  return storedLang() !== null;
 }
 
 export type TParams = Record<string, string | number>;

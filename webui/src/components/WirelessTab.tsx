@@ -30,12 +30,14 @@ import {
   apiRefreshVifs,
   apiScan,
   apiSetPollInterval,
+  apiStartSimulation,
   type ApInfo,
   type DeviceState,
   type VifStatus,
 } from '../fleet-api';
 import { useFleet } from '../fleet-context';
 import { runAcross, runErrorText, type RunResult } from '../fleet-run';
+import { downloadPresets } from '../data/downloadPresets';
 import { bandLabel } from '../format';
 import { downloadCsv, fileStamp, toCsv } from '../exportCsv';
 import { useI18n } from '../i18n';
@@ -45,12 +47,13 @@ import type { PageKey } from './NavRail';
 import DeviceTag, { deviceLabel } from './DeviceTag';
 import Panel from './Panel';
 import RunSummary from './RunSummary';
+import SimulateSelectedModal from './SimulateSelectedModal';
 import StatusChip, { type ChipTone } from './StatusChip';
 
 const { Text } = Typography;
 
 type VifRow = VifStatus & { device_id: string };
-type BusyOp = 'delete' | 'reconnect' | 'deleteAll' | 'refresh' | 'poll';
+type BusyOp = 'delete' | 'reconnect' | 'deleteAll' | 'refresh' | 'poll' | 'simulate';
 
 /** Minimum merged-table width; below it the table scrolls sideways. */
 const MIN_TABLE_WIDTH = 860;
@@ -377,7 +380,8 @@ export interface WirelessTabProps {
 export default function WirelessTab({ onNavigate }: WirelessTabProps): JSX.Element {
   const { t } = useI18n();
   const { message } = AntdApp.useApp();
-  const { fleet, scoped, solo, device, loading, error, refresh } = useFleet();
+  const { fleet, scoped, solo, device, loading, error, refresh, lastSimConfig } =
+    useFleet();
 
   const scopedIds = useMemo(() => scoped.map((d) => d.id), [scoped]);
   const scopeKey = scopedIds.join('\u0001');
@@ -402,6 +406,7 @@ export default function WirelessTab({ onNavigate }: WirelessTabProps): JSX.Eleme
 
   const [runResults, setRunResults] = useState<RunResult<unknown>[] | null>(null);
   const [busy, setBusy] = useState<BusyOp | null>(null);
+  const [simOpen, setSimOpen] = useState(false);
   // Latest scope identity: if the scope changes while an action's requests are
   // still in flight, its per-device summary refers to the old scope and is
   // dropped (the scope change already cleared the banner).
@@ -588,6 +593,10 @@ export default function WirelessTab({ onNavigate }: WirelessTabProps): JSX.Eleme
 
   const onApplyPoll = async () => {
     if (busy || scopedIds.length === 0 || !intervalValid) return;
+    // The backend only accepts whole seconds (we send Math.round below): show
+    // the rounded value in the input so 2.5 does not silently become 2 while
+    // the field still displays 2.5.
+    setIntervalSec(intervalSeconds);
     const key = scopeKey;
     setBusy('poll');
     setRunResults(null);
@@ -600,6 +609,39 @@ export default function WirelessTab({ onNavigate }: WirelessTabProps): JSX.Eleme
       finishRun(
         results,
         t('poll_interval_set', { seconds: intervalSeconds, devices: okIds.length })
+      );
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  // ── Simulate selected clients (legacy SimPanel "Run Selected") ──
+  // Selection is grouped per device by `useScopedStatus`; one per-device
+  // `/simulation/start` call per group carries that device's own indices.
+  const onSimulateSelected = async (url: string, rateLimitMbps: number) => {
+    setSimOpen(false);
+    if (busy || selectedByDevice.size === 0) return;
+    const groups = selectedByDevice;
+    const ids = [...groups.keys()];
+    const selectedClients = [...groups.values()].reduce((n, list) => n + list.length, 0);
+    const key = scopeKey;
+    setBusy('simulate');
+    setRunResults(null);
+    try {
+      const results = await runAcross(ids, (id) =>
+        apiStartSimulation(id, {
+          type: 'download',
+          url,
+          rate_limit_mbps: rateLimitMbps,
+          indices: groups.get(id) ?? [],
+          client_type: 'wireless',
+        })
+      );
+      const okIds = results.filter((r) => r.ok).map((r) => r.id);
+      if (scopeKeyRef.current !== key) return;
+      finishRun(
+        results,
+        t('sim_selected_started', { devices: okIds.length, clients: selectedClients })
       );
     } finally {
       setBusy(null);
@@ -757,6 +799,19 @@ export default function WirelessTab({ onNavigate }: WirelessTabProps): JSX.Eleme
               {t('reconnect')}
             </Button>
             <Button
+              loading={busy === 'simulate'}
+              disabled={busy !== null || selectedKeys.length === 0}
+              onClick={() => setSimOpen(true)}
+              data-action="vif-simulate-selected"
+              title={t('sim_selected_hint', {
+                type: t('sim_client_type_wireless'),
+                clients: selectedKeys.length,
+                devices: selectedByDevice.size,
+              })}
+            >
+              {t('sim_selected_action')}
+            </Button>
+            <Button
               danger
               loading={busy === 'deleteAll'}
               disabled={busy !== null || rows.length === 0}
@@ -828,6 +883,16 @@ export default function WirelessTab({ onNavigate }: WirelessTabProps): JSX.Eleme
           onDismiss={() => setRunResults(null)}
         />
       ) : null}
+
+      <SimulateSelectedModal
+        open={simOpen}
+        clientType="wireless"
+        groups={selectedByDevice}
+        defaultUrl={lastSimConfig?.url ?? downloadPresets[0]?.url ?? ''}
+        defaultRate={lastSimConfig?.rate_limit_mbps ?? 1}
+        onCancel={() => setSimOpen(false)}
+        onStart={(url, rate) => void onSimulateSelected(url, rate)}
+      />
 
       {content}
     </div>

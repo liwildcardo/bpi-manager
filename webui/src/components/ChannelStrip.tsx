@@ -9,7 +9,8 @@
  *   by a solo are dimmed but not extinguished.
  *
  * Connection states in the readout area:
- *   - offline (`online=false`, not connected): grey lamp, solo disabled, the
+ *   - offline (`online=false`, not connected): grey lamp, solo disabled unless
+ *     this device is already the solo target (so it can still be restored), the
  *     readout shows 离线 + 重试连接 (POST /devices/{id}/connect);
  *   - online but disconnected (e.g. after the user pressed 断开): green lamp,
  *     readout shows 未连接 + 连接 — never "Connecting…" unless a connect job is
@@ -229,7 +230,9 @@ function Channel({
           type="button"
           className="channel__act channel__act--solo"
           aria-pressed={isSolo}
-          disabled={offline}
+          // A soloed device that goes offline must still be un-soloable:
+          // restore is the only way back to the previous scope.
+          disabled={offline && !isSolo}
           onClick={() => onSolo(d.id)}
           title={isSolo ? t('ch_restore') : t('ch_solo_hint')}
         >
@@ -269,6 +272,7 @@ export default function ChannelStrip({ onNavigate }: ChannelStripProps): JSX.Ele
     connecting: deviceConnecting,
     loading,
     error,
+    refresh,
   } = useFleet();
   const { message } = AntdApp.useApp();
 
@@ -312,12 +316,16 @@ export default function ChannelStrip({ onNavigate }: ChannelStripProps): JSX.Ele
         await apiConnect(id);
       } catch (e) {
         message.error(e instanceof ApiError ? e.message : String(e));
+        // The failure may mean the device went offline (or a stale probe still
+        // says online): re-fetch so `online` and the lamp correct themselves
+        // instead of keeping the pre-connect state.
+        void refresh();
       } finally {
         retryingRef.current.delete(id);
         setRetrying((prev) => ({ ...prev, [id]: false }));
       }
     },
-    [message]
+    [message, refresh]
   );
 
   let emptyText: string;

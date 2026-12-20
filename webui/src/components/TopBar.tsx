@@ -108,22 +108,42 @@ function startedDevicesFrom(
 export default function TopBar({ onNavigate }: TopBarProps): JSX.Element {
   const { t } = useI18n();
   const { message } = AntdApp.useApp();
-  const { fleet, lastSimConfig, setSimOutcomes } = useFleet();
+  const { fleet, scope, lastSimConfig, setSimOutcomes } = useFleet();
+  const scopeKey = scope.ids.join('\u0001');
+  const scopeKeyRef = useRef(scopeKey);
+  scopeKeyRef.current = scopeKey;
   const [now, setNow] = useState(() => new Date());
   const [agg, setAgg] = useState<SimAggregate | null>(null);
   const [localBusy, setLocalBusy] = useState<'start' | 'stop' | null>(null);
+  // Mirror of `localBusy` for the long-lived SSE handler: while a top-bar
+  // action is in flight its own handler applies the terminal result, so a
+  // terminal frame arriving meanwhile (from an older job or a duplicate) must
+  // not overwrite the in-flight aggregate.
+  const localBusyRef = useRef<'start' | 'stop' | null>(null);
   // Fleet simulation jobs started on the simulation page also disable the top
   // bar buttons and show their "in flight" label.
   const [remoteBusy, setRemoteBusy] = useState<'start' | 'stop' | null>(null);
   const remoteTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   // Id of the in-flight fleet sim job whose liveness the safety timer checks.
   const remoteJobRef = useRef<string | null>(null);
+  // Scope the tracked job was started on: its aggregate is only meaningful
+  // while that scope is still current.
+  const jobScopeRef = useRef<string | null>(null);
+  // Clears the tracked job + safety timer (assigned by the job effect below).
+  const clearReconcileRef = useRef<() => void>(() => undefined);
   const busy = localBusy ?? remoteBusy;
 
   useEffect(() => {
     const timer = setInterval(() => setNow(new Date()), 1000);
     return () => clearInterval(timer);
   }, []);
+
+  // A scope change invalidates the last start aggregate (it described the old
+  // scope). A still-running job keeps tracking so its buttons stay disabled;
+  // its terminal result is dropped below if the scope no longer matches.
+  useEffect(() => {
+    setAgg(null);
+  }, [scopeKey]);
 
   // Aggregate progress from every fleet-simulation job (top bar or page).
   // The 120 s timeout is a safety net for a missed terminal SSE frame, but it
@@ -138,6 +158,12 @@ export default function TopBar({ onNavigate }: TopBarProps): JSX.Element {
         remoteTimerRef.current = null;
       }
     };
+    const clearTracking = () => {
+      clearRemoteTimer();
+      remoteJobRef.current = null;
+      jobScopeRef.current = null;
+    };
+    clearReconcileRef.current = clearTracking;
     const applyTerminal = (
       action: 'start' | 'stop',
       state: JobInfo['state'],
@@ -145,8 +171,10 @@ export default function TopBar({ onNavigate }: TopBarProps): JSX.Element {
     ) => {
       setRemoteBusy(null);
       if (action === 'start') {
-        // A new run supersedes the previous run's summary.
-        setAgg(state === 'done' ? aggregateFromResult(result) : null);
+        // A new run supersedes the previous run's summary — unless the scope
+        // changed while it ran, in which case the summary would be stale.
+        const sameScope = jobScopeRef.current === scopeKeyRef.current;
+        setAgg(state === 'done' && sameScope ? aggregateFromResult(result) : null);
       } else if (action === 'stop' && state === 'done') {
         // A stop supersedes the last start summary; nothing is "done" anymore.
         setAgg(null);
@@ -189,14 +217,28 @@ export default function TopBar({ onNavigate }: TopBarProps): JSX.Element {
       if (event.kind !== 'fleet_sim_start' && event.kind !== 'fleet_sim_stop') return;
       const action = event.kind === 'fleet_sim_start' ? 'start' : 'stop';
       if (event.state === 'queued' || event.state === 'running') {
+        // A local start recorded its click-time scope in handleStart; only
+        // remote (simulation-page) jobs adopt the scope at their first event.
+        if (localBusyRef.current === null && remoteJobRef.current !== event.job_id) {
+          jobScopeRef.current = scopeKeyRef.current;
+        }
         remoteJobRef.current = event.job_id;
         setRemoteBusy(action);
         scheduleReconcile(event.job_id, action);
         return;
       }
+      // A top-bar start/stop applies its own terminal result when the awaited
+      // job resolves; ignore frames arriving meanwhile (older job / duplicate).
+      if (localBusyRef.current !== null) return;
       // Ignore a stale terminal frame from an older job while a newer one is
-      // the tracked in-flight job.
+      // the tracked in-flight job (e.g. a page-started run).
       if (remoteJobRef.current !== null && remoteJobRef.current !== event.job_id) return;
+      // A tracked job keeps the scope it started on; a terminal frame whose
+      // running frame was missed (or a duplicate after tracking cleared) is
+      // attributed to the current scope instead of an older job's scope.
+      if (remoteJobRef.current === null || jobScopeRef.current === null) {
+        jobScopeRef.current = scopeKeyRef.current;
+      }
       remoteJobRef.current = null;
       clearRemoteTimer();
       applyTerminal(action, event.state, event.result);
@@ -205,6 +247,7 @@ export default function TopBar({ onNavigate }: TopBarProps): JSX.Element {
       disposed = true;
       off();
       clearRemoteTimer();
+      clearReconcileRef.current = () => undefined;
     };
   }, []);
 
@@ -232,6 +275,8 @@ export default function TopBar({ onNavigate }: TopBarProps): JSX.Element {
     }
     const cfg = lastSimConfig;
     setLocalBusy('start');
+    localBusyRef.current = 'start';
+    jobScopeRef.current = scopeKeyRef.current;
     setAgg(null);
     try {
       const job = await apiFleetSimStart(cfg);
@@ -240,7 +285,9 @@ export default function TopBar({ onNavigate }: TopBarProps): JSX.Element {
       const perDevice = perDeviceFromResult(job.result);
       if (perDevice) setSimOutcomes(cfg.client_type, perDevice);
       const next = aggregateFromResult(job.result);
-      setAgg(next);
+      // The job ran against the scope snapshot taken when it was accepted; a
+      // scope change while it was in flight makes this summary stale.
+      setAgg(jobScopeRef.current === scopeKeyRef.current ? next : null);
       const startedInfo = startedDevicesFrom(perDevice);
       if (!next || next.total === 0) {
         message.warning(t('top_sim_no_scope'));
@@ -267,7 +314,9 @@ export default function TopBar({ onNavigate }: TopBarProps): JSX.Element {
       message.error(t('top_sim_start_failed', { error: runErrorText(e) }), 6);
     } finally {
       setLocalBusy(null);
+      localBusyRef.current = null;
       setRemoteBusy(null);
+      clearReconcileRef.current();
     }
   };
 
@@ -275,15 +324,28 @@ export default function TopBar({ onNavigate }: TopBarProps): JSX.Element {
     if (busy || !lastSimConfig) return;
     const type = lastSimConfig.client_type;
     setLocalBusy('stop');
+    localBusyRef.current = 'stop';
     try {
-      await apiFleetSimStop(type);
+      const job = await apiFleetSimStop(type);
+      const next = aggregateFromResult(job.result);
       setAgg(null);
-      message.success(t('top_sim_stopped_ok'));
+      // The fan-out job can finish with per-device failures: never report a
+      // blanket success when any device failed to stop (same rule as the
+      // simulation page's RunSummary / toast).
+      if (next && next.failed > 0) {
+        message.warning(t('run_partial_toast', { ok: next.ok, failed: next.failed }), 6);
+      } else if (next && next.ok > 0) {
+        message.success(t('sim_stopped_ok', { devices: next.ok }));
+      } else {
+        message.success(t('top_sim_stopped_ok'));
+      }
     } catch (e) {
       message.error(t('top_sim_stop_failed', { error: runErrorText(e) }), 6);
     } finally {
       setLocalBusy(null);
+      localBusyRef.current = null;
       setRemoteBusy(null);
+      clearReconcileRef.current();
     }
   };
 

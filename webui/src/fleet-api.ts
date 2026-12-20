@@ -176,10 +176,21 @@ export function apiGetJob(jobId: string): Promise<JobInfo> {
 }
 
 // Terminal job events are cached for the page lifetime so a job that finished
-// before `waitForJob` started listening still resolves immediately.
+// before `waitForJob` started listening still resolves immediately. The cache
+// is bounded (`MAX_FINISHED_JOBS`, oldest entry evicted first) so a long-lived
+// page does not accumulate every job it has ever seen.
+const MAX_FINISHED_JOBS = 200;
 const finishedJobs = new Map<string, JobInfo>();
 on('job', (event) => {
-  if (isTerminalJobState(event.state)) finishedJobs.set(event.job_id, jobFromEvent(event));
+  if (!isTerminalJobState(event.state)) return;
+  // Re-insert so the Map's insertion order stays "oldest first".
+  finishedJobs.delete(event.job_id);
+  finishedJobs.set(event.job_id, jobFromEvent(event));
+  while (finishedJobs.size > MAX_FINISHED_JOBS) {
+    const oldest = finishedJobs.keys().next().value;
+    if (oldest === undefined) break;
+    finishedJobs.delete(oldest);
+  }
 });
 
 /**
@@ -198,6 +209,7 @@ export function waitForJob(jobId: string, timeoutMs = 600_000): Promise<JobInfo>
     let off: (() => void) | null = null;
     let poll: ReturnType<typeof setInterval> | null = null;
     let timer: ReturnType<typeof setTimeout> | null = null;
+    let pollFailures = 0;
 
     const cleanup = () => {
       if (off) {
@@ -223,16 +235,50 @@ export function waitForJob(jobId: string, timeoutMs = 600_000): Promise<JobInfo>
 
     const seen = finishedJobs.get(jobId);
     if (seen) {
+      finishedJobs.delete(jobId);
       finish(seen);
       return;
     }
     off = on('job', (event) => {
-      if (event.job_id === jobId) finish(jobFromEvent(event));
+      if (event.job_id !== jobId) return;
+      finishedJobs.delete(jobId);
+      finish(jobFromEvent(event));
     });
     poll = setInterval(() => {
       apiGetJob(jobId)
-        .then((job) => finish(job))
-        .catch(() => {
+        .then((job) => {
+          pollFailures = 0;
+          finish(job);
+        })
+        .catch((e: unknown) => {
+          if (settled) return;
+          // An unknown/evicted job never becomes terminal: reject immediately
+          // instead of hanging until the 10-minute timeout. SSE could still
+          // deliver a terminal frame, but only for a job the server knows.
+          if (e instanceof FleetApiError && e.code === 'not_found') {
+            settled = true;
+            cleanup();
+            reject(e);
+            return;
+          }
+          // A non-network application error repeated a few times in a row is
+          // not a transient poll glitch — stop waiting and surface it.
+          const network = e instanceof ApiError && e.network;
+          if (!network) {
+            pollFailures += 1;
+            if (pollFailures >= 3) {
+              settled = true;
+              cleanup();
+              reject(
+                e instanceof Error
+                  ? e
+                  : new FleetApiError(String(e))
+              );
+              return;
+            }
+          } else {
+            pollFailures = 0;
+          }
           /* transient polling failure – keep waiting for SSE/poll */
         });
     }, 1000);
@@ -370,10 +416,6 @@ export function apiConnect(deviceId: string): Promise<JobInfo> {
 
 export function apiDisconnect(deviceId: string): Promise<unknown> {
   return post<unknown>(devicePath(deviceId, '/disconnect'));
-}
-
-export function apiGetDeviceState(deviceId: string): Promise<AppState> {
-  return get<AppState>(devicePath(deviceId, '/state'));
 }
 
 export function apiGetSystemInfo(deviceId: string): Promise<SystemInfoData> {
@@ -519,15 +561,6 @@ export function apiStartSimulation(
   return post<{ started: number; queued: number }>(devicePath(deviceId, '/simulation/start'), {
     type: 'download',
     ...payload,
-  });
-}
-
-export function apiStopSimulation(
-  deviceId: string,
-  clientType: SimClientType
-): Promise<{ stopped: number }> {
-  return post<{ stopped: number }>(devicePath(deviceId, '/simulation/stop'), {
-    client_type: clientType,
   });
 }
 

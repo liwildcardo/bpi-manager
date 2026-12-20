@@ -14,7 +14,7 @@
  *   - rows are seeded per device with `GET /devices/{id}/capture/status` when
  *     the device enters scope and dropped when it leaves;
  *   - SSE `capture-stats` (device_id, iface, state, packets, size_bytes,
- *     channel?) merges in place by `(device_id, iface)`;
+ *     channel?, bandwidth?) merges in place by `(device_id, iface)`;
  *   - a scoped device with no capture rows shows one idle placeholder row so
  *     the table always mirrors the scope;
  *   - per-device failures of any action are shown in the RunSummary banner
@@ -148,8 +148,13 @@ export default function CaptureTab({ onNavigate }: CaptureTabProps): JSX.Element
     return on('capture-stats', (event) => {
       const deviceId = event.device_id;
       if (!deviceId || !scopeRef.current.includes(deviceId)) return;
-      // The push is at least as fresh as any GET still in flight for this device.
-      delete tokensRef.current[deviceId];
+      // A push that carries the capture parameters (channel / bandwidth) is at
+      // least as fresh as any status GET still in flight for this device, so it
+      // may discard that response. A stats-only frame without `channel` (older
+      // backend / partial payload) must NOT invalidate the pending GET: the GET
+      // is what supplies the channel, and an SSE-created row would otherwise
+      // fall back to channel 0 / no bandwidth forever.
+      if (typeof event.channel === 'number') delete tokensRef.current[deviceId];
       setRowsByDevice((current) => {
         const previous = current[deviceId] ?? [];
         const index = previous.findIndex((row) => row.iface === event.iface);
@@ -161,7 +166,10 @@ export default function CaptureTab({ onNavigate }: CaptureTabProps): JSX.Element
             typeof event.channel === 'number' ? event.channel : (base?.channel ?? 0),
           packets: event.packets,
           size_bytes: event.size_bytes,
-          bandwidth: base?.bandwidth,
+          // Keep the channel/bandwidth from the status GET (or the previous
+          // push) when this frame does not carry them.
+          bandwidth:
+            typeof event.bandwidth === 'string' ? event.bandwidth : base?.bandwidth,
         };
         const items =
           index >= 0

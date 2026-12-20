@@ -1,6 +1,6 @@
 /** Small formatting helpers shared across panels. */
 
-export const BAND_LABELS: Record<string, string> = {
+const BAND_LABELS: Record<string, string> = {
   '2g': '2.4GHz',
   '5g': '5GHz',
   '6g': '6GHz',

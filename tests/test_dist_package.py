@@ -72,7 +72,7 @@ def test_zip_name_embeds_version():
 
 
 def test_readme_template_sections():
-    for needle in ("仍要运行", "setup.sh", "curl", "SSH", "退出"):
+    for needle in ("仍要运行", "setup.sh", "curl", "SSH", "退出", "缺少依赖包", "全选上传"):
         assert needle in README_TEMPLATE, f"使用说明缺少关键点: {needle}"
 
 

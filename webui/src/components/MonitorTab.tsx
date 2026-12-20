@@ -6,11 +6,11 @@
  * the in-scope devices and appends live SSE `monitor` batches. Everything on
  * the page derives from that one store, filtered to the current scope:
  *
- *   - 全群协商速率合计: sum of `tx_rate` per sampling round;
  *   - 公网时延 / 丢包: mean WAN RTT (ms, left axis) + mean WAN loss (%, right);
  *   - 连通健康度: share of clients whose latest reading has BOTH the DUT and
  *     WAN links up (`loss < 1`; each client counted once, DUT-only amber, WAN
  *     red), with the per-link breakdown and history;
+ *   - the two charts stack vertically, each spanning its own full-width row;
  *   - client detail table + row-expanded history charts;
  *   - monitor settings (targets + interval) via apiGet/apiSetMonitorConfig.
  *
@@ -29,7 +29,6 @@ import {
   aggregateMonitor,
   buildClientRows,
   formatHealthRate,
-  formatMbps,
   formatMs,
   formatPercent,
   type HealthSummary,
@@ -148,38 +147,7 @@ export default function MonitorTab({ onNavigate }: MonitorTabProps): JSX.Element
         ) : null}
 
         <section className="mon__charts" aria-label={t('mon_charts_aria')} data-mon-charts="1">
-          {/* a) 全群协商速率合计 */}
-          <div className="mon__chart" data-mon-chart="rate">
-            <Panel
-              title={t('mon_chart_rate')}
-              meta={<span className="mono">{t('mon_window_30m')}</span>}
-            >
-              <div className="mon-readout">
-                <span className="mon-readout__value mono" data-mon-readout="rate">
-                  {formatMbps(aggregate.latestRate)}
-                </span>
-                <span className="mon-readout__label">{t('mon_rate_now')}</span>
-              </div>
-              <LineChart
-                series={[
-                  {
-                    key: 'rate',
-                    label: t('mon_chart_rate'),
-                    color: 'var(--cyan)',
-                    points: aggregate.rateSeries,
-                    area: true,
-                  },
-                ]}
-                height={138}
-                maxPoints={MONITOR_CHART_MAX_POINTS}
-                yMin={0}
-                ariaLabel={t('mon_chart_rate')}
-                emptyText={chartEmptyText}
-              />
-            </Panel>
-          </div>
-
-          {/* b) 公网 ping 时延 / 丢包 (RTT left axis, loss right axis in %) */}
+          {/* a) 公网 ping 时延 / 丢包 (RTT left axis, loss right axis in %) */}
           <div className="mon__chart" data-mon-chart="wan">
             <Panel
               title={t('mon_chart_wan')}
@@ -227,7 +195,7 @@ export default function MonitorTab({ onNavigate }: MonitorTabProps): JSX.Element
             </Panel>
           </div>
 
-          {/* c) 连通健康度 (both links up; DUT-only amber, WAN red) */}
+          {/* b) 连通健康度 (both links up; DUT-only amber, WAN red) */}
           <div className="mon__chart" data-mon-chart="health">
             <Panel
               title={t('mon_chart_health')}

@@ -774,11 +774,9 @@ export const translations: Translations = {
   // ── Fleet refactor: monitor page + overview K3 trace band (Task 12) ──
   // Monitor page: charts
   mon_charts_aria: { en: 'Monitor charts', zh: '监控图表' },
-  mon_chart_rate: { en: 'Fleet negotiated rate', zh: '全群协商速率合计' },
   mon_chart_wan: { en: 'WAN latency / loss', zh: '公网时延 / 丢包' },
   mon_chart_health: { en: 'Connectivity health', zh: '连通健康度' },
   mon_window_30m: { en: 'Last 30 min', zh: '最近 30 分钟' },
-  mon_rate_now: { en: 'Current total', zh: '当前合计' },
   mon_series_wan_rtt: { en: 'WAN RTT (ms)', zh: '公网 RTT (ms)' },
   mon_series_wan_loss: { en: 'Packet loss (%)', zh: '丢包 (%)' },
   mon_series_dut_rtt: { en: 'DUT RTT (ms)', zh: 'DUT RTT (ms)' },

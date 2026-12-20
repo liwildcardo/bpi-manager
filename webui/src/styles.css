@@ -664,6 +664,7 @@ body {
   display: flex;
   align-items: center;
   gap: 8px;
+  min-height: 28px;
   padding: 0 12px;
   border: none;
   border-right: 1px solid var(--line);
@@ -742,6 +743,9 @@ body {
   align-items: center;
   gap: 6px;
   padding: 6px 14px;
+  /* Keep the cluster on the right edge like it is while expanded (the doc
+     invariant). No effect at <=900px, where width:100% leaves no free space. */
+  margin-left: auto;
 }
 
 .chstrip__master-btn {

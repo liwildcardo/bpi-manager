@@ -25,6 +25,10 @@
  *
  * Hovering a channel shows its name, client count, last state and — once
  * fetched lazily on hover — the model / system version / CPU temperature.
+ * The strip collapses like the bottom log bar: the card track hides (stays
+ * mounted so aria-controls resolves), a summary line replaces the lamps and
+ * counts, and the scope cluster switches to a horizontal row so the strip
+ * drops to button height and the main panel gains the card height.
  * Scope mutations all go through `useFleet()` (POST /api/fleet/scope).
  */
 
@@ -355,11 +359,18 @@ export default function ChannelStrip({ onNavigate }: ChannelStripProps): JSX.Ele
         <span className="chstrip__chevron" aria-hidden="true">
           {open ? <UpOutlined /> : <DownOutlined />}
         </span>
+        {/* Visible content is what assistive tech announces first, so the
+            action verb must live here — otherwise the collapsed name
+            degrades to just the counts (the title attribute only covers the
+            expanded, content-less state). */}
+        <span className="sr-only">{open ? t('ch_collapse') : t('ch_expand')}</span>
         {/* The cards carry lamps/counts while open; the summary replaces them
             once hidden, mirroring how the log bar keeps its title + count. */}
         {!open ? (
           <span className="chstrip__summary">
-            {t('ch_strip_summary', { devices: devices.length, scoped: scope.ids.length })}
+            {loading
+              ? t('shell_loading')
+              : t('ch_strip_summary', { devices: devices.length, scoped: scope.ids.length })}
           </span>
         ) : null}
       </button>

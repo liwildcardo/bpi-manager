@@ -500,7 +500,6 @@ export const translations: Translations = {
     en: 'System info refresh failed — showing the last reading; retrying every 5 s.',
     zh: '系统信息刷新失败——显示上次读数，每 5 秒自动重试。',
   },
-  dev_col_lamp: { en: 'Lamp', zh: '灯' },
   dev_col_clients: { en: 'Clients', zh: '客户端数' },
   dev_col_online: { en: 'Online', zh: '在线' },
   dev_col_actions: { en: 'Actions', zh: '操作' },

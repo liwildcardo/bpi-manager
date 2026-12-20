@@ -1,7 +1,7 @@
 /**
  * Devices page: the managed-router inventory.
  *
- *   - table: lamp / host / name / client count / online / actions
+ *   - table: host / name / client count / online / actions
  *     (details · test connection · edit · disconnect · solo · remove);
  *   - clicking a row (or 详情) expands the per-device `DeviceDetail` row —
  *     system info, temperatures, fan, LAN IP and APK install. Above 200 devices
@@ -63,7 +63,6 @@ const VIRTUAL_THRESHOLD = 200;
  *  the wrapper; every column needs a numeric width and the sum must equal the
  *  numeric scroll.x). */
 const VIRTUAL_COL_WIDTHS = {
-  lamp: 58,
   host: 200,
   name: 200,
   clients: 96,
@@ -71,7 +70,6 @@ const VIRTUAL_COL_WIDTHS = {
   actions: 420,
 } as const;
 const VIRTUAL_TABLE_X =
-  VIRTUAL_COL_WIDTHS.lamp +
   VIRTUAL_COL_WIDTHS.host +
   VIRTUAL_COL_WIDTHS.name +
   VIRTUAL_COL_WIDTHS.clients +
@@ -79,7 +77,6 @@ const VIRTUAL_TABLE_X =
   VIRTUAL_COL_WIDTHS.actions;
 /** Fixed columns that do not flex in virtual mode. */
 const VIRTUAL_FIXED_WIDTH =
-  VIRTUAL_COL_WIDTHS.lamp +
   VIRTUAL_COL_WIDTHS.clients +
   VIRTUAL_COL_WIDTHS.online +
   VIRTUAL_COL_WIDTHS.actions;
@@ -98,11 +95,6 @@ function indexRecords(list: DeviceRecord[]): Record<string, DeviceRecord> {
   const out: Record<string, DeviceRecord> = {};
   for (const rec of list) out[rec.id] = rec;
   return out;
-}
-
-function lampFor(device: DeviceState, simRunning: boolean): 'on' | 'sim' | 'off' {
-  if (!(device.online || device.connected)) return 'off';
-  return simRunning && device.connected ? 'sim' : 'on';
 }
 
 // ────────────────────────────── Add / edit / test modal ──
@@ -376,7 +368,7 @@ function DeviceFormModal({ mode, record, onClose, onSaved }: DeviceFormModalProp
 
 export default function DevicesTab(): JSX.Element {
   const { t } = useI18n();
-  const { fleet, scope, solo, clientCounts, simRunning, loading, error, refresh } = useFleet();
+  const { fleet, scope, solo, clientCounts, loading, error, refresh } = useFleet();
   const { message, modal } = AntdApp.useApp();
 
   const [selectedId, setSelectedId] = useState<string | null>(null);
@@ -547,19 +539,6 @@ export default function DevicesTab(): JSX.Element {
   };
 
   const columns: TableProps<DeviceState>['columns'] = [
-    {
-      title: t('dev_col_lamp'),
-      key: 'lamp',
-      width: VIRTUAL_COL_WIDTHS.lamp,
-      render: (_value, d) => (
-        <span className="devices__lamp-wrap">
-          <span
-            className={`channel__lamp channel__lamp--${lampFor(d, Boolean(simRunning[d.id]))}`}
-            aria-hidden="true"
-          />
-        </span>
-      ),
-    },
     {
       title: t('dev_host'),
       dataIndex: 'host',

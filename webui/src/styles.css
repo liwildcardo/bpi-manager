@@ -1553,11 +1553,6 @@ body {
   padding: 14px 14px 18px;
 }
 
-.devices__lamp-wrap {
-  display: inline-flex;
-  align-items: center;
-}
-
 .devices__host {
   color: var(--text);
   font-size: 13px;

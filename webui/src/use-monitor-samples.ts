@@ -10,6 +10,11 @@
  *   - every row is kept only while it is inside the sliding 30-minute window,
  *     sorted by `ts`, deduped by (client, ts) and capped per client;
  *   - a 15 s timer prunes the window even when no new samples arrive.
+ *   - rows are limited to the clients that currently exist: the live VIF /
+ *     wired client status lists (same `useScopedStatus` source as the client
+ *     pages) say which clients are real right now. Samples of deleted clients
+ *     stay in the 30-minute store, and must not be counted as live clients
+ *     (or attributed to a re-created client that reused the same index).
  *
  * `reload()` re-fetches the history for the current scope (retry / refresh);
  * live rows that arrived while the request was in flight are merged, never
@@ -17,19 +22,38 @@
  */
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import type { VifStatus, WiredClientStatus } from './api';
 import { on } from './events';
-import { apiGetMonitorSamples, type MonitorSample } from './fleet-api';
+import {
+  apiGetMonitorSamples,
+  apiGetVifStatus,
+  apiGetWiredStatus,
+  type MonitorSample,
+} from './fleet-api';
 import {
   MONITOR_BUCKET_S,
   MONITOR_WINDOW_S,
+  filterLiveClientSamples,
   mergeMonitorSamples,
+  monitorClientKey,
   monitorErrorText,
   normalizeMonitorRows,
   pruneMonitorWindow,
 } from './monitor-data';
+import { useScopedStatus } from './use-scoped-status';
 
 const SCOPE_JOIN = '\u0001';
 const PRUNE_INTERVAL_MS = 15_000;
+
+// Stable SSE subscribers (useScopedStatus captures the callback on mount).
+const subscribeVifs = (handler: (deviceId: string, items: VifStatus[]) => void) =>
+  on('vifs', (event) => {
+    if (event.device_id) handler(event.device_id, event.items);
+  });
+const subscribeWired = (handler: (deviceId: string, items: WiredClientStatus[]) => void) =>
+  on('wired', (event) => {
+    if (event.device_id) handler(event.device_id, event.items);
+  });
 
 function parseScopeKey(key: string): string[] {
   return key ? key.split(SCOPE_JOIN).filter(Boolean) : [];
@@ -44,7 +68,7 @@ export interface MonitorSamplesState {
   reload: () => void;
 }
 
-export function useMonitorSamples(scopedIds: readonly string[]): MonitorSamplesState {
+export function useMonitorSamples(scopedIds: string[]): MonitorSamplesState {
   const scopeKey = scopedIds.join(SCOPE_JOIN);
   // Latest in-scope set for the long-lived SSE handler (the handler itself is
   // subscribed once, not per scope change).
@@ -61,6 +85,42 @@ export function useMonitorSamples(scopedIds: readonly string[]): MonitorSamplesS
   // loading state instead of flashing "no data" before the effect runs.
   const [settledKey, setSettledKey] = useState('');
   const requestSeq = useRef(0);
+
+  // ── Current client inventory (what exists on the devices right now) ──
+  // Deleted clients keep their rows in the 30-minute sample store; without
+  // this the monitor page counts them as live clients (e.g. 15 shown vs 2).
+  const vifs = useScopedStatus<VifStatus>({
+    scopedIds,
+    load: apiGetVifStatus,
+    subscribe: subscribeVifs,
+  });
+  const wired = useScopedStatus<WiredClientStatus>({
+    scopedIds,
+    load: apiGetWiredStatus,
+    subscribe: subscribeWired,
+  });
+  const clientsSettled = vifs.settled && wired.settled;
+  const liveClients = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const row of vifs.rows) {
+      map.set(
+        monitorClientKey({ device_id: row.device_id, client_type: 'wireless', index: row.index }),
+        (row.macaddr ?? '').toLowerCase()
+      );
+    }
+    for (const row of wired.rows) {
+      map.set(
+        monitorClientKey({ device_id: row.device_id, client_type: 'wired', index: row.index }),
+        (row.macaddr ?? '').toLowerCase()
+      );
+    }
+    return map;
+  }, [vifs.rows, wired.rows]);
+
+  const visibleSamples = useMemo(
+    () => (clientsSettled ? filterLiveClientSamples(samples, liveClients) : samples),
+    [samples, clientsSettled, liveClients]
+  );
 
   // ── Seed history on mount / scope change / reload ──
   useEffect(() => {
@@ -161,17 +221,20 @@ export function useMonitorSamples(scopedIds: readonly string[]): MonitorSamplesS
 
   const reload = useCallback(() => {
     setReloadTick((tick) => tick + 1);
-  }, []);
+    void vifs.reloadMany(scopedIds);
+    void wired.reloadMany(scopedIds);
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- reloadMany is stable
+  }, [scopedIds, vifs.reloadMany, wired.reloadMany]);
 
   const pendingScope = scopeKey.length > 0 && settledKey !== scopeKey;
 
   return useMemo(
     () => ({
-      samples,
-      loading: loading || pendingScope,
+      samples: visibleSamples,
+      loading: loading || pendingScope || !clientsSettled,
       error,
       reload,
     }),
-    [samples, loading, pendingScope, error, reload]
+    [visibleSamples, loading, pendingScope, clientsSettled, error, reload]
   );
 }

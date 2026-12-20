@@ -62,6 +62,9 @@ const {
   capMonitorRows,
   buildLanePoints,
   normalizeMonitorSample,
+  monitorClientKey,
+  buildClientRows,
+  filterLiveClientSamples,
 } = md;
 
 const close = (actual, expected, message) => {
@@ -307,5 +310,47 @@ assert.equal(down[1].tone, 'ok');
 assert.equal(down[2].tone, 'ok');
 assert.equal(down[3].tone, 'dut', 'newest bucket ends on the latest reading');
 assert.equal(buildLanePoints([], 4).length, 0);
+
+// ── live-client filter: deleted / replaced clients must not be counted ──
+// Reported bug: only 2 wired clients existed on a device, yet the health card
+// showed 15 clients — the 30-minute sample window still contained rows of
+// deleted wired clients and of previously cleaned-up wireless VIFs.
+const clientKey = (client_type, index) =>
+  monitorClientKey({ device_id: 'd1', client_type, index });
+const liveMap = new Map([
+  [clientKey('wired', 0), '02:64:17:98:b4:4b'],
+  [clientKey('wired', 1), '02:7a:1c:a1:f9:9e'],
+]);
+const mixedSamples = [
+  // deleted wired clients (indices 2) — stale rows still inside the window
+  sample({ ts: 1000, index: 2, client_type: 'wired', iface: 'wcl2', mac: 'aa:00:00:00:00:02' }),
+  // old generation of the re-created client at index 0 (different MAC)
+  sample({ ts: 1000, index: 0, client_type: 'wired', iface: 'wcl0', mac: '02:19:35:2b:c4:82' }),
+  // previously cleaned-up wireless VIFs
+  sample({ ts: 1000, index: 0, client_type: 'wireless', iface: 'phy1-sta0' }),
+  // the two live wired clients (uppercase MAC must match case-insensitively)
+  sample({ ts: 1100, index: 0, client_type: 'wired', iface: 'wcl0', mac: '02:64:17:98:b4:4b' }),
+  sample({ ts: 1200, index: 1, client_type: 'wired', iface: 'wcl1', mac: '02:7A:1C:A1:F9:9E' }),
+];
+const liveFiltered = filterLiveClientSamples(mixedSamples, liveMap);
+assert.equal(liveFiltered.length, 2, 'only samples of live clients survive');
+assert.deepEqual(
+  liveFiltered.map((s) => s.index).sort(),
+  [0, 1],
+  'stale wired indices 2 and old wireless keys are dropped'
+);
+assert.equal(
+  aggregateMonitor(liveFiltered).summary.total,
+  2,
+  'health summary counts only live clients (was 15)'
+);
+assert.equal(buildClientRows(liveFiltered, ['d1']).length, 2, 'rows only for live clients');
+assert.deepEqual(filterLiveClientSamples(mixedSamples, new Map()), [], 'no live clients -> no rows');
+// Unknown MAC on either side: fall back to key-only matching (cannot disambiguate).
+const macUnknown = filterLiveClientSamples(
+  [sample({ ts: 1200, index: 0, client_type: 'wired', iface: 'wcl0', mac: 'aa:bb:cc:dd:ee:00' })],
+  new Map([[clientKey('wired', 0), '']])
+);
+assert.equal(macUnknown.length, 1, 'unknown live MAC falls back to key-only match');
 
 console.log('monitor data: all assertions passed');

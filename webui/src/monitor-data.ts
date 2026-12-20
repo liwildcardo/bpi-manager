@@ -465,6 +465,34 @@ export function buildClientRows(
   return rows;
 }
 
+/**
+ * Keep only samples that belong to the clients that currently exist.
+ *
+ * `samples` is a 30-minute history: rows of a deleted client stay in the
+ * window and were counted as live clients by `buildClientRows` /
+ * `aggregateMonitor` (e.g. 15 clients shown while only 2 existed).
+ * `liveClients` maps each live client key (`monitorClientKey`) to its MAC
+ * (lowercase, `''` when unknown). Rows whose key is not live are dropped.
+ * When both sides know a MAC they must match — samples from an older
+ * generation of a client that reused the same index are not attributed to the
+ * new client either.
+ */
+export function filterLiveClientSamples(
+  samples: readonly MonitorSample[],
+  liveClients: ReadonlyMap<string, string>
+): MonitorSample[] {
+  const out: MonitorSample[] = [];
+  for (const sample of samples) {
+    const key = monitorClientKey(sample);
+    if (!liveClients.has(key)) continue;
+    const liveMac = (liveClients.get(key) ?? '').toLowerCase();
+    const sampleMac = (sample.mac ?? '').toLowerCase();
+    if (liveMac && sampleMac && liveMac !== sampleMac) continue;
+    out.push(sample);
+  }
+  return out;
+}
+
 // ────────────────────────────── series builders ──
 
 /**

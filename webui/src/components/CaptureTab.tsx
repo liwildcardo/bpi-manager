@@ -28,6 +28,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { App as AntdApp, Button, Checkbox, Input, Select, Table, Typography } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
+import { hasRealChannel, mergeCaptureStatsRow } from '../capture-merge';
 import { on } from '../events';
 import {
   apiGetCaptureStatus,
@@ -148,29 +149,18 @@ export default function CaptureTab({ onNavigate }: CaptureTabProps): JSX.Element
     return on('capture-stats', (event) => {
       const deviceId = event.device_id;
       if (!deviceId || !scopeRef.current.includes(deviceId)) return;
-      // A push that carries the capture parameters (channel / bandwidth) is at
-      // least as fresh as any status GET still in flight for this device, so it
-      // may discard that response. A stats-only frame without `channel` (older
-      // backend / partial payload) must NOT invalidate the pending GET: the GET
-      // is what supplies the channel, and an SSE-created row would otherwise
-      // fall back to channel 0 / no bandwidth forever.
-      if (typeof event.channel === 'number') delete tokensRef.current[deviceId];
+      // A push that carries a real capture channel is at least as fresh as any
+      // status GET still in flight for this device, so it may discard that
+      // response. A frame with `channel` 0/absent (older backend, partial
+      // payload, or a run already cleared when its final stats frame was
+      // emitted) must NOT invalidate the pending GET, and must not flip the
+      // row's real channel/bandwidth back to 0 / "".
+      if (hasRealChannel(event)) delete tokensRef.current[deviceId];
       setRowsByDevice((current) => {
         const previous = current[deviceId] ?? [];
         const index = previous.findIndex((row) => row.iface === event.iface);
         const base = index >= 0 ? previous[index] : undefined;
-        const merged: CaptureStatus = {
-          iface: event.iface,
-          state: event.state,
-          channel:
-            typeof event.channel === 'number' ? event.channel : (base?.channel ?? 0),
-          packets: event.packets,
-          size_bytes: event.size_bytes,
-          // Keep the channel/bandwidth from the status GET (or the previous
-          // push) when this frame does not carry them.
-          bandwidth:
-            typeof event.bandwidth === 'string' ? event.bandwidth : base?.bandwidth,
-        };
+        const merged = mergeCaptureStatsRow(base, event);
         const items =
           index >= 0
             ? previous.map((row, i) => (i === index ? merged : row))

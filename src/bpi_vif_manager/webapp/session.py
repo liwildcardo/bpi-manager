@@ -510,22 +510,31 @@ class DeviceSession:
         if stale():
             return
 
-        # Discover residual VIFs from previous sessions
+        # Discover residual VIFs from previous sessions. A disconnect may have
+        # landed while discovery (or the route self-heal below) was blocking;
+        # commit the discovered indices only once this attach is confirmed
+        # current, under the same lock disconnect() uses to clear them. Writing
+        # them earlier would leave a disconnected session exposing stale
+        # vif_indices / next_vif_index (state_snapshot() and the UI client-count
+        # fallback would then show phantom clients).
         existing = manager.discover_existing_vifs()
+        if stale():
+            return
         if existing:
-            self.vif_indices = existing
             total = sum(len(v) for v in existing.values())
             self.log("INFO", "discovered_existing_vifs", count=total)
-            self.next_vif_index = max(idx for indices in existing.values() for idx in indices) + 1
+            next_vif_index = max(idx for indices in existing.values() for idx in indices) + 1
             try:
                 manager.ensure_policy_routes()
             except Exception as e:  # noqa: BLE001 - self-heal must not fail the connect
                 self.log("WARN", "policy_route_failed", error=e)
         else:
-            self.vif_indices = {}
-            self.next_vif_index = 0
-        if stale():
-            return
+            next_vif_index = 0
+        with self._lock:
+            if stale():
+                return
+            self.vif_indices = existing
+            self.next_vif_index = next_vif_index
 
         # Virtual wired clients: discover residuals and self-heal the wan
         # suppression only when no residual wcl_* clients remain.
@@ -1330,21 +1339,25 @@ class DeviceSession:
             run.ui_state = state  # type: ignore[attr-defined]
             run.ui_packets = packets  # type: ignore[attr-defined]
             run.ui_bytes = size_bytes  # type: ignore[attr-defined]
-        self.events.publish(
-            {
-                "type": "capture-stats",
-                "iface": iface,
-                "state": state,
-                "packets": packets,
-                "size_bytes": size_bytes,
-                # Carry the capture parameters too: a stats frame can beat the
-                # GET /capture/status response, and the UI should not flip the
-                # row's channel/bandwidth back to 0/"" from this event.
-                "channel": getattr(run, "channel", 0) if run is not None else 0,
-                "bandwidth": getattr(run, "bandwidth", "") if run is not None else "",
-                "device_id": self.device_id,
-            }
-        )
+        event: dict[str, Any] = {
+            "type": "capture-stats",
+            "iface": iface,
+            "state": state,
+            "packets": packets,
+            "size_bytes": size_bytes,
+            "device_id": self.device_id,
+        }
+        # Carry the capture parameters too: a stats frame can beat the
+        # GET /capture/status response, and the UI should not have to guess the
+        # row's channel/bandwidth from this event. Only include them while the
+        # run is still tracked: a final frame can arrive after captures were
+        # cleared (shutdown / removal), and a 0/"" fallback would flip the row's
+        # real channel and bandwidth. Omitting the keys lets the UI keep its
+        # current values.
+        if run is not None:
+            event["channel"] = getattr(run, "channel", 0)
+            event["bandwidth"] = getattr(run, "bandwidth", "")
+        self.events.publish(event)
 
     def _on_capture_done(self, iface: str) -> None:
         self.captures.pop(iface, None)

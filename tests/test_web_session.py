@@ -884,3 +884,26 @@ def test_capture_stats_event_carries_channel_and_bandwidth(monkeypatch):
     assert event["device_id"] == s.device_id
     run = s.captures["mon0"]
     assert run.ui_state == "capturing" and run.ui_packets == 9 and run.ui_bytes == 1800
+
+
+def test_capture_stats_event_without_live_run_omits_channel_and_bandwidth(monkeypatch):
+    """M14 follow-up: a final frame after the run was cleared must not send 0/\"\"."""
+    s = make_connected(monkeypatch)
+    seen: list[dict] = []
+    original_publish = s.events.publish
+
+    def recording(event: dict) -> None:
+        seen.append(event)
+        original_publish(event)
+
+    monkeypatch.setattr(s.events, "publish", recording)
+    assert s.captures == {}  # run already cleared (shutdown / removal)
+    s._on_capture_stats("mon0", "stopped", 12, 4096)
+    event = [e for e in seen if e.get("type") == "capture-stats"][-1]
+    assert event["iface"] == "mon0"
+    assert event["state"] == "stopped"
+    assert event["packets"] == 12 and event["size_bytes"] == 4096
+    assert event["device_id"] == s.device_id
+    # No channel/bandwidth keys at all: the UI keeps the row's real values
+    # instead of adopting a 0 / "" fallback and flipping the channel to 0.
+    assert "channel" not in event and "bandwidth" not in event

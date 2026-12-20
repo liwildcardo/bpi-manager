@@ -1931,6 +1931,12 @@ def test_manual_disconnect_during_connect_discovery_leaves_no_zombie(tmp_path, m
     assert session.simulations == {}
     assert session._poller is None and session._wired_poller is None
     assert pollers == []
+    # The stale attach must not leave discovered VIF indices behind: the
+    # snapshot exposes them and the UI client-count fallback would show a
+    # phantom client count on an online-but-disconnected row.
+    assert session.vif_indices == {}
+    assert session.next_vif_index == 0
+    assert session.state_snapshot()["vif_indices"] == {}
     # Manual-off survives later lifeline ticks: no reconnect, no zombie.
     for t in (100.0, 110.0, 120.0):
         fleet.lifeline_tick(now=t)
@@ -2003,6 +2009,11 @@ def test_lifeline_drop_during_connect_discovery_leaves_no_zombie(tmp_path, monke
     assert session.simulations == {}
     assert session._poller is None and session._wired_poller is None
     assert pollers == []
+    # Same as the manual-disconnect case: the aborted attach leaves no stale
+    # vif_indices / next_vif_index on the disconnected session.
+    assert session.vif_indices == {}
+    assert session.next_vif_index == 0
+    assert session.state_snapshot()["vif_indices"] == {}
 
     # When the device comes back the lifeline reconnects cleanly (a fresh
     # connect job captures the new generation).
@@ -2153,8 +2164,8 @@ def test_refresh_online_publishes_fleet_when_online_flag_flips(world):
     assert [e for e in published if e["type"] == "fleet"] == [{"type": "fleet"}]
 
 
-def test_job_manager_caps_terminal_jobs_without_evicting_active(monkeypatch):
-    """M9: terminal job history is bounded; queued/running jobs are never evicted."""
+def test_job_manager_caps_terminal_jobs_by_completion_order(monkeypatch):
+    """M9: terminal history is bounded by completion order; active jobs are never evicted."""
     monkeypatch.setattr(jobs_mod, "MAX_TERMINAL_JOBS", 3)
     events = EventBus()
     manager = JobManager(events)
@@ -2181,9 +2192,15 @@ def test_job_manager_caps_terminal_jobs_without_evicting_active(monkeypatch):
     assert wait_for(lambda: len(manager._jobs) == 3, timeout=2.0)
     with manager._lock:
         keys = list(manager._jobs)
-    assert len(keys) == 3  # now all terminal: oldest (the formerly active job) goes
-    assert blocked.id not in keys
-    assert [job.id for job in fast_jobs[-3:]] == keys
+    assert len(keys) == 3  # all terminal: the earliest-COMPLETED job goes
+    # The long-running job was the oldest submission but finished last, so its
+    # history entry must survive: a GET /api/jobs/{id} right after completion
+    # (or the next prune) still finds it.
+    assert blocked.id in keys
+    assert manager.get(blocked.id) is blocked
+    assert manager.get(blocked.id).snapshot()["state"] == "done"
+    assert [job.id for job in fast_jobs[-2:]] == [job_id for job_id in keys if job_id != blocked.id]
+    assert fast_jobs[-3].id not in keys and manager.get(fast_jobs[-3].id) is None
 
 
 def test_fanout_error_entries_include_session_error_code(world):

@@ -20,6 +20,12 @@
  * `fleet` event. Every `loadFleet` call gets a monotonic token: an older
  * in-flight response can never overwrite a newer snapshot.
  *
+ * The poll can still resolve after an SSE `state` frame that was patched while
+ * the GET was in flight. Every `state` frame stamps a per-device version; the
+ * GET captures those versions at request start and, for a device stamped in
+ * between, refreshes only inventory fields and keeps the newer session fields
+ * (see `mergeFleetSnapshot` in `fleet-merge.ts`).
+ *
  * Scope rules live in `scope.ts` (pure). Every scope change is applied
  * optimistically, POSTed to `/api/fleet/scope`, and the returned cleaned id
  * list is applied when the response arrives. Inventory removals prune both
@@ -47,6 +53,7 @@ import {
   type LogEntry,
   type SimClientType,
 } from './fleet-api';
+import { mergeFleetSnapshot } from './fleet-merge';
 import { on, startEvents, stopEvents, type LogEvent } from './events';
 import { hasStoredLang, translateLogEvent, useI18n } from './i18n';
 import {
@@ -228,6 +235,9 @@ export function FleetProvider({ children }: { children: ReactNode }): JSX.Elemen
   // Monotonic fleet-state request token: only the newest in-flight load may
   // apply its snapshot (an older response cannot overwrite newer state).
   const loadSeqRef = useRef(0);
+  // Per-device counter stamped on every SSE `state` frame, so an in-flight
+  // fleet-state GET cannot overwrite session fields patched after it started.
+  const stateVersionRef = useRef<Record<string, number>>({});
   // Set once the fresh-browser language seed has been considered, so a newer
   // load that supersedes the first one still seeds the UI language.
   const langSeededRef = useRef(false);
@@ -308,13 +318,25 @@ export function FleetProvider({ children }: { children: ReactNode }): JSX.Elemen
     async (initial: boolean): Promise<string | null> => {
       const seq = (loadSeqRef.current += 1);
       const epochAtStart = epochRef.current;
+      // Versions before the request: any device stamped later already has a
+      // newer session patch than this snapshot can contain.
+      const stateVersionsAtStart = { ...stateVersionRef.current };
       try {
         const data = await apiGetFleetState();
         // A newer load (fleet event, poll, refresh) started while this request
         // was in flight: its snapshot is at least as fresh, so drop this one
         // instead of overwriting the newer devices / scope / error state.
         if (seq !== loadSeqRef.current) return null;
-        const nextDevices = Array.isArray(data?.devices) ? data.devices : [];
+        const incomingDevices = Array.isArray(data?.devices) ? data.devices : [];
+        // Do not let this (older) snapshot overwrite per-device session fields
+        // that an SSE `state` frame patched while the GET was in flight; the
+        // inventory fields for those devices still refresh.
+        const nextDevices = mergeFleetSnapshot(
+          devicesRef.current,
+          incomingDevices,
+          stateVersionsAtStart,
+          stateVersionRef.current
+        );
         syncDevices(nextDevices);
         const serverLang: 'en' | 'zh' = data?.language === 'zh' ? 'zh' : 'en';
         setLanguage(serverLang);
@@ -392,6 +414,9 @@ export function FleetProvider({ children }: { children: ReactNode }): JSX.Elemen
     const offState = on('state', (event) => {
       const deviceId = event.device_id;
       if (!deviceId) return;
+      // Stamp the patch before anything else: an in-flight fleet-state GET
+      // that started before it must not overwrite this session's fields.
+      stateVersionRef.current[deviceId] = (stateVersionRef.current[deviceId] ?? 0) + 1;
       const existing = devicesRef.current.find((d) => d.id === deviceId);
       if (!existing) {
         // A state frame can beat the initial fleet-state response (or refer to

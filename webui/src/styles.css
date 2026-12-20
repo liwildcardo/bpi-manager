@@ -353,6 +353,13 @@ body {
   height: 100vh;
   overflow: hidden;
   background: var(--ink);
+  /* Containing block for absolutely positioned descendants (`.sr-only`
+     labels live deep inside the page's scroll body). Without this their
+     containing block is the initial containing block, so the shell's
+     overflow:hidden cannot clip them and their static positions extend the
+     document's scroll area — producing a phantom blank region below the app
+     when the page is scrolled. */
+  position: relative;
 }
 
 .app-shell__body {

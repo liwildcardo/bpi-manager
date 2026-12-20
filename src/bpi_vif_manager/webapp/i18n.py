@@ -461,6 +461,12 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "zh": "正在设备上安装软件包...",
     },
     "install_failed": {"en": "Install failed: {error}", "zh": "安装失败: {error}"},
+    "pkg_missing_deps": {
+        "en": "Missing dependency packages: {packages}. Upload their .apk files together "
+        "with the selection — order does not matter; one install resolves them all.",
+        "zh": "缺少依赖包: {packages}。请把这些 .apk 与所选文件一并上传"
+        "——无需讲究顺序，同一次安装会自行解析依赖。",
+    },
     "not_connected": {
         "en": "Not connected to a device.",
         "zh": "尚未连接设备。",

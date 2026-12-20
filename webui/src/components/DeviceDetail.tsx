@@ -437,6 +437,9 @@ export default function DeviceDetail({ deviceId }: DeviceDetailProps): JSX.Eleme
                 </p>
                 <p className="ant-upload-text">{t('select_apk_files')}</p>
               </Upload.Dragger>
+              <Text type="secondary" style={{ fontSize: 12 }}>
+                {t('pkg_hint')}
+              </Text>
               {pkgBusy ? (
                 pkgPct !== null ? (
                   <Progress percent={pkgPct} status="active" />

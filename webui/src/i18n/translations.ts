@@ -295,6 +295,10 @@ export const translations: Translations = {
   logs_title: { en: 'Logs', zh: '日志' },
   upload_apks: { en: 'APK files:', zh: 'APK 文件:' },
   select_apk_files: { en: 'Select .apk files', zh: '选择 .apk 文件' },
+  pkg_hint: {
+    en: 'Dependencies must be included: select every related .apk together — order does not matter, one install resolves them all.',
+    zh: '依赖包需一并选择：请把相关 .apk 全部选中——顺序无关，同一次安装会自动解析依赖。',
+  },
   pkg_no_files_selected: { en: 'Please select .apk files first.', zh: '请先选择 .apk 文件。' },
   pkg_uploading: { en: 'Uploading and installing packages...', zh: '正在上传并安装软件包...' },
   cap_save_path_placeholder: {

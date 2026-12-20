@@ -10,6 +10,7 @@ translates ``key``/``params`` with the active language at emit time.
 from __future__ import annotations
 
 import random
+import re
 import shlex
 import subprocess
 import threading
@@ -26,6 +27,10 @@ from bpi_vif_manager.wireless_manager import WirelessManager
 
 LogFn = Callable[..., None]  # log(level, key, **params)
 CancelFn = Callable[[], bool]
+
+# `ERROR: unable to select packages:` blocks list each unsatisfiable name as
+#   <name> (no such package):
+_APK_MISSING_RE = re.compile(r"^\s*(\S+) \(no such package\):", re.MULTILINE)
 
 # Rhythms from gui/workers.py (CreateVifWorker / ReconnectVifsWorker)
 ASSOC_TIMEOUT_S = 30
@@ -410,6 +415,23 @@ def run_lan_ip_change(
     return wm, radios
 
 
+def apk_error_summary(stderr: str) -> tuple[list[str], str]:
+    """Parse ``apk add`` stderr: missing package names + a readable detail.
+
+    apk prints a wall of ``WARNING: opening from cache ...`` lines (offline
+    installs with a cold cache) *before* the real failure, so the actionable
+    ``unable to select packages`` block is buried at the end. Return the
+    missing dependency names and a warning-free detail for the log/toast.
+    """
+    missing = _APK_MISSING_RE.findall(stderr)
+    lines = [line for line in stderr.splitlines() if line and not line.startswith("WARNING:")]
+    for index, line in enumerate(lines):
+        if line.startswith("ERROR: unable to select packages"):
+            lines = lines[index:]
+            break
+    return missing, "\n".join(lines).strip() or "apk add failed"
+
+
 def run_install_packages(host: str, username: str, apk_paths: list[Path], log: LogFn) -> bool:
     """Port of InstallPackagesWorker for uploaded .apk files."""
     if not apk_paths:
@@ -441,7 +463,12 @@ def run_install_packages(host: str, username: str, apk_paths: list[Path], log: L
         log("ERROR", "install_failed", error=e)
         return False
     if result.returncode != 0:
-        log("ERROR", "install_failed", error=result.stderr.strip())
+        missing, detail = apk_error_summary(result.stderr)
+        if missing:
+            # The usual cause: the uploaded set is an incomplete dependency
+            # closure (order never matters — one `apk add` transaction sorts).
+            log("ERROR", "pkg_missing_deps", packages=", ".join(missing))
+        log("ERROR", "install_failed", error=detail)
         return False
     return True
 

@@ -651,6 +651,44 @@ body {
   scrollbar-width: thin;
 }
 
+/* display:flex would beat the UA [hidden] rule — hide explicitly. */
+.chstrip__scroll[hidden] {
+  display: none;
+}
+
+/* Collapse toggle: left edge of the strip, same chevron language as the
+   bottom log bar. Narrow gutter while open; carries the summary text when
+   the cards (lamps, counts) are hidden. */
+.chstrip__toggle {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 12px;
+  border: none;
+  border-right: 1px solid var(--line);
+  background: transparent;
+  color: var(--dim);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.chstrip__toggle:hover {
+  color: var(--amber);
+  background: var(--hover);
+}
+
+.chstrip__chevron {
+  display: inline-flex;
+  font-size: 11px;
+}
+
+.chstrip__summary {
+  color: var(--dim);
+  white-space: nowrap;
+}
+
 .chstrip__empty {
   margin: auto 4px;
   font-size: 12px;
@@ -694,6 +732,16 @@ body {
   background: var(--panel);
   position: sticky;
   right: 0;
+}
+
+/* Collapsed strip: one slim header row (log-bar parity) — the scope
+   controls switch to a horizontal cluster so the whole strip drops to
+   button height instead of card height. */
+.chstrip--collapsed .chstrip__master {
+  flex-direction: row;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 14px;
 }
 
 .chstrip__master-btn {

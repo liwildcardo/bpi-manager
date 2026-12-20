@@ -30,6 +30,7 @@
 
 import { useCallback, useRef, useState } from 'react';
 import { App as AntdApp } from 'antd';
+import { DownOutlined, UpOutlined } from '@ant-design/icons';
 import {
   ApiError,
   apiConnect,
@@ -284,6 +285,9 @@ export default function ChannelStrip({ onNavigate }: ChannelStripProps): JSX.Ele
   // connects too; the two are OR-ed for the channel display.
   const [retrying, setRetrying] = useState<Record<string, boolean>>({});
   const retryingRef = useRef<Set<string>>(new Set());
+  // Collapse the card track like the bottom log bar keeps only its header:
+  // scope controls stay reachable, the main panel gains the card height.
+  const [open, setOpen] = useState(true);
 
   const devices = fleet.devices;
   const allIds = devices.map((d) => d.id);
@@ -334,8 +338,33 @@ export default function ChannelStrip({ onNavigate }: ChannelStripProps): JSX.Ele
   else emptyText = t('ch_empty');
 
   return (
-    <section className="chstrip" aria-label={t('ch_strip_label')}>
-      <div className="chstrip__scroll">
+    <section
+      className={open ? 'chstrip' : 'chstrip chstrip--collapsed'}
+      aria-label={t('ch_strip_label')}
+      data-chstrip-state={open ? 'open' : 'collapsed'}
+    >
+      <button
+        type="button"
+        className="chstrip__toggle"
+        data-chstrip-toggle="1"
+        aria-expanded={open}
+        aria-controls="chstrip-scroll"
+        title={open ? t('ch_collapse') : t('ch_expand')}
+        onClick={() => setOpen((v) => !v)}
+      >
+        <span className="chstrip__chevron" aria-hidden="true">
+          {open ? <UpOutlined /> : <DownOutlined />}
+        </span>
+        {/* The cards carry lamps/counts while open; the summary replaces them
+            once hidden, mirroring how the log bar keeps its title + count. */}
+        {!open ? (
+          <span className="chstrip__summary">
+            {t('ch_strip_summary', { devices: devices.length, scoped: scope.ids.length })}
+          </span>
+        ) : null}
+      </button>
+      {/* Stays mounted so aria-controls resolves; hidden when collapsed. */}
+      <div className="chstrip__scroll" id="chstrip-scroll" hidden={!open}>
         {devices.length === 0 ? <p className="chstrip__empty">{emptyText}</p> : null}
         {devices.map((d) => {
           const inScope = scope.ids.includes(d.id);

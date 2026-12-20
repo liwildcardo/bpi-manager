@@ -375,6 +375,12 @@ export const translations: Translations = {
   },
   // Channel strip (scope is the one global control surface)
   ch_strip_label: { en: 'Device channels', zh: '设备通道' },
+  ch_collapse: { en: 'Collapse device strip', zh: '收起设备通道' },
+  ch_expand: { en: 'Expand device strip', zh: '展开设备通道' },
+  ch_strip_summary: {
+    en: '{devices} devices · {scoped} in scope',
+    zh: '{devices} 台设备 · 作用域 {scoped} 台',
+  },
   ch_master_label: { en: 'Scope controls', zh: '作用域主控' },
   scope_all: { en: 'All', zh: '全部' },
   scope_online: { en: 'Online only', zh: '仅在线' },

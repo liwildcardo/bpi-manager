@@ -12,11 +12,21 @@ itself is distribution-independent — ``webapp/static`` must always match
 from __future__ import annotations
 
 import shutil
+import sys
 from pathlib import Path
 
 PROJECT = Path(__file__).resolve().parent.parent
 WEBUI_DIST = PROJECT / "webui" / "dist"
 STATIC_DIR = PROJECT / "src" / "bpi_vif_manager" / "webapp" / "static"
+
+
+def _force_utf8_stdio() -> None:
+    """Same cp1252-vs-Chinese-paths guard as build_dist_package (see there)."""
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")  # type: ignore[union-attr]
+        except (AttributeError, OSError, ValueError):
+            pass
 
 
 def integrate_frontend() -> None:
@@ -33,4 +43,5 @@ def integrate_frontend() -> None:
 
 
 if __name__ == "__main__":
+    _force_utf8_stdio()
     integrate_frontend()

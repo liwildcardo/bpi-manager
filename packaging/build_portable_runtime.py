@@ -46,6 +46,15 @@ REQUIREMENTS = PROJECT / "requirements-runtime.txt"
 SMOKE = "import fastapi, uvicorn, multipart; import bpi_vif_manager.webapp.app"
 
 
+def _force_utf8_stdio() -> None:
+    """Same cp1252-vs-Chinese-paths guard as build_dist_package (see there)."""
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")  # type: ignore[union-attr]
+        except (AttributeError, OSError, ValueError):
+            pass
+
+
 def embeddable_candidates() -> list[str]:
     """Primary source first, mirror fallback."""
     return list(CANDIDATES)
@@ -117,6 +126,7 @@ def install_wheels(wheels_dir: Path, site_packages: Path) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
+    _force_utf8_stdio()
     if not REQUIREMENTS.is_file():
         print(f"[FAIL] missing {REQUIREMENTS}")
         return 1

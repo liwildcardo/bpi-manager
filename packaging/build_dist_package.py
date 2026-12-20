@@ -35,6 +35,21 @@ LAUNCHER_NAME = "启动.bat"
 STAGE_COPY_IGNORE = shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo")
 SMOKE = "import bpi_vif_manager.webapp.launcher"
 
+def _force_utf8_stdio() -> None:
+    """Print Chinese path names on any locale.
+
+    US CI runners default stdout to cp1252, where printing 启动.bat raises
+    UnicodeEncodeError and kills the build one line in (reproduced with
+    PYTHONIOENCODING=cp1252). UTF-8 encodes everything, and `replace` keeps a
+    broken stream from ever aborting a release again.
+    """
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")  # type: ignore[union-attr]
+        except (AttributeError, OSError, ValueError):
+            pass
+
+
 README_TEMPLATE = """VIFLEET（Web 版）使用说明
 版本: {version}
 ========================================
@@ -221,6 +236,7 @@ def zip_name(version: str) -> str:
 
 
 def main(argv: list[str] | None = None) -> int:
+    _force_utf8_stdio()
     parser = argparse.ArgumentParser(description="Build the distribution zip")
     parser.add_argument(
         "--out",

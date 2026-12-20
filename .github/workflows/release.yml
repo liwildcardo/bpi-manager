@@ -19,6 +19,9 @@ permissions:
 
 env:
   VERSION: ${{ inputs.version || github.ref_name }}
+  # Build scripts print Chinese path names (启动.bat); cp1252 stdout on the
+  # runner would raise UnicodeEncodeError. UTF-8 mode covers every step.
+  PYTHONUTF8: '1'
 
 jobs:
   build-and-release:

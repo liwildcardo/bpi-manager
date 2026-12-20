@@ -33,7 +33,7 @@ from pathlib import Path
 PROJECT = Path(__file__).resolve().parent.parent
 LOW_LABEL = "Mandatory Label\\Low Mandatory Level"
 
-README_TEMPLATE = """BPi VIF Manager（Web 版）使用说明
+README_TEMPLATE = """VIFLEET（Web 版）使用说明
 版本: {version}
 ========================================
 

@@ -372,7 +372,7 @@ export default function TopBar({ onNavigate }: TopBarProps): JSX.Element {
       <div className="topbar__brand">
         <span className="topbar__mark" aria-hidden="true" />
         <span className="topbar__brand-text">
-          BPI <span className="topbar__brand-dot" aria-hidden="true">·</span> FLEET
+          VIF <span className="topbar__brand-dot" aria-hidden="true">·</span> FLEET
         </span>
       </div>
 

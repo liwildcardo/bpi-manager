@@ -44,7 +44,7 @@ TECHNICAL_TERMS = frozenset(
 # Original translation set, extended with worker/web-only keys.
 TRANSLATIONS: dict[str, dict[str, str]] = {
     # ConnectionBar
-    "bpi_address": {"en": "BPi Address:", "zh": "BPi 地址:"},
+    "bpi_address": {"en": "Device address:", "zh": "设备地址:"},
     "username": {"en": "Username:", "zh": "用户名:"},
     "password": {"en": "Password:", "zh": "密码:"},
     "connect": {"en": "Connect", "zh": "连接"},
@@ -125,8 +125,8 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "zh": "VIF-{index} 无线关联失败",
     },
     "cleanup_vifs": {
-        "en": "Cleaning up VIFs on BPi...",
-        "zh": "正在清理 BPi 上的 VIF...",
+        "en": "Cleaning up VIFs on the device...",
+        "zh": "正在清理设备上的 VIF...",
     },
     "deleting_all_vifs": {
         "en": "Deleting all VIFs...",
@@ -454,11 +454,14 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
     },
     "uploading_file": {"en": "Uploading {name}...", "zh": "正在上传 {name}..."},
     "upload_failed": {"en": "Upload failed: {error}", "zh": "上传失败: {error}"},
-    "installing_pkgs": {"en": "Installing packages on BPi...", "zh": "正在 BPi 上安装软件包..."},
+    "installing_pkgs": {
+        "en": "Installing packages on the device...",
+        "zh": "正在设备上安装软件包...",
+    },
     "install_failed": {"en": "Install failed: {error}", "zh": "安装失败: {error}"},
     "not_connected": {
-        "en": "Not connected to a BPi device.",
-        "zh": "尚未连接 BPi 设备。",
+        "en": "Not connected to a device.",
+        "zh": "尚未连接设备。",
     },
     # ---- Business simulation (large-file download) ----
     "sim_started": {
@@ -482,8 +485,11 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "zh": "设备缺少下载工具（curl）。",
     },
     "sim_ssh_unreachable": {
-        "en": "Cannot reach the device over SSH (port 22). Start the SSH service on the BPi first.",
-        "zh": "无法通过 SSH 连接设备（22 端口不通），请先在 BPi 上开启 SSH 服务。",
+        "en": (
+            "Cannot reach the device over SSH (port 22). "
+            "Start the SSH service on the device first."
+        ),
+        "zh": "无法通过 SSH 连接设备（22 端口不通），请先在设备上开启 SSH 服务。",
     },
     "sim_busy": {
         "en": "A simulation is already running.",

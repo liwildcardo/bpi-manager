@@ -216,7 +216,9 @@ class TestUbusClientSessionExpiry:
             client.call("iwinfo", "scan", {"device": "phy1"})
         assert len(attempts) == 1  # original error propagates, no retry loop
 
-    def test_jsonrpc_access_denied_is_treated_as_expired_session(self, client: UbusClient, monkeypatch):
+    def test_jsonrpc_access_denied_is_treated_as_expired_session(
+        self, client: UbusClient, monkeypatch
+    ):
         from bpi_vif_manager.ubus_client import UbusError
 
         assert client.login("root", "testpass") is True

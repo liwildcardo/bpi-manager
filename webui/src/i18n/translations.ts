@@ -13,7 +13,7 @@ export interface Translations {
 
 export const translations: Translations = {
   // ConnectionBar
-  bpi_address: { en: 'BPi Address:', zh: 'BPi 地址:' },
+  bpi_address: { en: 'Device address:', zh: '设备地址:' },
   username: { en: 'Username:', zh: '用户名:' },
   password: { en: 'Password:', zh: '密码:' },
   connect: { en: 'Connect', zh: '连接' },
@@ -104,8 +104,8 @@ export const translations: Translations = {
     zh: 'VIF-{index} 无线关联失败',
   },
   cleanup_vifs: {
-    en: 'Cleaning up VIFs on BPi...',
-    zh: '正在清理 BPi 上的 VIF...',
+    en: 'Cleaning up VIFs on the device...',
+    zh: '正在清理设备上的 VIF...',
   },
   deleting_all_vifs: {
     en: 'Deleting all VIFs...',
@@ -286,8 +286,8 @@ export const translations: Translations = {
   },
   exit_failed: { en: 'Exit failed: {error}', zh: '退出失败: {error}' },
   close_hint: {
-    en: 'Closing this tab exits the tool and restores the BPi. Once you have interacted with the page, the browser asks for confirmation first.',
-    zh: '关闭浏览器标签页将退出工具并恢复 BPi。页面有过操作后，浏览器会先弹出确认框。',
+    en: 'Closing this tab exits the tool and restores the devices. Once you have interacted with the page, the browser asks for confirmation first.',
+    zh: '关闭浏览器标签页将退出工具并恢复设备。页面有过操作后，浏览器会先弹出确认框。',
   },
   close_hint_ok: { en: 'Got it', zh: '知道了' },
   cancel: { en: 'Cancel', zh: '取消' },

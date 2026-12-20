@@ -308,7 +308,7 @@ def _export_events(
 
 
 def create_app(fleet: FleetManager) -> FastAPI:
-    app = FastAPI(title="BPi VIF Manager Web", docs_url=None, redoc_url=None)
+    app = FastAPI(title="VIFLEET", docs_url=None, redoc_url=None)
     app.state.fleet = fleet
     app.state.on_shutdown_hook = None  # set by the launcher to stop uvicorn
 
@@ -657,7 +657,7 @@ def create_app(fleet: FleetManager) -> FastAPI:
         def index() -> str:
             return (
                 "<html><body style='font-family:sans-serif;padding:2em'>"
-                "<h2>BPi VIF Manager Web</h2>"
+                "<h2>VIFLEET</h2>"
                 "<p>Frontend bundle missing: build <code>webui/</code> "
                 "(<code>pnpm build</code>) into "
                 "<code>src/bpi_vif_manager/webapp/static/</code>.</p>"

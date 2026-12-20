@@ -529,7 +529,7 @@ def test_shutdown_cleans_up_residuals(monkeypatch):
     s._on_connected(manager, manager.get_radios(), "h", "root", "pw")
     s.shutdown()
     assert manager.cleanup_calls == 1
-    assert any("Cleaning up VIFs on BPi..." in t for t in log_texts(s))
+    assert any("Cleaning up VIFs on the device..." in t for t in log_texts(s))
     s.shutdown()  # idempotent
     assert manager.cleanup_calls == 1
 

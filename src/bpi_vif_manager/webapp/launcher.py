@@ -43,7 +43,7 @@ def _show_url_dialog(url: str) -> None:
         ctypes.windll.user32.MessageBoxW(
             0,
             f"浏览器未能自动打开，请手动在浏览器中访问 / Open manually in your browser:\n\n{url}",
-            "BPi VIF Manager Web",
+            "VIFLEET",
             0x40,  # MB_ICONINFORMATION
         )
     except Exception:  # noqa: BLE001 - dialog is best-effort only
@@ -107,7 +107,7 @@ def main(argv: list[str] | None = None) -> None:
         # Best-effort: delete _MEI* leftovers of crashed/force-killed runs.
         # A live instance keeps its files locked, so failure means "running".
         sweep_stale_mei_dirs(tool_folder())
-    parser = argparse.ArgumentParser(description="BPi VIF Manager (web)")
+    parser = argparse.ArgumentParser(description="VIFLEET (web)")
     parser.add_argument("--host", default="127.0.0.1", help="bind address (default 127.0.0.1)")
     parser.add_argument(
         "--port",
@@ -192,7 +192,7 @@ def main(argv: list[str] | None = None) -> None:
     if not args.no_browser:
         threading.Timer(1.0, _open_browser, args=(url,)).start()
 
-    print(f"BPi VIF Manager Web running at {url}")
+    print(f"VIFLEET running at {url}")
     try:
         server.run()
     finally:

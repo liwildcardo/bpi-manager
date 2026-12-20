@@ -88,7 +88,7 @@ function LocalizedApp(): JSX.Element {
   const [page, setPage] = useState<PageKey>(readPageFromHash);
 
   useEffect(() => {
-    document.title = 'BPI · FLEET';
+    document.title = 'VIFLEET';
   }, []);
 
   // One mode drives both layers: antd (below) and html[data-theme] (CSS).

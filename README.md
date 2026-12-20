@@ -1,6 +1,8 @@
-# BPi VIF Manager
+# VIFLEET
 
-跨平台工具，用于管理 Banana Pi BPI-R3 Mini 的无线虚拟客户端（VIF）。支持批量创建 VIF、关联指定 BSSID、DHCP 自动获取 IP、三层隔离和无线抓包。
+（原名 BPi VIF Manager）
+
+跨平台的多路由器虚拟客户端控制台：管理运行 ImmortalWrt 的路由器（已适配 Banana Pi BPI-R3 Mini、CMCC RAX3000Me 等型号），在每台设备上批量创建无线/有线虚拟客户端（VIF），组成分布式虚拟客户端群，并提供全群业务仿真、抓包、实时监控与统一日志导出。
 
 本工具是纯 Web 应用（中英双语）：本机启动服务并自动打开浏览器，界面为连接栏 + 系统信息 / 虚拟无线客户端 / 虚拟有线客户端 / 抓包 四个标签页 + 日志面板。
 

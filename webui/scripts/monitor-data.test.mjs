@@ -53,6 +53,7 @@ const {
   directionMbps,
   linkState,
   dnsState,
+  httpState,
   healthTone,
   worstHealthTone,
   summarizeHealth,
@@ -151,6 +152,11 @@ assert.equal(linkState(undefined), 'unknown');
 assert.equal(dnsState(true), 'ok');
 assert.equal(dnsState(false), 'fail');
 assert.equal(dnsState(null), 'unknown');
+assert.equal(httpState(200), 'ok');
+assert.equal(httpState(301), 'ok');
+assert.equal(httpState(500), 'ok', 'any HTTP response proves reachability');
+assert.equal(httpState(0), 'unknown', '000 (no response) is not a status code');
+assert.equal(httpState(null), 'unknown');
 assert.equal(healthTone({ ping_dut_loss: 0, ping_wan_loss: 0 }), 'ok');
 assert.equal(healthTone({ ping_dut_loss: 1, ping_wan_loss: 0 }), 'dut');
 assert.equal(healthTone({ ping_dut_loss: 0, ping_wan_loss: 1 }), 'wan');
@@ -201,18 +207,33 @@ assert.deepEqual(agg.wanLossSeries, [
   { x: 100, y: 50 },
   { x: 110, y: 0 },
 ]);
-assert.deepEqual(agg.healthSeries, [
+// Four connectivity lines: DUT / WAN (public) / DNS / HTTP success share.
+assert.deepEqual(agg.dutOkSeries, [
+  { x: 100, y: 100 },
+  { x: 110, y: 100 },
+]);
+assert.deepEqual(agg.wanOkSeries, [
   { x: 100, y: 50 },
   { x: 110, y: 100 },
 ]);
-assert.deepEqual(agg.dutDownSeries, [
-  { x: 100, y: 0 },
-  { x: 110, y: 0 },
+assert.deepEqual(agg.dnsOkSeries, [
+  { x: 100, y: 100 },
+  { x: 110, y: 100 },
 ]);
-assert.deepEqual(agg.wanDownSeries, [
-  { x: 100, y: 50 },
-  { x: 110, y: 0 },
+assert.deepEqual(agg.httpOkSeries, [
+  { x: 100, y: 100 },
+  { x: 110, y: 100 },
 ]);
+// Failures / missing readings count as not connected; a 5xx response still
+// proves the HTTP path is reachable.
+const connAgg = aggregateMonitor([
+  sample({ ts: 200, index: 0, ping_dut_loss: 1, ping_wan_loss: 0, dns_ok: false, http_code: null }),
+  sample({ ts: 200, index: 1, ping_dut_loss: 0, ping_wan_loss: 0, dns_ok: true, http_code: 500 }),
+]);
+assert.deepEqual(connAgg.dutOkSeries, [{ x: 200, y: 50 }]);
+assert.deepEqual(connAgg.wanOkSeries, [{ x: 200, y: 100 }]);
+assert.deepEqual(connAgg.dnsOkSeries, [{ x: 200, y: 50 }]);
+assert.deepEqual(connAgg.httpOkSeries, [{ x: 200, y: 50 }]);
 assert.equal(agg.latestTs, 110);
 assert.equal(agg.latestRate, 200);
 assert.equal(agg.latestWanRtt, 20);
@@ -224,6 +245,10 @@ assert.equal(agg.summary.rate, 100);
 // Empty input is safe.
 const emptyAgg = aggregateMonitor([]);
 assert.deepEqual(emptyAgg.rateSeries, []);
+assert.deepEqual(emptyAgg.dutOkSeries, []);
+assert.deepEqual(emptyAgg.wanOkSeries, []);
+assert.deepEqual(emptyAgg.dnsOkSeries, []);
+assert.deepEqual(emptyAgg.httpOkSeries, []);
 assert.equal(emptyAgg.latestTs, null);
 assert.equal(emptyAgg.latestRate, null);
 

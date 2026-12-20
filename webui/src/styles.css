@@ -2858,6 +2858,13 @@ body {
   color: var(--text);
 }
 
+.mon-health__hint {
+  margin: 0;
+  font-size: 10.5px;
+  line-height: 1.5;
+  color: var(--dim);
+}
+
 .mon-dot {
   display: inline-block;
   width: 6px;

@@ -82,7 +82,15 @@ function sameConfig(
   return TARGET_KEYS.every((key) => trimmed.targets[key] === config.targets[key]);
 }
 
-export default function MonitorConfigPanel(): JSX.Element {
+export interface MonitorConfigPanelProps {
+  /** Called with the saved config after a successful save (e.g. so the
+   *  monitor chart can hide lines for probes that were just switched off). */
+  onSaved?: (config: MonitorConfig) => void;
+}
+
+export default function MonitorConfigPanel({
+  onSaved,
+}: MonitorConfigPanelProps = {}): JSX.Element {
   const { t } = useI18n();
   const { message } = AntdApp.useApp();
   const [config, setConfig] = useState<MonitorConfig | null>(null);
@@ -148,6 +156,7 @@ export default function MonitorConfigPanel(): JSX.Element {
       );
       setConfig(saved);
       setDraft(draftFromConfig(saved));
+      onSaved?.(saved);
       message.success(t('mon_cfg_saved'));
     } catch (e: unknown) {
       const text = monitorErrorText(e);

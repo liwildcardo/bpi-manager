@@ -19,10 +19,11 @@
  * and "no monitor data yet".
  */
 
-import { useMemo } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { ReloadOutlined } from '@ant-design/icons';
 import { Button } from 'antd';
 import { useFleet } from '../fleet-context';
+import { apiGetMonitorConfig, type MonitorConfig } from '../fleet-api';
 import { useI18n } from '../i18n';
 import {
   MONITOR_CHART_MAX_POINTS,
@@ -58,6 +59,27 @@ export default function MonitorTab({ onNavigate }: MonitorTabProps): JSX.Element
   const scopedSet = useMemo(() => new Set(scopedIds), [scopeKey]);
   const { samples, loading: monitorLoading, error: monitorError, reload } =
     useMonitorSamples(scopedIds);
+
+  // Which probes are configured: DNS and HTTP can be switched off by leaving
+  // the field empty ("留空 = 不探测"). An unconfigured probe has no readings,
+  // so its connectivity line must not be drawn as a permanent 0 %.
+  const [monitorConfig, setMonitorConfig] = useState<MonitorConfig | null>(null);
+  useEffect(() => {
+    let live = true;
+    void apiGetMonitorConfig()
+      .then((cfg) => {
+        if (live) setMonitorConfig(cfg);
+      })
+      .catch(() => {
+        /* leave the default: show all four lines */
+      });
+    return () => {
+      live = false;
+    };
+  }, []);
+  const dnsProbeEnabled = monitorConfig === null || Boolean(monitorConfig.targets.dns.trim());
+  const httpProbeEnabled =
+    monitorConfig === null || Boolean(monitorConfig.targets.http_url.trim());
 
   // The hook already drops out-of-scope rows on scope change; filtering here
   // too guarantees a single render never aggregates a device that just left.
@@ -131,7 +153,7 @@ export default function MonitorTab({ onNavigate }: MonitorTabProps): JSX.Element
             ))}
           </div>
         </div>
-        <MonitorConfigPanel />
+        <MonitorConfigPanel onSaved={setMonitorConfig} />
       </>
     );
   } else {
@@ -277,31 +299,50 @@ export default function MonitorTab({ onNavigate }: MonitorTabProps): JSX.Element
                     <span className="mono">{summary.unknown}</span>
                   </li>
                 </ul>
+                <p className="mon-health__hint" data-mon-health-hint="1">
+                  {t('mon_health_hint')}
+                </p>
+                {/* The four configured probes, one line each: share of clients
+                    passing DUT / WAN / DNS / HTTP per sampling round. */}
                 <LineChart
                   series={[
                     {
-                      key: 'health',
-                      label: t('mon_series_health'),
-                      color: 'var(--green)',
-                      points: aggregate.healthSeries,
-                      area: true,
-                    },
-                    {
-                      key: 'dut_down',
-                      label: t('mon_series_dut_broken'),
+                      key: 'dut_conn',
+                      label: t('mon_series_dut_conn'),
                       color: 'var(--amber)',
-                      points: aggregate.dutDownSeries,
-                      dashed: true,
+                      points: aggregate.dutOkSeries,
+                      strokeWidth: 2.2,
                     },
                     {
-                      key: 'wan_down',
-                      label: t('mon_series_wan_broken'),
-                      color: 'var(--red)',
-                      points: aggregate.wanDownSeries,
-                      dashed: true,
+                      key: 'wan_conn',
+                      label: t('mon_series_wan_conn'),
+                      color: 'var(--cyan)',
+                      points: aggregate.wanOkSeries,
                     },
+                    ...(dnsProbeEnabled
+                      ? [
+                          {
+                            key: 'dns_conn',
+                            label: t('mon_series_dns_conn'),
+                            color: 'var(--green)',
+                            points: aggregate.dnsOkSeries,
+                            dashed: true,
+                          },
+                        ]
+                      : []),
+                    ...(httpProbeEnabled
+                      ? [
+                          {
+                            key: 'http_conn',
+                            label: t('mon_series_http_conn'),
+                            color: 'var(--dev-4)',
+                            points: aggregate.httpOkSeries,
+                            dashed: true,
+                          },
+                        ]
+                      : []),
                   ]}
-                  height={104}
+                  height={120}
                   maxPoints={MONITOR_CHART_MAX_POINTS}
                   yMin={0}
                   yMax={100}
@@ -314,7 +355,7 @@ export default function MonitorTab({ onNavigate }: MonitorTabProps): JSX.Element
           </div>
         </section>
 
-        <MonitorConfigPanel />
+        <MonitorConfigPanel onSaved={setMonitorConfig} />
 
         <Panel
           title={t('mon_table_title')}

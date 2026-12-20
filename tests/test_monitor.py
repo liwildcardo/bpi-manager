@@ -372,13 +372,20 @@ def _run_generated_script(
             emit(pings.get((iface, addr), ""))
         elif line.startswith("_dns_t0="):
             env["_dns_t0"] = "1000"
-        elif line.startswith("timeout "):
-            tokens = [tok for tok in shlex.split(line) if not tok.startswith((">", "2>"))]
-            assert tokens[0] == "timeout" and tokens[1] == str(probes.DNS_TIMEOUT_S), line
-            assert tokens[2] == "nslookup" and len(tokens) == 4, line
-            rc, elapsed_ms = dns_results.get(tokens[3], (1, 0))
+        elif line.startswith("nslookup "):
+            tokens = [tok for tok in shlex.split(line) if not tok.startswith((">", "2>", "&"))]
+            assert tokens[0] == "nslookup" and len(tokens) == 2, line
+            rc, elapsed_ms = dns_results.get(tokens[1], (1, 0))
             env["_dns_rc"] = str(rc)
             pending_dns = (rc, elapsed_ms)
+        elif line in ("_dns_pid=$!", "_dns_wd=$!"):
+            pass
+        elif line.startswith("( sleep "):
+            pass  # watchdog subshell: the fake nslookup already finished
+        elif line == "wait $_dns_pid 2>/dev/null":
+            pass  # the emulated result is ready immediately
+        elif line == "kill $_dns_wd 2>/dev/null":
+            pass
         elif line == "_dns_rc=$?":
             env["_dns_rc"] = str(pending_dns[0])
         elif line.startswith("_dns_t1="):
@@ -514,7 +521,11 @@ def test_build_batch_command_contains_probes_and_quotes_values():
     assert "ping -I wcl0 -c 1 -W 1 10.0.1.100 2>/dev/null" in lines
     # One bounded DNS lookup per client iface, the domain resolved by the default resolver.
     dns_lines = [line for line in lines if "nslookup " in line]
-    assert dns_lines == [f"timeout {probes.DNS_TIMEOUT_S} nslookup example.com >/dev/null 2>&1"] * 2
+    assert dns_lines == ["nslookup example.com >/dev/null 2>&1 &"] * 2
+    # The bound is shell-level (BusyBox here has no `timeout` applet): a
+    # background nslookup is waited on while a watchdog kills it after the bound.
+    assert f"( sleep {probes.DNS_TIMEOUT_S}; kill $_dns_pid 2>/dev/null ) &" in lines
+    assert "wait $_dns_pid 2>/dev/null" in lines
 
     # One HTTP probe per client interface, bound to that interface. The -w
     # format ends with \n: curl does not append a newline by itself, so without
@@ -605,7 +616,7 @@ def test_build_batch_command_quotes_shell_metacharacters():
     assert f"echo {shlex.quote('@@' + hostile_iface)}" in cmd
     assert f"iw dev {q_iface} station dump" in cmd
     assert f"ping -I {q_iface} -c 1 -W 1 {q_addr}" in cmd
-    assert f"timeout {probes.DNS_TIMEOUT_S} nslookup {shlex.quote('dns.example; id')}" in cmd
+    assert f"nslookup {shlex.quote('dns.example; id')} >/dev/null 2>&1 &" in cmd
     assert f"--interface {q_iface}" in cmd
     assert shlex.quote("http://x/'; id '") in cmd
     # The dangerous fragments only ever appear inside their shell quotes.
@@ -617,7 +628,8 @@ def test_build_batch_command_omits_optional_dns_and_http():
     targets = ProbeTargets(dns="", http_url="")
     cmd = build_batch_command(targets, [("wcl0", "10.0.0.1")])
     assert "nslookup" not in cmd
-    assert "timeout" not in cmd
+    assert "nslookup" not in cmd
+    assert "_dns_wd=" not in cmd
     assert "curl" not in cmd
     assert "echo '#DNS'" not in cmd
     assert "echo '#HTTP'" not in cmd
@@ -636,8 +648,8 @@ def test_probe_targets_default_dns_is_domain_resolved_without_server_arg():
     dns_lines = [line for line in cmd.splitlines() if "nslookup " in line]
     assert len(dns_lines) == 1
     # Exactly one operand (the domain): no second host/DNS-server argument.
-    args = [tok for tok in shlex.split(dns_lines[0]) if not tok.startswith((">", "2>"))]
-    assert args == ["timeout", str(probes.DNS_TIMEOUT_S), "nslookup", "www.baidu.com"]
+    args = [tok for tok in shlex.split(dns_lines[0]) if not tok.startswith((">", "2>", "&"))]
+    assert args == ["nslookup", "www.baidu.com"]
 
 
 def test_build_batch_command_bounds_dns_lookup_with_timeout():
@@ -648,7 +660,13 @@ def test_build_batch_command_bounds_dns_lookup_with_timeout():
     targets = ProbeTargets(dns="stalled.example", http_url="http://example.com/health")
     cmd = build_batch_command(targets, [("wcl0", "10.0.0.1")])
     dns_lines = [line for line in cmd.splitlines() if "nslookup " in line]
-    assert dns_lines == [f"timeout {probes.DNS_TIMEOUT_S} nslookup stalled.example >/dev/null 2>&1"]
+    assert dns_lines == ["nslookup stalled.example >/dev/null 2>&1 &"]
+    # A lookup still running after the bound is killed by the watchdog ->
+    # wait returns non-zero -> dns_ok False.
+    assert f"( sleep {probes.DNS_TIMEOUT_S}; kill $_dns_pid 2>/dev/null ) &" in cmd.splitlines()
+    # Do not depend on an external `timeout` binary: the ImmortalWrt BusyBox
+    # builds on the test routers do not have that applet.
+    assert not any(line.startswith("timeout ") for line in cmd.splitlines())
     curl_line = next(line for line in cmd.splitlines() if line.startswith("curl "))
     assert f"--max-time {probes.HTTP_TIMEOUT_S}" in curl_line
 
@@ -1328,11 +1346,8 @@ def test_sampler_default_probe_uses_ssh_batch(store, monkeypatch):
     assert "-I phy1-sta0 -c 1 -W 1 10.0.0.1" in captured["cmd"]
     assert "aa:bb:cc:dd:ee:ff" not in captured["cmd"]
     # The default config resolves a real domain through the router's resolver,
-    # with the lookup bounded by BusyBox `timeout`.
-    assert (
-        f"timeout {probes.DNS_TIMEOUT_S} nslookup www.baidu.com >/dev/null 2>&1"
-        in captured["cmd"].splitlines()
-    )
+    # with the lookup bounded by a shell-level wait (no `timeout` applet).
+    assert "nslookup www.baidu.com >/dev/null 2>&1 &" in captured["cmd"].splitlines()
     assert row["ping_dut_rtt"] == pytest.approx(2.345)
     assert row["ping_wan_loss"] == 1.0
     assert row["rssi"] == -52 and row["tx_rate"] == pytest.approx(866.7)

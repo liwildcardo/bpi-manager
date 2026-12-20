@@ -56,8 +56,10 @@ _SIGNAL_RE = re.compile(r"^\s*signal:\s*(-?\d+)", re.M)
 _DNS_RESULT_RE = re.compile(r"^\s*DNS\s+(\d+)\s+(\d+(?:\.\d+)?)\s*$", re.M)
 _HTTP_RESULT_RE = re.compile(r"^\s*(\d{3})\s+(\d+(?:\.\d+)?)\s*$", re.M)
 
-# Hard upper bound for one DNS lookup on the router (BusyBox ``timeout``).
-# Mirrors the per-client 3 s DNS budget in probe_device's SSH timeout estimate.
+# Hard upper bound for one DNS lookup on the router. Enforced by a shell
+# watchdog that kills the background nslookup — the ImmortalWrt BusyBox builds
+# on the test routers have no ``timeout`` applet. Mirrors the per-client 3 s
+# DNS budget in probe_device's SSH timeout estimate.
 DNS_TIMEOUT_S = 3
 # Hard upper bound for one HTTP request on the router (curl --max-time).
 HTTP_TIMEOUT_S = 3
@@ -149,14 +151,22 @@ def _probe_body(targets: ProbeTargets, iface: str, dut: str) -> list[str]:
         lines.append(f"echo {shlex.quote('#DNS')}")
         # targets.dns is a domain name resolved through the router's default
         # resolver: ``nslookup <domain>`` with no explicit server argument.
-        # A stalled resolver must not blow the SSH budget: bound the lookup
-        # with BusyBox ``timeout`` (a timed-out lookup exits non-zero -> dns_ok False).
+        # A stalled resolver must not blow the SSH budget. The ImmortalWrt
+        # BusyBox builds on the test routers have NO ``timeout`` applet, so the
+        # bound is implemented in the shell itself: run nslookup in the
+        # background, start a watchdog that kills it after DNS_TIMEOUT_S
+        # seconds, `wait` for it (returns immediately with its real rc when the
+        # lookup finishes early — the timing below stays accurate), then kill
+        # the watchdog. A killed lookup has a non-zero rc -> dns_ok False.
         # Time it with /proc/uptime centiseconds (no date %N needed).
         lines.append("_dns_t0=$(cut -d' ' -f1 /proc/uptime | tr -d '.')")
-        lines.append(
-            f"timeout {DNS_TIMEOUT_S} nslookup {shlex.quote(targets.dns)} >/dev/null 2>&1"
-        )
+        lines.append(f"nslookup {shlex.quote(targets.dns)} >/dev/null 2>&1 &")
+        lines.append("_dns_pid=$!")
+        lines.append(f"( sleep {DNS_TIMEOUT_S}; kill $_dns_pid 2>/dev/null ) &")
+        lines.append("_dns_wd=$!")
+        lines.append("wait $_dns_pid 2>/dev/null")
         lines.append("_dns_rc=$?")
+        lines.append("kill $_dns_wd 2>/dev/null")
         lines.append("_dns_t1=$(cut -d' ' -f1 /proc/uptime | tr -d '.')")
         lines.append('echo "DNS $_dns_rc $(( (_dns_t1 - _dns_t0) * 10 ))"')
 

@@ -8,7 +8,7 @@
 
 ## 下载与安装（免安装，裸机可用）
 
-前往 [Releases](https://github.com/liwildcardo/bpi-manager/releases) 下载最新的 `bpi-vif-manager-v*.zip`：
+前往 [Releases](https://github.com/liwildcardo/vifleet/releases) 下载最新的 `bpi-vif-manager-v*.zip`：
 
 1. 下载 zip，解压到任意普通文件夹
 2. **完整解压**后双击 `启动.bat`（包内 `runtime/` 自带全部运行时，无需安装 Python/Node、无需联网）
@@ -58,8 +58,8 @@ BPi 首次使用请按包内 `使用说明.txt`（或下文「BPi 首次配置�
 
 ```bash
 # 克隆项目
-git clone git@github.com:liwildcardo/bpi-manager.git
-cd bpi-manager
+git clone git@github.com:liwildcardo/vifleet.git
+cd vifleet
 
 # 安装依赖
 uv sync --all-extras

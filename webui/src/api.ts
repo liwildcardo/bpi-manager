@@ -81,6 +81,7 @@ export interface AppState {
   username: string;
   radios: RadioInfo[];
   max_stas: number;
+  vif_compat_selection?: boolean;
   vif_indices: Record<string, number[]>;
   locks: Locks;
   poll: PollIntervals;
@@ -141,6 +142,7 @@ export interface CreateVifsPayload {
   encryption: string;
   key: string;
   count: number;
+  compat_frequency?: number;
 }
 
 export interface CaptureBandConfig {

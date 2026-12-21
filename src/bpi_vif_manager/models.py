@@ -45,6 +45,7 @@ class VifConfig:
     encryption: str  # "sae-mixed", "psk2", "none", etc.
     key: str
     macaddr: str
+    compat_frequency: int | None = None
 
     @property
     def section_name(self) -> str:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from subprocess import TimeoutExpired
 from typing import Any
 
 from bpi_vif_manager.lan_ip import format_lan_ipaddr
@@ -112,7 +113,7 @@ class WirelessManager:
                     channel=entry.get("channel", 0),
                     signal=entry.get("signal", 0),
                     encryption=enc_str,
-                    frequency=entry.get("frequency", 0),
+                    frequency=entry.get("mhz") or entry.get("frequency", 0),
                     uci_encryption=uci_enc,
                 )
             )
@@ -124,6 +125,20 @@ class WirelessManager:
             self._client.call("rc", "init", {"name": "wireless", "action": "restart"})
         except Exception:
             pass
+
+    def has_sta_profile(self) -> bool:
+        """Check that the BPI has the hook that honors per-client opt-in."""
+        try:
+            result = ssh_exec(
+                self._client.host,
+                self._ssh_username,
+                "test -r /etc/vifleet-sta.sh && "
+                "grep -Fxq '# vifleet-sta per-client v1' /etc/hotplug.d/net/95-vifleet-sta",
+                timeout=8,
+            )
+            return result.returncode == 0
+        except (OSError, TimeoutExpired):
+            return False
 
     def _configure_vif(self, config: VifConfig) -> None:
         """Add UCI configs for a single VIF (no commit/restart)."""
@@ -142,6 +157,11 @@ class WirelessManager:
                 "key": config.key,
                 "macaddr": config.macaddr,
                 "disabled": "0",
+                **(
+                    {"vifleet_scan_freq": str(config.compat_frequency)}
+                    if config.compat_frequency is not None
+                    else {}
+                ),
             },
         )
 
@@ -150,7 +170,11 @@ class WirelessManager:
             "network",
             "interface",
             config.network_name,
-            {"proto": "dhcp", "metric": str(_TABLE_BASE + config.index)},
+            {
+                "proto": "dhcp",
+                "metric": str(_TABLE_BASE + config.index),
+                **({"broadcast": "1"} if config.compat_frequency is not None else {}),
+            },
         )
 
         # 3. Add firewall zone

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import ipaddress
 import math
+import re
 import threading
 import time
 from pathlib import Path
@@ -255,6 +256,7 @@ class DeviceSession:
                 "username": self.username,
                 "radios": [vars(r) | {"display_name": r.display_name} for r in self.radios],
                 "max_stas": self.max_stas,
+                "vif_compat_selection": True,
                 "vif_indices": {k: list(v) for k, v in self.vif_indices.items()},
                 "locks": {
                     "vif": self.vif_op_in_progress,
@@ -670,11 +672,21 @@ class DeviceSession:
     # ------------------------------------------------------------------
 
     def create_vifs(
-        self, radio_name: str, ssid: str, bssid: str, encryption: str, key: str, count: int
+        self,
+        radio_name: str,
+        ssid: str,
+        bssid: str,
+        encryption: str,
+        key: str,
+        count: int,
+        *,
+        compat_frequency: int | None = None,
     ) -> Job:
         return self.jobs.submit(
             "create_vifs",
-            lambda job: self._job_create_vifs(job, radio_name, ssid, bssid, encryption, key, count),
+            lambda job: self._job_create_vifs(
+                job, radio_name, ssid, bssid, encryption, key, count, compat_frequency
+            ),
             device_id=self.device_id,
         )
 
@@ -687,12 +699,22 @@ class DeviceSession:
         encryption: str,
         key: str,
         count: int,
+        compat_frequency: int | None = None,
     ) -> dict:
         if self._lan_ip_change_in_progress():
             raise SessionError(self.tr("lan_ip_busy"))
         manager = self.manager
         if not manager:
             raise SessionError(self.tr("not_connected"))
+        if compat_frequency is not None:
+            is_5ghz_radio1 = radio_name == "radio1" and any(
+                radio.name == radio_name and radio.band == "5g" for radio in self.radios
+            )
+            valid_bssid = re.fullmatch(r"(?:[0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}", bssid)
+            if not is_5ghz_radio1 or not valid_bssid:
+                raise SessionError(self.tr("vif_compat_invalid_target"))
+            if not manager.has_sta_profile():
+                raise SessionError(self.tr("vif_compat_not_installed"))
         with self._lock:
             if self.vif_op_in_progress:
                 self.log("WARN", "vif_op_in_progress")
@@ -730,6 +752,7 @@ class DeviceSession:
                     encryption=encryption,
                     key=key,
                     macaddr=ops.random_mac(),
+                    compat_frequency=compat_frequency,
                 )
             )
             new_indices.append(idx)

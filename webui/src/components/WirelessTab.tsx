@@ -104,6 +104,7 @@ function ScanCreatePanel({ device: d, deviceRows, onReload }: ScanCreatePanelPro
   const [encryption, setEncryption] = useState('none');
   const [key, setKey] = useState('');
   const [count, setCount] = useState(1);
+  const [compat20, setCompat20] = useState(false);
   const [scanning, setScanning] = useState(false);
   const [creating, setCreating] = useState(false);
   // Latest AP list delivered by SSE `scan`, used as the fallback when the job
@@ -113,6 +114,11 @@ function ScanCreatePanel({ device: d, deviceRows, onReload }: ScanCreatePanelPro
   const radios = useMemo(() => (Array.isArray(d.radios) ? d.radios : []), [d.radios]);
   const maxStas = typeof d.max_stas === 'number' && d.max_stas > 0 ? d.max_stas : 19;
   const locked = Boolean(d.locks?.vif || d.locks?.lan_ip) || !d.connected;
+  const apFrequency = selectedAp?.frequency ?? 0;
+  const supportsCompat =
+    d.vif_compat_selection === true && radioName === 'radio1' &&
+    radios.some((radio) => radio.name === radioName && radio.band === '5g') &&
+    apFrequency >= 5000 && apFrequency <= 5895 && apFrequency % 5 === 0;
 
   // Keep a valid radio selected when the device's radio list changes.
   useEffect(() => {
@@ -143,6 +149,7 @@ function ScanCreatePanel({ device: d, deviceRows, onReload }: ScanCreatePanelPro
   }, [d.vif_indices, deviceRows, radioName]);
 
   const selectAp = useCallback((record: ApInfo) => {
+    setCompat20(false);
     setSelectedAp(record);
     // Auto-match the encryption mode of the selected AP.
     if (
@@ -154,6 +161,7 @@ function ScanCreatePanel({ device: d, deviceRows, onReload }: ScanCreatePanelPro
   }, []);
 
   const onRadioChange = (value: string) => {
+    setCompat20(false);
     setRadioName(value);
     scanApsRef.current = [];
     setAps([]);
@@ -213,8 +221,10 @@ function ScanCreatePanel({ device: d, deviceRows, onReload }: ScanCreatePanelPro
         encryption,
         key,
         count: requested,
+        compat_frequency: supportsCompat && compat20 ? apFrequency : undefined,
       });
       message.success(t('batch_completed'));
+      setCompat20(false);
       await onReload();
     } catch (e) {
       message.error(t('create_vif_failed', { error: runErrorText(e) }));
@@ -349,6 +359,22 @@ function ScanCreatePanel({ device: d, deviceRows, onReload }: ScanCreatePanelPro
             disabled={locked}
             aria-label={t('count_label')}
           />
+          {supportsCompat && (
+            <>
+              <Text type="secondary">{t('vif_link_mode')}</Text>
+              <Select
+                style={{ minWidth: 240 }}
+                value={compat20 ? 'compat' : 'auto'}
+                options={[
+                  { value: 'auto', label: t('vif_link_mode_auto') },
+                  { value: 'compat', label: t('vif_link_mode_compat') },
+                ]}
+                onChange={(value) => setCompat20(value === 'compat')}
+                disabled={locked || creating}
+                aria-label={t('vif_link_mode')}
+              />
+            </>
+          )}
           <Button
             type="primary"
             loading={creating}

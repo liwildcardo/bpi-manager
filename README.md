@@ -110,23 +110,16 @@ ssh root@192.168.1.1 "sh /tmp/setup.sh"
 
 #### 可选的 BPi-R3 Mini 5 GHz 兼容模式
 
-当上游 AP 配置固定、客户端在 160 MHz 下出现秒级网关时延时，可在 BPi 上为指定 BSSID 启用兼容模式。适用于本项目的 `radio1`、`phy1-staN` 和 `vif_N` 接口，要求固件支持 `wpa_supplicant` 的 ubus control。此模式限制客户端为 20 MHz，实测会回落到 Wi-Fi 4，峰值吞吐量下降。默认安装不启用。
+创建 5 GHz 客户端时，连接模式默认为「自动协商」。如果客户端在宽信道下出现严重延迟或获取地址失败，可为这批客户端选用「20 MHz 兼容模式（Wi‑Fi 4）」。兼容模式会降低峰值吞吐量，并为这些客户端启用广播 DHCP。
 
-将 `firmware/vifleet-sta.sh` 以 LF 换行复制到 BPi 的 `/tmp`。以下命令在 BPi 上运行，先从已连接的目标客户端获取实际 BSSID 和主频。核对 `iw` 输出后再执行安装。
+兼容模式要求 BPi 的 `radio1` 为 5 GHz，固件提供 `wpa_supplicant` 的 ubus control，并允许管理器通过 SSH 检查安装。将 `firmware/vifleet-sta.sh` 以 LF 换行复制到 BPi 的 `/tmp`，并在设备上执行以下命令。
 
 ```sh
-dev=phy1-sta0
-iw dev "$dev" info
-bssid=$(iw dev "$dev" station dump | awk '/^Station / {print $2; exit}')
-freq=$(iw dev "$dev" info | awk '/channel [0-9]+ \(/ {gsub(/\(/,"",$3); print $3}')
-sh /tmp/vifleet-sta.sh install "$bssid" "$freq"
+sh /tmp/vifleet-sta.sh install
 ```
 
-安装只影响之后创建或重建的目标接口。要立即对已有接口应用相同的带宽设置，可执行 `sh /etc/vifleet-sta.sh "$dev" "$bssid" "$freq"`，该操作会短暂重连。可通过 `logread | grep vifleet-sta`、`iw dev` 和 `ip -4 route` 核对结果。
+安装会替换旧版按 BSSID 自动启用的钩子。每台客户端的模式随创建配置保存。选择兼容模式的客户端在接口重建时会依次接入，获得 IPv4 或等待超时后解除初始扫描频率限制。可通过 `logread | grep vifleet-sta`、`iw dev` 和 `ip -4 route` 核对。要切换已有客户端的模式，可在管理器中删除并重新创建。
 
-新接口会依次接入，初次扫描优先使用指定频率，获得 IPv4 或等待超时后解除临时扫描限制。自动处理时，脚本会为匹配的 DHCP 接口写入 `broadcast=1` 并重载网络配置。若已有显式设置，或 network 存在待提交的修改，则跳过写入。
-
-要停用自动处理，删除 BPi 上本脚本安装的 `/etc/hotplug.d/net/95-vifleet-sta`。在删除 `/etc/vifleet-sta.sh` 前，可执行 `sh /etc/vifleet-sta.sh "$dev" "$bssid" auto` 恢复当前接口自动协商。对原本没有广播选项的接口，删除本脚本添加的 `network.vifN_net.broadcast` 并单独提交网络配置，或在管理器中删除并重建这些客户端。
 
 ### 虚拟有线客户端（虚拟有线页）
 

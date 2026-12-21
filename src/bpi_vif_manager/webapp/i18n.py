@@ -83,6 +83,17 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
     },
     "vif_created": {"en": "VIF-{index} created successfully.", "zh": "VIF-{index} 创建成功。"},
     "create_vif_failed": {"en": "Create VIF failed: {error}", "zh": "创建 VIF 失败: {error}"},
+    "vif_compat_invalid_target": {
+        "en": "20 MHz compatibility requires a pinned BSSID on the 5 GHz radio1.",
+        "zh": "20 MHz 兼容模式需要在 5 GHz radio1 上选择指定 BSSID。",
+    },
+    "vif_compat_not_installed": {
+        "en": (
+            "Cannot verify 20 MHz support over SSH. "
+            "Check SSH access and install vifleet-sta.sh on the BPI."
+        ),
+        "zh": "无法通过 SSH 确认 20 MHz 支持。请检查 SSH 连接，并在 BPI 上安装 vifleet-sta.sh。",
+    },
     "deleting_vif": {"en": "Deleting VIF-{index}...", "zh": "正在删除 VIF-{index}..."},
     "vif_deleted": {"en": "VIF-{index} deleted.", "zh": "VIF-{index} 已删除。"},
     "deleting_vifs": {

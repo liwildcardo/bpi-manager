@@ -43,6 +43,7 @@ class CreateVifBody(BaseModel):
     encryption: str = "none"
     key: str = ""
     count: int = 1
+    compat_frequency: int | None = Field(default=None, strict=True, ge=5000, le=5895, multiple_of=5)
 
 
 class DeleteVifsBody(BaseModel):
@@ -270,6 +271,7 @@ def build_device_router(fleet: FleetManager) -> APIRouter:
                 body.encryption,
                 body.key,
                 max(1, body.count),
+                compat_frequency=body.compat_frequency,
             )
         except SessionError as e:
             return err(str(e))

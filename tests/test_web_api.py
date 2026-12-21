@@ -126,6 +126,31 @@ def test_vif_delete_validation(monkeypatch, tmp_path):
     assert body["error"]["code"] == "bad_request"
 
 
+def test_create_vifs_applies_compatibility_only_when_requested(monkeypatch, tmp_path):
+    client = make_client(monkeypatch, tmp_path)
+    session = client.session_under_test
+    manager = FakeWirelessManager()
+    manager.iface_statuses = {
+        f"vif{index}_net": {"up": True, "ip": f"192.168.1.{index + 2}"}
+        for index in range(2)
+    }
+    monkeypatch.setattr(manager, "has_sta_profile", lambda: False, raising=False)
+    session._on_connected(manager, manager.get_radios(), "h", "root", "pw")
+    assert client.get(f"{BASE}/state").json()["data"]["vif_compat_selection"] is True
+    payload = {"radio_name": "radio1", "ssid": "MixMesh", "bssid": "02:aa:bb:cc:dd:ee"}
+
+    def create(data):
+        response = client.post(f"{BASE}/vifs", json=data).json()
+        return wait_job(client, response["data"]["job_id"])
+
+    assert create(payload)["state"] == "done"
+    assert create({**payload, "compat_frequency": 5220})["state"] == "error"
+    assert [cfg.compat_frequency for cfg in manager.created] == [None]
+    monkeypatch.setattr(manager, "has_sta_profile", lambda: True)
+    assert create({**payload, "compat_frequency": 5220})["state"] == "done"
+    assert [cfg.compat_frequency for cfg in manager.created] == [None, 5220]
+
+
 def test_wired_vlan_invalid_job(monkeypatch, tmp_path):
     client = make_client(monkeypatch, tmp_path)
     s = client.session_under_test

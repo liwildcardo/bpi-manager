@@ -115,7 +115,7 @@ class WmUbusHandler(BaseHTTPRequestHandler):
                             "channel": 6,
                             "signal": -62,
                             "encryption": {"enabled": True, "auth_sae": True},
-                            "frequency": 2437,
+                            "mhz": 2437,
                         },
                     ]
                 },
@@ -175,6 +175,7 @@ class TestScan:
         assert aps[0].ssid == "HomeAP"
         assert aps[0].bssid == "AA:BB:CC:DD:EE:01"
         assert aps[0].signal == -45
+        assert [ap.frequency for ap in aps] == [2412, 2437]
 
 
 class TestCreateVif:
@@ -487,6 +488,22 @@ def test_create_vif_stages_metric():
     manager.create_vif(_vif3_config())
     client.uci_add.assert_any_call(
         "network", "interface", "vif3_net", {"proto": "dhcp", "metric": "2003"}
+    )
+    wireless = client.uci_add.call_args_list[0].args[3]
+    assert "vifleet_scan_freq" not in wireless
+
+
+def test_create_vif_persists_selected_compatibility_profile():
+    client = _policy_client()
+    config = _vif3_config()
+    config.radio_name = "radio1"
+    config.compat_frequency = 5220
+    WirelessManager(client, "root").create_vif(config)
+
+    wireless = client.uci_add.call_args_list[0].args[3]
+    assert wireless["vifleet_scan_freq"] == "5220"
+    client.uci_add.assert_any_call(
+        "network", "interface", "vif3_net", {"proto": "dhcp", "metric": "2003", "broadcast": "1"}
     )
 
 

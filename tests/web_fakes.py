@@ -37,7 +37,7 @@ class FakeWirelessManager:
         self.policy_route_calls = 0
         self.policy_route_error: Exception | None = None
 
-    def ensure_policy_routes(self) -> bool:
+    def ensure_policy_routes(self, *, bindings=None) -> bool:
         self.policy_route_calls += 1
         if self.policy_route_error is not None:
             raise self.policy_route_error

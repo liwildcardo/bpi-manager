@@ -10,10 +10,12 @@ import pytest
 
 from bpi_vif_manager.models import ApInfo
 from bpi_vif_manager.simulation import DownloadTarget
+from bpi_vif_manager.ubus_client import UbusError
 from bpi_vif_manager.webapp import ops
 from bpi_vif_manager.webapp import session as session_mod
 from bpi_vif_manager.webapp.events import EventBus
 from bpi_vif_manager.webapp.jobs import JobManager
+from bpi_vif_manager.wireless_manager import WirelessManager
 from tests.test_web_simulation import FakeSsh
 from tests.web_fakes import FakeUbusClient, FakeWiredManager, FakeWirelessManager
 
@@ -608,6 +610,159 @@ def test_connect_ensures_policy_routes_for_existing(monkeypatch):
 # ---------------------------------------------------------------------------
 # Independent wired/wireless simulation sessions (Task 3)
 # ---------------------------------------------------------------------------
+
+
+class LeaseUbus(FakeUbusClient):
+    """Stateful device transport; real managers own binding parsing and UCI staging."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.ip = "192.168.88.10"
+        self.gateway = "192.168.88.1"
+        self.bound = True
+        self.network = {"vif0_net": {".type": "interface", "metric": "2000"}}
+        self.wireless = {
+            "vif_0": {
+                ".type": "wifi-iface",
+                ".name": "vif_0",
+                "device": "radio0",
+                "ssid": "lease-ap",
+                "bssid": "02:00:00:00:00:01",
+                "macaddr": "02:00:00:00:00:02",
+                "mode": "sta",
+                "network": "vif0_net",
+                "disabled": "0",
+                "encryption": "psk2",
+                "key": "test",
+            }
+        }
+        self.fail_policy_write = False
+        self.commits = 0
+        self.reloads = 0
+
+    def set_lease(self, ip: str, gateway: str) -> None:
+        self.ip, self.gateway, self.bound = ip, gateway, True
+
+    def fail_next_policy_write(self) -> None:
+        self.fail_policy_write = True
+
+    def uci_get(self, config, section=None, option=None):
+        return self.call("uci", "get", {"config": config})
+
+    def call(self, obj: str, method: str, params=None):
+        if obj == "uci" and method == "get":
+            values = self.network if params["config"] == "network" else self.wireless
+            return {"values": {name: dict(section) for name, section in values.items()}}
+        if obj == "network.interface" and method == "dump":
+            return {"interface": [{
+                "interface": "vif0_net", "up": self.bound, "pending": False, "available": True,
+                "autostart": True, "dynamic": False, "uptime": 30,
+                "device": "phy1-sta0", "l3_device": "phy1-sta0", "ipv6-address": [],
+                "ipv4-address": [{"address": self.ip, "mask": 24}] if self.bound else [],
+                "route": [
+                    {"target": "0.0.0.0", "mask": 0, "nexthop": self.gateway, "metric": 2000}
+                ] if self.bound else [],
+            }]}
+        if obj == "iwinfo" and method == "assoclist":
+            return {"results": [{"mac": "02:00:00:00:00:01", "signal": -40}] if self.bound else []}
+        if obj == "rc" and method == "init":
+            assert params == {"name": "network", "action": "reload"}
+            self.reloads += 1
+            return {}
+        raise AssertionError(f"unexpected device call: {obj}/{method} {params}")
+
+    def uci_add(self, config, type_, name, values=None):
+        assert config == "network"
+        self.network[name] = {".type": type_, **values}
+        return name
+
+    def uci_set(self, config, section, values):
+        assert config == "network"
+        if (
+            section == "vif0_rule"
+            and values.get("src") == f"{self.ip}/32"
+            and self.fail_policy_write
+        ):
+            self.fail_policy_write = False
+            raise UbusError(10, "temporary policy write failure")
+        self.network[section] = {**self.network[section], **values}
+        return True
+
+    def uci_commit(self, config):
+        assert config == "network"
+        self.commits += 1
+        return True
+
+
+def make_lease_policy_session(monkeypatch):
+    session = make_session(monkeypatch)
+    client = LeaseUbus()
+    manager = WirelessManager(client)
+    manager._cached_max_stas = 19  # Avoid the production SSH hardware probe in this test.
+    session._on_connected(manager, manager.get_radios(), "h", "root", "pw")
+    session._stop_polling()
+    client.commits = client.reloads = 0  # Count repairs after the connection checkpoint.
+    return session, client, manager
+
+
+def test_poll_retries_policy_route_after_transient_ubus_failure(monkeypatch):
+    session, client, manager = make_lease_policy_session(monkeypatch)
+    client.set_lease("192.168.88.12", "192.168.88.1")
+    client.fail_next_policy_write()
+
+    session.poll_vif_statuses([0])
+    assert session._vif_statuses[0]["ip_address"] == "192.168.88.12"
+    session.poll_vif_statuses([0])
+
+    assert client.network["vif0_rule"]["src"] == "192.168.88.12/32"
+    assert client.network["vif0_rt"]["gateway"] == "192.168.88.1"
+    assert client.commits == 1
+    assert client.reloads == 1
+    session.poll_vif_statuses([0])
+    assert client.reloads == 1
+
+
+def test_policy_repair_uses_the_requested_binding_snapshot(monkeypatch):
+    session, client, manager = make_lease_policy_session(monkeypatch)
+    client.network.pop("vif0_rule")
+    client.network.pop("vif0_rt")
+    client.set_lease("192.168.88.12", "192.168.88.2")
+
+    assert manager.ensure_policy_routes(bindings={
+        0: {"ip": "192.168.88.10", "gateway": "192.168.88.1"},
+    })
+    assert client.network["vif0_rule"]["src"] == "192.168.88.10/32"
+    assert client.network["vif0_rt"]["gateway"] == "192.168.88.1"
+    assert client.commits == 1
+    assert client.reloads == 1
+
+
+def test_poll_repairs_gateway_only_lease_change(monkeypatch):
+    session, client, manager = make_lease_policy_session(monkeypatch)
+    client.set_lease("192.168.88.10", "192.168.88.2")
+    session.poll_vif_statuses([0])
+
+    assert client.network["vif0_rule"]["src"] == "192.168.88.10/32"
+    assert client.network["vif0_rt"]["gateway"] == "192.168.88.2"
+    assert client.commits == 1
+    assert client.reloads == 1
+
+
+def test_connect_backfills_policy_metrics_before_dhcp_binding(monkeypatch):
+    session, client, manager = make_lease_policy_session(monkeypatch)
+    client.bound = False
+    client.network = {"vif0_net": {".type": "interface"}}
+    session._on_connected(manager, [], "h", "root", "pw")
+    session._stop_polling()
+
+    assert client.network["vif0_net"]["metric"] == "2000"
+    assert "vif0_rule" not in client.network
+    assert "vif0_rt" not in client.network
+    assert client.commits == 1
+    client.set_lease("192.168.88.12", "192.168.88.1")
+    session.poll_vif_statuses([0])
+    assert client.network["vif0_rule"]["src"] == "192.168.88.12/32"
+    assert client.network["vif0_rt"]["gateway"] == "192.168.88.1"
 
 
 def test_poll_refreshes_policy_route_only_when_dhcp_binding_changes(monkeypatch):

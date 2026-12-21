@@ -177,6 +177,7 @@ class DeviceSession:
         self._vif_statuses: list[dict] = []
         self._wired_statuses: list[dict] = []
         self._policy_binding_snapshot: dict[int, tuple[str, str]] | None = None
+        self._policy_route_lock = threading.Lock()
         self._shutdown_done = False
         self._ever_connected = False
         # Bumped by every disconnect(): an in-flight connect/_on_connected that
@@ -342,6 +343,37 @@ class DeviceSession:
                 self._wired_poller.wake()
         self.publish_state()
 
+    def _refresh_policy_routes(
+        self, manager: WirelessManager, generation: int, *, force: bool = False
+    ) -> None:
+        # Serialize policy work, not the session: a stop/reconnect must not wait
+        # for a slow device write. Ownership is rechecked before local commits.
+        with self._policy_route_lock:
+            with self._lock:
+                if manager is not self.manager or generation != self._disconnect_generation:
+                    return
+            try:
+                bindings = {
+                    index: (binding["ip"], binding["gateway"])
+                    for index, binding in manager.get_vif_bindings().items()
+                }
+                with self._lock:
+                    if manager is not self.manager or generation != self._disconnect_generation:
+                        return
+                    if bindings == self._policy_binding_snapshot and not force:
+                        return
+                manager.ensure_policy_routes(bindings={
+                    index: {"ip": ip, "gateway": gateway}
+                    for index, (ip, gateway) in bindings.items()
+                })
+                with self._lock:
+                    if manager is self.manager and generation == self._disconnect_generation:
+                        self._policy_binding_snapshot = bindings
+            except Exception as e:  # noqa: BLE001 - route repair must not break polling
+                with self._lock:
+                    if manager is self.manager and generation == self._disconnect_generation:
+                        self.log("WARN", "policy_route_failed", error=e)
+
     def poll_vif_statuses(self, indices: list[int]) -> None:
         """One polling tick: gather + enrich + publish."""
         if not self.manager:
@@ -362,17 +394,7 @@ class DeviceSession:
             associated = self.manager.get_associated_states([s.index for s in statuses])
         except Exception:  # noqa: BLE001
             associated = {}
-        try:
-            bindings = {
-                index: (binding["ip"], binding["gateway"])
-                for index, binding in self.manager.get_vif_bindings().items()
-            }
-            previous = self._policy_binding_snapshot
-            self._policy_binding_snapshot = bindings
-            if bindings and bindings != previous:
-                self.manager.ensure_policy_routes()
-        except Exception as e:  # noqa: BLE001 - a route refresh must not break polling
-            self.log("WARN", "policy_route_failed", error=e)
+        self._refresh_policy_routes(self.manager, self._disconnect_generation)
         band_map = {r.name: r.band for r in self.radios}
         items = []
         for s in statuses:
@@ -539,14 +561,9 @@ class DeviceSession:
             total = sum(len(v) for v in existing.values())
             self.log("INFO", "discovered_existing_vifs", count=total)
             next_vif_index = max(idx for indices in existing.values() for idx in indices) + 1
-            try:
-                manager.ensure_policy_routes()
-                self._policy_binding_snapshot = {
-                    index: (binding["ip"], binding["gateway"])
-                    for index, binding in manager.get_vif_bindings().items()
-                }
-            except Exception as e:  # noqa: BLE001 - self-heal must not fail the connect
-                self.log("WARN", "policy_route_failed", error=e)
+            self._refresh_policy_routes(
+                manager, self._disconnect_generation, force=True
+            )
         else:
             next_vif_index = 0
         with self._lock:

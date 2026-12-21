@@ -326,7 +326,7 @@ class WirelessManager:
                 out[int(match.group(1))] = netdev
         return out
 
-    def ensure_policy_routes(self) -> bool:
+    def ensure_policy_routes(self, *, bindings: dict[int, dict] | None = None) -> bool:
         """Stage per-VIF metric/rule/route UCI so every VIF routes through
         its own table and interface; commit+reload once on change.
 
@@ -334,7 +334,8 @@ class WirelessManager:
         binding only get their metric backfilled. (Named like
         WiredManager.ensure_policy_routes; both feed the same hooks.)
         """
-        bindings = self.get_vif_bindings()
+        if bindings is None:
+            bindings = self.get_vif_bindings()
         indices = sorted(i for group in self.discover_existing_vifs().values() for i in group)
         changed = False
         for index in indices:

@@ -1225,7 +1225,7 @@ def test_failed_policy_repair_after_disconnect_does_not_log(blocked_lease_poll):
     old = blocked_lease_poll
     repair_entered, repair_release = threading.Event(), threading.Event()
 
-    def failed_repair(*, bindings=None):
+    def failed_repair(*, bindings=None, force_commit=False):
         repair_entered.set()
         assert repair_release.wait(5), "test did not release the failed repair"
         raise UbusError(10, "late policy failure")

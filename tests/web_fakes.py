@@ -36,12 +36,17 @@ class FakeWirelessManager:
         self.lan_ip = "192.168.1.1"
         self.policy_route_calls = 0
         self.policy_route_error: Exception | None = None
+        self._policy_bindings = None
 
-    def ensure_policy_routes(self, *, bindings=None) -> bool:
+    def ensure_policy_routes(self, *, bindings=None, force_commit=False) -> bool:
         self.policy_route_calls += 1
         if self.policy_route_error is not None:
             raise self.policy_route_error
-        return False
+        if bindings is None:
+            bindings = self.get_vif_bindings()
+        changed = bindings != self._policy_bindings
+        self._policy_bindings = {index: dict(binding) for index, binding in bindings.items()}
+        return changed or force_commit
 
     # --- connect flow ---
     def get_radios(self) -> list[RadioInfo]:

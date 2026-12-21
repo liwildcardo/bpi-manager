@@ -326,12 +326,18 @@ class WirelessManager:
                 out[int(match.group(1))] = netdev
         return out
 
-    def ensure_policy_routes(self, *, bindings: dict[int, dict] | None = None) -> bool:
+    def ensure_policy_routes(
+        self, *, bindings: dict[int, dict] | None = None, force_commit: bool = False
+    ) -> bool:
         """Stage per-VIF metric/rule/route UCI so every VIF routes through
-        its own table and interface; commit+reload once on change.
+        its own table and interface; commit+reload once on change or an
+        explicitly requested repair checkpoint.
 
         Idempotent: clean sections are left untouched. VIFs without a DHCP
-        binding only get their metric backfilled. (Named like
+        binding only get their metric backfilled. True means commit+reload
+        completed, not merely that the desired UCI values were already seen.
+        ``force_commit`` lets connection/reconnection flush pending repairs
+        that ubus uci/get already exposes. (Named like
         WiredManager.ensure_policy_routes; both feed the same hooks.)
         """
         if bindings is None:
@@ -353,9 +359,10 @@ class WirelessManager:
                 gateway=binding["gateway"],
             ):
                 changed = True
-        if changed:
+        if changed or force_commit:
             commit_and_reload(self._client)
-        return changed
+            return True
+        return False
 
     def get_max_stas(self) -> int:
         """Detect max STA interfaces from ``iw list`` output.

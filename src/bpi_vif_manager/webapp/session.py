@@ -206,13 +206,15 @@ class DeviceSession:
         """True once a login succeeded (used by fleet removal decisions)."""
         return self._ever_connected
 
-    def _stop_simulation(self, client_type: str) -> None:
+    def _stop_simulation(
+        self, client_type: str, *, simulation: SimulationSession | None = None
+    ) -> None:
         """Stop one type's simulation when it runs (spec §5.6 lifecycle).
 
         A disruptive operation must only stop the affected client type's
         simulation; the other type keeps downloading.
         """
-        sim = self.simulations.get(client_type)
+        sim = simulation if simulation is not None else self.simulations.get(client_type)
         if sim is None or not sim.running:
             return
         try:
@@ -305,12 +307,20 @@ class DeviceSession:
             self._poller.set_interval(self.vif_interval_s)
             self._poller.start()
 
-    def _stop_polling(self) -> None:
-        if self._poller:
-            self._poller.stop()
-            self._poller.wake()
-            self._poller.join(timeout=2)
-            self._poller = None
+    def _stop_polling(
+        self, poller: _VifPoller | None = None, *, use_current: bool = True
+    ) -> None:
+        with self._lock:
+            if poller is None:
+                if not use_current:
+                    return
+                poller = self._poller
+            if self._poller is poller:
+                self._poller = None
+        if poller:
+            poller.stop()
+            poller.wake()
+            poller.join(timeout=2)
 
     def _restart_polling(self) -> None:
         self._stop_polling()
@@ -322,12 +332,20 @@ class DeviceSession:
             self._wired_poller.set_interval(self.wired_interval_s)
             self._wired_poller.start()
 
-    def _stop_wired_polling(self) -> None:
-        if self._wired_poller:
-            self._wired_poller.stop()
-            self._wired_poller.wake()
-            self._wired_poller.join(timeout=2)
-            self._wired_poller = None
+    def _stop_wired_polling(
+        self, poller: _WiredPoller | None = None, *, use_current: bool = True
+    ) -> None:
+        with self._lock:
+            if poller is None:
+                if not use_current:
+                    return
+                poller = self._wired_poller
+            if self._wired_poller is poller:
+                self._wired_poller = None
+        if poller:
+            poller.stop()
+            poller.wake()
+            poller.join(timeout=2)
 
     def set_poll_interval(self, target: str, seconds: float) -> None:
         value = _coerce_poll_interval(seconds)
@@ -362,12 +380,19 @@ class DeviceSession:
                         return
                     if bindings == self._policy_binding_snapshot and not force:
                         return
-                manager.ensure_policy_routes(bindings={
-                    index: {"ip": ip, "gateway": gateway}
-                    for index, (ip, gateway) in bindings.items()
-                })
+                committed = manager.ensure_policy_routes(
+                    force_commit=True,
+                    bindings={
+                        index: {"ip": ip, "gateway": gateway}
+                        for index, (ip, gateway) in bindings.items()
+                    },
+                )
                 with self._lock:
-                    if manager is self.manager and generation == self._disconnect_generation:
+                    if (
+                        committed
+                        and manager is self.manager
+                        and generation == self._disconnect_generation
+                    ):
                         self._policy_binding_snapshot = bindings
             except Exception as e:  # noqa: BLE001 - route repair must not break polling
                 with self._lock:
@@ -523,11 +548,30 @@ class DeviceSession:
         window. Every attach stage re-checks the generation so a late success
         cannot re-create ``wired_manager`` / ``simulations`` / pollers after
         ``disconnect()`` already cleared them. Direct callers (LAN-IP success,
-        tests) omit it and keep the old unconditional attach semantics.
+        tests) may omit it; once attached, a replacement manager also cancels
+        the obsolete attach's remaining work.
         """
 
+        attached = False
+        attach_generation = self._disconnect_generation
+
         def stale() -> bool:
-            return generation is not None and self._disconnect_generation != generation
+            with self._lock:
+                return (
+                    (generation is not None and self._disconnect_generation != generation)
+                    or (
+                        attached
+                        and (
+                            self.manager is not manager
+                            or self._disconnect_generation != attach_generation
+                        )
+                    )
+                )
+
+        def log(level: str, key: str, **params: Any) -> None:
+            with self._lock:
+                if not stale():
+                    self.log(level, key, **params)
 
         if stale():
             return
@@ -539,24 +583,26 @@ class DeviceSession:
         if stale():
             return
         with self._lock:
+            attach_generation = self._disconnect_generation
             if stale():
                 return
             self.manager = manager
+            attached = True
             self._policy_binding_snapshot = None
             self._ever_connected = True
             self.radios = radios
             self.host = host
             self.username = username
             self._password = password
-        self.log("INFO", "connected_found_radios", count=len(radios))
+        log("INFO", "connected_found_radios", count=len(radios))
         self.max_stas = manager.get_max_stas()
         self._has_fan = manager.has_fan_hardware()
         if self._has_fan:
             # Auto thermal control as the initial fan mode after connect
             if manager.set_fan_mode("auto"):
-                self.log("INFO", "fan_mode_set", mode="auto")
+                log("INFO", "fan_mode_set", mode="auto")
             else:
-                self.log("ERROR", "fan_mode_failed")
+                log("ERROR", "fan_mode_failed")
         if stale():
             return
 
@@ -572,7 +618,7 @@ class DeviceSession:
             return
         if existing:
             total = sum(len(v) for v in existing.values())
-            self.log("INFO", "discovered_existing_vifs", count=total)
+            log("INFO", "discovered_existing_vifs", count=total)
             next_vif_index = max(idx for indices in existing.values() for idx in indices) + 1
             self._refresh_policy_routes(
                 manager, self._disconnect_generation, force=True
@@ -599,9 +645,9 @@ class DeviceSession:
                 try:
                     wired_manager.ensure_policy_routes()
                 except Exception as e:  # noqa: BLE001 - self-heal must not fail the connect
-                    self.log("WARN", "policy_route_failed", error=e)
+                    log("WARN", "policy_route_failed", error=e)
         except Exception:  # noqa: BLE001
-            self.log("WARN", "wired_probe_failed")
+            log("WARN", "wired_probe_failed")
             existing_wired, wired_statuses = {}, []
         if stale():
             return
@@ -656,16 +702,17 @@ class DeviceSession:
         so a running simulation is stopped here (its downloads cannot outlive
         the connection that drives them).
         """
-        # Invalidate any in-flight _on_connected before the first blocking
-        # teardown step, so a late attach cannot interleave with (or survive)
-        # the clears below.
+        # Invalidate ownership and publish the disconnected view atomically.
+        # A replacement attach must wait until these events are ordered, but
+        # must not wait behind (or be cleared by) the old workers' teardown.
         with self._lock:
             self._disconnect_generation += 1
-        self._stop_all_simulations()
-        self.simulations.clear()
-        self._stop_polling()
-        self._stop_wired_polling()
-        with self._lock:
+            simulations = self.simulations
+            self.simulations = {}
+            poller = self._poller
+            wired_poller = self._wired_poller
+            self._poller = None
+            self._wired_poller = None
             self.manager = None
             self.wired_manager = None
             self.radios = []
@@ -676,8 +723,14 @@ class DeviceSession:
             self._policy_binding_snapshot = None
             self.events.publish({"type": "vifs", "items": [], "device_id": self.device_id})
             self.events.publish({"type": "wired", "items": [], "device_id": self.device_id})
-        self.log("INFO", "disconnected_log")
-        self.publish_state()
+            self.log("INFO", "disconnected_log")
+            self.events.publish({"type": "state", **self.state_snapshot()})
+        # All references belong to the invalidated session. Never look them up
+        # again after yielding the lock: a new attach may already own new ones.
+        for client_type, simulation in simulations.items():
+            self._stop_simulation(client_type, simulation=simulation)
+        self._stop_polling(poller, use_current=False)
+        self._stop_wired_polling(wired_poller, use_current=False)
 
     # ------------------------------------------------------------------
     # Scan (ports _on_scan)

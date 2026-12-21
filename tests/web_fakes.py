@@ -88,6 +88,9 @@ class FakeWirelessManager:
     def get_associated_states(self, indices) -> dict[int, bool]:
         return {i: self.associated.get(i, False) for i in indices}
 
+    def get_vif_bindings(self) -> dict[int, dict[str, str]]:
+        return {}
+
     def get_vif_status(self, index: int) -> VifStatus | None:
         return VifStatus(
             index=index,

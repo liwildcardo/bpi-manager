@@ -610,6 +610,39 @@ def test_connect_ensures_policy_routes_for_existing(monkeypatch):
 # ---------------------------------------------------------------------------
 
 
+def test_poll_refreshes_policy_route_only_when_dhcp_binding_changes(monkeypatch):
+    """A new lease must not leave the previous IP's source rule active."""
+
+    class LeaseManager(FakeWirelessManager):
+        def __init__(self, client=None, username: str = "root") -> None:
+            super().__init__(client, username)
+            self.associated = {0: True}
+            self.iface_statuses = {"vif0_net": {"up": True, "ip": "192.168.1.5"}}
+            self.policy_bindings = {0: {"ip": "192.168.1.5", "gateway": "192.168.1.1"}}
+
+        def get_vif_bindings(self):
+            return self.policy_bindings
+
+    s = make_session(monkeypatch)
+    manager = LeaseManager()
+    manager.residuals = {"radio0": [0]}
+    s._on_connected(manager, manager.get_radios(), "h", "root", "pw")
+    s._stop_polling()
+    assert manager.policy_route_calls == 1  # connection already installed the rule
+
+    s.poll_vif_statuses([0])
+    s.poll_vif_statuses([0])
+    assert manager.policy_route_calls == 1  # unchanged binding does not reload network
+
+    manager.iface_statuses["vif0_net"]["ip"] = "192.168.1.2"
+    manager.policy_bindings[0]["ip"] = "192.168.1.2"
+    s.poll_vif_statuses([0])
+    assert manager.policy_route_calls == 2  # lease change repairs stale source rule
+
+    s.poll_vif_statuses([0])
+    assert manager.policy_route_calls == 2
+
+
 def test_sessions_have_independent_state_and_pid_paths(monkeypatch):
     s = make_connected(monkeypatch)
     assert set(s.simulations) == {"wired", "wireless"}

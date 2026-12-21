@@ -176,6 +176,7 @@ class DeviceSession:
         self.simulations: dict[str, SimulationSession] = {}
         self._vif_statuses: list[dict] = []
         self._wired_statuses: list[dict] = []
+        self._policy_binding_snapshot: dict[int, tuple[str, str]] | None = None
         self._shutdown_done = False
         self._ever_connected = False
         # Bumped by every disconnect(): an in-flight connect/_on_connected that
@@ -361,6 +362,17 @@ class DeviceSession:
             associated = self.manager.get_associated_states([s.index for s in statuses])
         except Exception:  # noqa: BLE001
             associated = {}
+        try:
+            bindings = {
+                index: (binding["ip"], binding["gateway"])
+                for index, binding in self.manager.get_vif_bindings().items()
+            }
+            previous = self._policy_binding_snapshot
+            self._policy_binding_snapshot = bindings
+            if bindings and bindings != previous:
+                self.manager.ensure_policy_routes()
+        except Exception as e:  # noqa: BLE001 - a route refresh must not break polling
+            self.log("WARN", "policy_route_failed", error=e)
         band_map = {r.name: r.band for r in self.radios}
         items = []
         for s in statuses:
@@ -479,6 +491,7 @@ class DeviceSession:
         ``disconnect()`` already cleared them. Direct callers (LAN-IP success,
         tests) omit it and keep the old unconditional attach semantics.
         """
+
         def stale() -> bool:
             return generation is not None and self._disconnect_generation != generation
 
@@ -528,6 +541,10 @@ class DeviceSession:
             next_vif_index = max(idx for indices in existing.values() for idx in indices) + 1
             try:
                 manager.ensure_policy_routes()
+                self._policy_binding_snapshot = {
+                    index: (binding["ip"], binding["gateway"])
+                    for index, binding in manager.get_vif_bindings().items()
+                }
             except Exception as e:  # noqa: BLE001 - self-heal must not fail the connect
                 self.log("WARN", "policy_route_failed", error=e)
         else:
@@ -627,6 +644,7 @@ class DeviceSession:
         self.next_vif_index = 0
         self._vif_statuses = []
         self._wired_statuses = []
+        self._policy_binding_snapshot = None
         self.events.publish({"type": "vifs", "items": [], "device_id": self.device_id})
         self.events.publish({"type": "wired", "items": [], "device_id": self.device_id})
         self.log("INFO", "disconnected_log")
@@ -1127,9 +1145,7 @@ class DeviceSession:
             raise SessionError(self.tr("sim_tool_missing"), code="sim_tool_missing") from e
         except SimulationSshError as e:
             self.log("ERROR", "sim_ssh_unreachable")
-            raise SessionError(
-                self.tr("sim_ssh_unreachable"), code="sim_ssh_unreachable"
-            ) from e
+            raise SessionError(self.tr("sim_ssh_unreachable"), code="sim_ssh_unreachable") from e
         self.log("INFO", "sim_started", count=result["started"], url=url)
         if result["queued"]:
             self.log("INFO", "sim_queued", count=result["queued"], cap=MAX_CONCURRENT)

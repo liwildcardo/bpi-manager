@@ -41,6 +41,8 @@ def _fake_project(root: Path) -> Path:
     fw = root / "firmware"
     fw.mkdir()
     (fw / "setup.sh").write_text("# setup", encoding="utf-8")
+    (fw / "vifleet-sta.sh").write_text("# optional STA profile", encoding="utf-8")
+    (fw / "scratch.sh").write_text("# local only", encoding="utf-8")
     (fw / "curl-8.23.0-r1.apk").write_bytes(b"adb")
     return root
 
@@ -120,6 +122,8 @@ def test_stage_package_layout_without_pycache(tmp_path):
     assert (root / "src" / "bpi_vif_manager" / "__init__.py").is_file()
     assert not (root / "src" / "bpi_vif_manager" / "__pycache__").exists()
     assert (root / "firmware" / "setup.sh").is_file()
+    assert (root / "firmware" / "vifleet-sta.sh").is_file()
+    assert not (root / "firmware" / "scratch.sh").exists()
     assert (root / "firmware" / "curl-8.23.0-r1.apk").is_file()
     assert not (root / "firmware" / "backup-local").exists()
     readme = (root / "使用说明.txt").read_text(encoding="utf-8")

@@ -146,7 +146,7 @@ def write_readme(dest: Path, version: str) -> None:
 
 
 def stage_firmware(firmware_dir: Path, dest: Path) -> int:
-    """Copy only the distributable payload: top-level ``*.apk`` + ``setup.sh``.
+    """Copy only the distributable payload: top-level APKs and approved scripts.
 
     The working ``firmware/`` folder may also hold local artifacts (device
     flash backups, full firmware images) that must never ship. Returns the
@@ -155,7 +155,9 @@ def stage_firmware(firmware_dir: Path, dest: Path) -> int:
     dest.mkdir(parents=True)
     count = 0
     for path in sorted(firmware_dir.iterdir()):
-        if path.is_file() and (path.suffix == ".apk" or path.name == "setup.sh"):
+        if path.is_file() and (
+            path.suffix == ".apk" or path.name in {"setup.sh", "vifleet-sta.sh"}
+        ):
             shutil.copy2(path, dest / path.name)
             count += 1
     return count

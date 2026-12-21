@@ -288,6 +288,7 @@ def _batch_output() -> str:
 def _run_generated_script(
     cmd: str,
     *,
+    without_ipv4: tuple[str, ...] = (),
     stations: dict[str, str] | None = None,
     pings: dict[tuple[str, str], str] | None = None,
     dns_results: dict[str, tuple[int, int]] | None = None,
@@ -320,7 +321,10 @@ def _run_generated_script(
     def emit(text: str) -> None:
         (current if current is not None else out).append(text)
 
+    exited = False
     for line in cmd.splitlines():
+        if exited and not line.startswith(") > "):
+            continue
         if line == "(":
             assert current is None, "nested subshell"
             current = []
@@ -333,6 +337,7 @@ def _run_generated_script(
             assert current is not None
             files[close.group(1)] = "".join(current)
             current = None
+            exited = False
             continue
         if line == "wait":
             assert current is None
@@ -365,6 +370,9 @@ def _run_generated_script(
         elif line.startswith("iw dev "):
             iface = shlex.split(line)[2]
             emit(stations.get(iface, ""))
+        elif line.startswith("ip -4 addr show dev "):
+            assert line.endswith(" 2>/dev/null | grep -q 'inet ' || exit 0")
+            exited = shlex.split(line)[5] in without_ipv4
         elif line.startswith("ping "):
             tokens = shlex.split(line)
             iface = tokens[tokens.index("-I") + 1]
@@ -603,6 +611,30 @@ def test_build_batch_command_without_dut_still_emits_wan_and_dns_sections():
     assert row["ping_dut_rtt"] is None and row["ping_dut_loss"] is None
     assert row["ping_wan_loss"] == 1.0
     assert row["dns_ok"] is True and row["dns_ms"] == pytest.approx(20.0)
+
+
+def test_dhcp_pending_keeps_station_but_skips_active_probes_for_only_that_client():
+    cmd = build_batch_command(
+        ProbeTargets(http_url="http://example.com"),
+        [("phy1-sta0", "10.0.0.1"), ("phy1-sta1", "10.0.0.1")],
+    )
+    output = _run_generated_script(
+        cmd,
+        without_ipv4=("phy1-sta0",),
+        stations={"phy1-sta0": _station_dump()},
+        pings={
+            ("phy1-sta0", "10.0.0.1"): _ping_loss(),
+            ("phy1-sta0", "223.5.5.5"): _ping_loss(),
+            ("phy1-sta1", "10.0.0.1"): _ping_ok(),
+            ("phy1-sta1", "223.5.5.5"): _ping_loss(),
+        },
+        netdev=_NETDEV_TEXT,
+    )
+    rows = parse_batch_output(output)
+    assert all(rows["phy1-sta0"][key] is None for key in PROBE_KEYS)
+    assert _station_dump() in output and _NETDEV_TEXT in output
+    assert rows["phy1-sta1"]["ping_dut_loss"] == 0.0
+    assert rows["phy1-sta1"]["ping_wan_loss"] == 1.0
 
 
 def test_build_batch_command_quotes_shell_metacharacters():

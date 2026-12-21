@@ -139,6 +139,10 @@ def _probe_body(targets: ProbeTargets, iface: str, dut: str) -> list[str]:
     # Harmless on wired interfaces (iw errors on stderr, suppressed): only
     # wireless ifaces have a station entry, and wired rows ignore the fields.
     lines.append(f"iw dev {q_iface} station dump 2>/dev/null")
+    # During DHCP, BusyBox ping -I can issue ARP with another interface's
+    # source address. Keep the station dump and counters, but leave this
+    # client's probes unknown until it has its own IPv4 address.
+    lines.append(f"ip -4 addr show dev {q_iface} 2>/dev/null | grep -q 'inet ' || exit 0")
 
     lines.append(f"echo {shlex.quote('#DUT')}")
     if dut:

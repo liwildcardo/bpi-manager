@@ -376,29 +376,38 @@ class DeviceSession:
 
     def poll_vif_statuses(self, indices: list[int]) -> None:
         """One polling tick: gather + enrich + publish."""
-        if not self.manager:
+        with self._lock:
+            manager = self.manager
+            generation = self._disconnect_generation
+        if manager is None:
             return
         statuses: list[VifStatus] = []
         for idx in indices:
+            with self._lock:
+                if manager is not self.manager or generation != self._disconnect_generation:
+                    return
             try:
-                s = self.manager.get_vif_status(idx)
+                s = manager.get_vif_status(idx)
                 if s:
                     statuses.append(s)
             except Exception:  # noqa: BLE001
                 pass
         try:
-            iface_statuses = self.manager.get_interface_statuses()
+            iface_statuses = manager.get_interface_statuses()
         except Exception:  # noqa: BLE001
             iface_statuses = {}
         try:
-            associated = self.manager.get_associated_states([s.index for s in statuses])
+            associated = manager.get_associated_states([s.index for s in statuses])
         except Exception:  # noqa: BLE001
             associated = {}
-        self._refresh_policy_routes(self.manager, self._disconnect_generation)
-        band_map = {r.name: r.band for r in self.radios}
+        self._refresh_policy_routes(manager, generation)
+        with self._lock:
+            if manager is not self.manager or generation != self._disconnect_generation:
+                return
+            band_map = {r.name: r.band for r in self.radios}
         items = []
         for s in statuses:
-            net_name = self.manager.get_vif_network_name(s.index)
+            net_name = manager.get_vif_network_name(s.index)
             info = iface_statuses.get(net_name, {})
             ip = info.get("ip", "")
             if not associated.get(s.index, False):
@@ -414,10 +423,13 @@ class DeviceSession:
         # A tick that began before a delete can outlive it (_stop_polling
         # joins with a timeout): only indices the session still tracks may
         # reach the view, or deleted rows get pushed back.
-        tracked = set(self.all_vif_indices())
-        items = [row for row in items if row["index"] in tracked]
-        self._vif_statuses = items
-        self.events.publish({"type": "vifs", "items": items, "device_id": self.device_id})
+        with self._lock:
+            if manager is not self.manager or generation != self._disconnect_generation:
+                return
+            tracked = set(self.all_vif_indices())
+            items = [row for row in items if row["index"] in tracked]
+            self._vif_statuses = items
+            self.events.publish({"type": "vifs", "items": items, "device_id": self.device_id})
 
     def publish_wired_statuses(self, statuses: list) -> None:
         items = [_dc(s) for s in statuses]
@@ -530,6 +542,7 @@ class DeviceSession:
             if stale():
                 return
             self.manager = manager
+            self._policy_binding_snapshot = None
             self._ever_connected = True
             self.radios = radios
             self.host = host
@@ -658,12 +671,11 @@ class DeviceSession:
             self.radios = []
             self.vif_indices.clear()
             self.next_vif_index = 0
-        self.next_vif_index = 0
-        self._vif_statuses = []
-        self._wired_statuses = []
-        self._policy_binding_snapshot = None
-        self.events.publish({"type": "vifs", "items": [], "device_id": self.device_id})
-        self.events.publish({"type": "wired", "items": [], "device_id": self.device_id})
+            self._vif_statuses = []
+            self._wired_statuses = []
+            self._policy_binding_snapshot = None
+            self.events.publish({"type": "vifs", "items": [], "device_id": self.device_id})
+            self.events.publish({"type": "wired", "items": [], "device_id": self.device_id})
         self.log("INFO", "disconnected_log")
         self.publish_state()
 

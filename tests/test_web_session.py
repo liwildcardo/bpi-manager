@@ -699,6 +699,7 @@ def make_lease_policy_session(monkeypatch):
     client = LeaseUbus()
     manager = WirelessManager(client)
     manager._cached_max_stas = 19  # Avoid the production SSH hardware probe in this test.
+    manager.has_fan_hardware = lambda: False
     session._on_connected(manager, manager.get_radios(), "h", "root", "pw")
     session._stop_polling()
     client.commits = client.reloads = 0  # Count repairs after the connection checkpoint.
@@ -1095,3 +1096,201 @@ def test_capture_stats_event_without_live_run_omits_channel_and_bandwidth(monkey
     # No channel/bandwidth keys at all: the UI keeps the row's real values
     # instead of adopting a 0 / "" fallback and flipping the channel to 0.
     assert "channel" not in event and "bandwidth" not in event
+
+
+@pytest.fixture
+def blocked_lease_poll(monkeypatch):
+    session, client, manager = make_lease_policy_session(monkeypatch)
+    # The blocked tick must differ from the successful initial policy checkpoint.
+    client.set_lease("192.168.88.12", "192.168.88.1")
+    entered, release = threading.Event(), threading.Event()
+    original_bindings = manager.get_vif_bindings
+
+    def blocked_bindings():
+        bindings = original_bindings()
+        entered.set()
+        assert release.wait(5), "test did not release the old binding read"
+        return bindings
+
+    monkeypatch.setattr(manager, "get_vif_bindings", blocked_bindings)
+    vif_events = []
+    original_publish = session.events.publish
+
+    def record_vif_events(event):
+        if event.get("type") == "vifs":
+            vif_events.append((threading.get_ident(), event))
+        original_publish(event)
+
+    monkeypatch.setattr(session.events, "publish", record_vif_events)
+    cleanup_threads = []
+    poller = session_mod._VifPoller(session, [0])
+    session._poller = poller
+    poller.start()
+    try:
+        assert entered.wait(2), "poll never reached the binding read"
+        yield SimpleNamespace(
+            session=session, client=client, manager=manager,
+            entered=entered, release=release, poller=poller, vif_events=vif_events,
+            cleanup_threads=cleanup_threads,
+        )
+    finally:
+        release.set()
+        for owned_thread in cleanup_threads:
+            owned_thread.join(timeout=5)
+            assert not owned_thread.is_alive(), "test-owned connection thread leaked"
+        poller.stop()
+        poller.wake()
+        poller.join(timeout=5)
+        assert not poller.is_alive(), "blocked lease poll leaked after test cleanup"
+
+
+def policy_warning_count(session):
+    return sum("route refresh failed" in text for text in log_texts(session))
+
+
+def test_blocked_binding_dump_cannot_restore_snapshot_after_disconnect(blocked_lease_poll):
+    old = blocked_lease_poll
+    old.session.disconnect()
+    assert old.poller.is_alive(), "disconnect must exercise the two-second join timeout"
+    events_before_release = old.session.events.history()
+
+    old.release.set()
+    old.poller.join(timeout=2)
+
+    assert old.session.manager is None
+    assert old.session._policy_binding_snapshot is None
+    assert old.session._vif_statuses == []
+    latest_vifs = old.vif_events[-1][1]
+    assert latest_vifs["items"] == []
+    assert policy_warning_count(old.session) == sum(
+        "route refresh failed" in event.get("text", "") for event in events_before_release
+    )
+
+
+def test_old_policy_poll_cannot_overwrite_reconnected_snapshot(blocked_lease_poll, monkeypatch):
+    old = blocked_lease_poll
+    old.client.set_lease("192.168.88.12", "192.168.88.1")
+    old.session.disconnect()
+    new_client = LeaseUbus()
+    new_manager = WirelessManager(new_client)
+    new_manager._cached_max_stas = 19
+    new_manager.has_fan_hardware = lambda: False
+    attach_entered = threading.Event()
+    attach_errors = []
+    original_discovery = new_manager.discover_existing_vifs
+
+    def discover_new_connection():
+        discovered = original_discovery()
+        attach_entered.set()
+        return discovered
+
+    def attach_new_connection():
+        try:
+            old.session._on_connected(new_manager, [], "new-host", "root", "pw")
+        except BaseException as error:
+            attach_errors.append(error)
+
+    new_manager.discover_existing_vifs = discover_new_connection
+    attachment = threading.Thread(target=attach_new_connection)
+    old.cleanup_threads.append(attachment)
+    attachment.start()
+    try:
+        assert attach_entered.wait(2), "new connection never attached its manager"
+    except BaseException:
+        old.release.set()
+        raise
+    old.release.set()
+    old.poller.join(timeout=2)
+    attachment.join(timeout=2)
+    assert not attachment.is_alive(), "new connection remained blocked by the old policy read"
+    assert not attach_errors
+    old.session._stop_polling()
+
+    assert old.session.manager is new_manager
+    assert old.session.host == "new-host"
+    assert old.session._policy_binding_snapshot == {
+        0: ("192.168.88.10", "192.168.88.1"),
+    }
+    assert new_client.commits == 1  # Only the new connection's initial policy checkpoint.
+    assert new_client.reloads == 1
+    old_thread_events = [
+        event for thread_id, event in old.vif_events if thread_id == old.poller.ident
+    ]
+    assert len(old_thread_events) == 0, "old poller published on behalf of the new connection"
+    old.session.poll_vif_statuses([0])
+    assert old.session._vif_statuses[0]["ip_address"] == "192.168.88.10"
+
+
+def test_failed_policy_repair_after_disconnect_does_not_log(blocked_lease_poll):
+    old = blocked_lease_poll
+    repair_entered, repair_release = threading.Event(), threading.Event()
+
+    def failed_repair(*, bindings=None):
+        repair_entered.set()
+        assert repair_release.wait(5), "test did not release the failed repair"
+        raise UbusError(10, "late policy failure")
+
+    old.manager.ensure_policy_routes = failed_repair
+    old.client.set_lease("192.168.88.12", "192.168.88.1")
+    old.release.set()
+    try:
+        assert repair_entered.wait(2), "poll never reached the policy repair"
+        old.session.disconnect()
+        warnings_before_release = policy_warning_count(old.session)
+        repair_release.set()
+        old.poller.join(timeout=2)
+
+        assert old.session.manager is None
+        assert old.session._policy_binding_snapshot is None
+        assert policy_warning_count(old.session) == warnings_before_release
+    finally:
+        repair_release.set()
+
+
+def test_vif_publication_cannot_follow_disconnect_clear(monkeypatch):
+    session, client, manager = make_lease_policy_session(monkeypatch)
+    entered, release = threading.Event(), threading.Event()
+    original_publish = session.events.publish
+    vif_events = []
+    errors = []
+
+    def slow_publish(event):
+        if event.get("type") == "vifs" and event.get("items"):
+            entered.set()
+            assert release.wait(5), "test did not release VIF publication"
+        if event.get("type") == "vifs":
+            vif_events.append(event)
+        original_publish(event)
+
+    def poll():
+        try:
+            session.poll_vif_statuses([0])
+        except BaseException as error:
+            errors.append(error)
+
+    def disconnect():
+        try:
+            session.disconnect()
+        except BaseException as error:
+            errors.append(error)
+
+    monkeypatch.setattr(session.events, "publish", slow_publish)
+    polling = threading.Thread(target=poll)
+    teardown = threading.Thread(target=disconnect)
+    polling.start()
+    try:
+        assert entered.wait(2), "poll never reached VIF publication"
+        teardown.start()
+        release.set()
+        polling.join(timeout=5)
+        teardown.join(timeout=5)
+    finally:
+        release.set()
+        polling.join(timeout=5)
+        teardown.join(timeout=5)
+        assert not polling.is_alive() and not teardown.is_alive()
+
+    assert not errors
+    assert session.manager is None
+    assert session.cached_vif_statuses() == []
+    assert vif_events[-1]["items"] == []

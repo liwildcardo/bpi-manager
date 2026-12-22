@@ -47,13 +47,21 @@ import math
 import sqlite3
 import threading
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import AbstractContextManager, contextmanager
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 from bpi_vif_manager.webapp import probes
 from bpi_vif_manager.webapp.localfs import data_dir
 from bpi_vif_manager.webapp.probes import ProbeTargets
+from bpi_vif_manager.webapp.report_model import (
+    TERMINAL_BUSINESS_STATUSES,
+    BusinessAttempt,
+    ClientIdentity,
+    normalize_mac,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -139,7 +147,55 @@ assert tuple(name for name, _ in _COLUMN_DEFS) == SAMPLE_COLUMNS
 
 _COLS_SQL = ", ".join(f'"{name}"' for name in SAMPLE_COLUMNS)
 _COLUMNS_DDL = ", ".join(f'"{name}" {kind}' for name, kind in _COLUMN_DEFS)
-_INSERT_SQL = f"INSERT INTO samples ({_COLS_SQL}) VALUES ({', '.join('?' for _ in SAMPLE_COLUMNS)})"
+_INTERNAL_COLUMN_DEFS = (
+    ("report_mount_id", "TEXT"),
+    ("report_observed_at", "REAL"),
+)
+_STORAGE_COLUMNS = SAMPLE_COLUMNS + tuple(name for name, _ in _INTERNAL_COLUMN_DEFS)
+_STORAGE_COLS_SQL = ", ".join(f'"{name}"' for name in _STORAGE_COLUMNS)
+_INSERT_SQL = (
+    f"INSERT INTO samples ({_STORAGE_COLS_SQL}) "
+    f"VALUES ({', '.join('?' for _ in _STORAGE_COLUMNS)})"
+)
+
+_MOUNT_COLUMNS = (
+    "mount_id",
+    "device_id",
+    "client_type",
+    "index",
+    "mac",
+    "started_at",
+    "start_source",
+    "last_confirmed_at",
+    "ended_at",
+    "end_source",
+    "radio",
+    "ssid",
+    "bssid",
+    "vlan_id",
+)
+_MOUNT_SELECT = ", ".join(f'"{name}"' for name in _MOUNT_COLUMNS)
+_BUSINESS_COLUMNS = (
+    "attempt_id",
+    "run_id",
+    "device_id",
+    "client_type",
+    "index",
+    "mac",
+    "mount_id",
+    "business_type",
+    "target_host",
+    "rate_mbps",
+    "queued_at",
+    "started_at",
+    "finished_at",
+    "observed_at",
+    "status",
+    "exit_code",
+    "rx_bytes_delta",
+)
+_BUSINESS_SELECT = ", ".join(f'"{name}"' for name in _BUSINESS_COLUMNS)
+_END_SOURCES = frozenset({"deleted", "cleanup", "absence_seen", "replaced"})
 
 _TEXT_COLUMNS = ("device_host", "device_name", "iface", "mac", "state", "ip")
 _INT_COLUMNS = ("index", "rssi", "http_code", "rx_bytes", "tx_bytes")
@@ -245,7 +301,7 @@ _QUERY_1M_SQL = (
 )
 
 def _db_row(row: dict) -> tuple:
-    """Coerce one sampler row dict into a tuple in SAMPLE_COLUMNS order."""
+    """Coerce one sampler row into public columns plus internal report markers."""
     ts = row.get("ts")
     device_id = row.get("device_id")
     if ts is None or not device_id:
@@ -268,6 +324,14 @@ def _db_row(row: dict) -> tuple:
         elif value is not None and column in ("rssi", "http_code", "rx_bytes", "tx_bytes"):
             value = int(value)
         values.append(value)
+    mount_id = row.get("report_mount_id")
+    values.append(None if mount_id in (None, "") else str(mount_id))
+    observed_at = row.get("report_observed_at")
+    if observed_at is None:
+        values.append(None)
+    else:
+        observed_at = float(observed_at)
+        values.append(observed_at if math.isfinite(observed_at) else None)
     return tuple(values)
 
 
@@ -342,7 +406,11 @@ class MonitorStore:
     def ensure_schema(self) -> None:
         """Create missing tables/indexes (safe on existing databases)."""
         with self._lock, self._conn:
-            self._conn.execute(f"CREATE TABLE IF NOT EXISTS samples ({_COLUMNS_DDL})")
+            sample_columns_ddl = ", ".join(
+                [_COLUMNS_DDL]
+                + [f'"{name}" {kind}' for name, kind in _INTERNAL_COLUMN_DEFS]
+            )
+            self._conn.execute(f"CREATE TABLE IF NOT EXISTS samples ({sample_columns_ddl})")
             self._conn.execute(
                 f"CREATE TABLE IF NOT EXISTS samples_1m ({_COLUMNS_DDL}, "
                 'PRIMARY KEY ("ts", "device_id", "client_type", "index"))'
@@ -367,6 +435,89 @@ class MonitorStore:
             self._conn.execute(
                 'CREATE INDEX IF NOT EXISTS idx_events_dev_ts ON events ("device_id", "ts")'
             )
+            existing_sample_columns = {
+                row[1] for row in self._conn.execute("PRAGMA table_info(samples)")
+            }
+            for name, kind in _INTERNAL_COLUMN_DEFS:
+                if name not in existing_sample_columns:
+                    self._conn.execute(f'ALTER TABLE samples ADD COLUMN "{name}" {kind}')
+            self._conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS client_mounts (
+                    mount_id TEXT PRIMARY KEY,
+                    device_id TEXT NOT NULL,
+                    client_type TEXT NOT NULL,
+                    "index" INTEGER NOT NULL,
+                    mac TEXT NOT NULL,
+                    started_at REAL NOT NULL,
+                    start_source TEXT NOT NULL,
+                    last_confirmed_at REAL NOT NULL,
+                    ended_at REAL,
+                    end_source TEXT,
+                    radio TEXT NOT NULL DEFAULT '',
+                    ssid TEXT NOT NULL DEFAULT '',
+                    bssid TEXT NOT NULL DEFAULT '',
+                    vlan_id INTEGER
+                )
+                """
+            )
+            self._conn.execute(
+                """
+                CREATE UNIQUE INDEX IF NOT EXISTS uq_client_mounts_open
+                ON client_mounts ("device_id", "client_type", "index")
+                WHERE ended_at IS NULL
+                """
+            )
+            self._conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS mount_inventory_state (
+                    device_id TEXT NOT NULL,
+                    client_type TEXT NOT NULL,
+                    last_observed_at REAL NOT NULL,
+                    last_complete_at REAL,
+                    PRIMARY KEY ("device_id", "client_type")
+                )
+                """
+            )
+            self._conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS business_attempts (
+                    attempt_id TEXT PRIMARY KEY,
+                    run_id TEXT NOT NULL,
+                    device_id TEXT NOT NULL,
+                    client_type TEXT NOT NULL,
+                    "index" INTEGER NOT NULL,
+                    mac TEXT NOT NULL,
+                    mount_id TEXT,
+                    business_type TEXT NOT NULL DEFAULT 'download',
+                    target_host TEXT NOT NULL DEFAULT '',
+                    rate_mbps REAL,
+                    queued_at REAL NOT NULL,
+                    started_at REAL,
+                    finished_at REAL,
+                    observed_at REAL NOT NULL,
+                    status TEXT NOT NULL,
+                    exit_code INTEGER,
+                    rx_bytes_delta INTEGER
+                )
+                """
+            )
+            report_indexes = (
+                'CREATE INDEX IF NOT EXISTS idx_samples_report_observed '
+                'ON samples ("report_observed_at", "ts")',
+                'CREATE INDEX IF NOT EXISTS idx_client_mounts_identity '
+                'ON client_mounts ("device_id", "client_type", "index", "mac", "started_at")',
+                'CREATE INDEX IF NOT EXISTS idx_client_mounts_time '
+                'ON client_mounts ("device_id", "client_type", "ended_at", "started_at")',
+                'CREATE INDEX IF NOT EXISTS idx_business_attempts_identity '
+                'ON business_attempts ("device_id", "client_type", "index", "mac", "queued_at")',
+                'CREATE INDEX IF NOT EXISTS idx_business_attempts_observed '
+                'ON business_attempts ("observed_at")',
+                'CREATE INDEX IF NOT EXISTS idx_business_attempts_run '
+                'ON business_attempts ("run_id")',
+            )
+            for statement in report_indexes:
+                self._conn.execute(statement)
 
     def close(self) -> None:
         """Close the SQLite connection (idempotent)."""
@@ -409,6 +560,17 @@ class MonitorStore:
                 'DELETE FROM samples WHERE "ts" < ?', (raw_cutoff,)
             ).rowcount
             self._conn.execute('DELETE FROM samples_1m WHERE "ts" < ?', (rollup_cutoff,))
+            self._conn.execute(
+                "DELETE FROM client_mounts WHERE ended_at IS NOT NULL AND ended_at < ?",
+                (rollup_cutoff,),
+            )
+            self._conn.execute(
+                "DELETE FROM business_attempts WHERE "
+                "(status IN ('success', 'failed', 'stopped') "
+                "AND COALESCE(finished_at, observed_at) < ?) OR "
+                "(status NOT IN ('success', 'failed', 'stopped') AND observed_at < ?)",
+                (rollup_cutoff, rollup_cutoff),
+            )
         return {"raw_deleted": int(deleted)}
 
     def insert_event(self, event: Any) -> bool:
@@ -432,6 +594,312 @@ class MonitorStore:
     # ------------------------------------------------------------------
     # Reads
     # ------------------------------------------------------------------
+
+    @staticmethod
+    def _finite_time(value: float, field_name: str) -> float:
+        try:
+            result = float(value)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"{field_name} must be a finite number") from exc
+        if not math.isfinite(result):
+            raise ValueError(f"{field_name} must be a finite number")
+        return result
+
+    def observe_mounts(
+        self,
+        device_id: str,
+        client_type: str,
+        identities: Sequence[ClientIdentity],
+        *,
+        observed_at: float,
+        source: str,
+        complete: bool,
+    ) -> dict[int, str]:
+        """Reconcile confirmed configured identities and return their open mount IDs.
+
+        An older observation for the same device/type is ignored. Incomplete
+        inventories can add or replace known identities but never infer absence.
+        """
+        at = self._finite_time(observed_at, "observed_at")
+        kind = str(client_type).strip().lower()
+        if kind not in ("wired", "wireless"):
+            raise ValueError("client_type must be wired or wireless")
+        device = str(device_id)
+        observation_source = str(source or "discovered").strip().lower()
+        normalized: dict[int, ClientIdentity] = {}
+        uncertain: set[int] = set()
+        for raw in identities:
+            if isinstance(raw, ClientIdentity):
+                identity = raw
+            else:
+                try:
+                    identity = ClientIdentity(**raw)
+                except (TypeError, ValueError):
+                    continue
+            if not identity.is_complete:
+                if identity.index >= 0:
+                    uncertain.add(identity.index)
+                continue
+            if identity.index in normalized and normalized[identity.index].mac != identity.mac:
+                uncertain.add(identity.index)
+                normalized.pop(identity.index, None)
+            else:
+                normalized[identity.index] = identity
+        for index in uncertain:
+            normalized.pop(index, None)
+        inventory_complete = bool(complete) and not uncertain
+
+        with self._lock, self._conn:
+            state = self._conn.execute(
+                "SELECT last_observed_at, last_complete_at FROM mount_inventory_state "
+                "WHERE device_id = ? AND client_type = ?",
+                (device, kind),
+            ).fetchone()
+            if state is not None and at < float(state[0]):
+                return {}
+            open_rows = self._conn.execute(
+                f"SELECT {_MOUNT_SELECT} FROM client_mounts "
+                'WHERE device_id = ? AND client_type = ? AND ended_at IS NULL '
+                'ORDER BY "index"',
+                (device, kind),
+            ).fetchall()
+            open_by_index = {
+                int(row[3]): dict(zip(_MOUNT_COLUMNS, row, strict=True)) for row in open_rows
+            }
+            opened: dict[int, str] = {}
+            for index in sorted(normalized):
+                identity = normalized[index]
+                existing = open_by_index.get(index)
+                if existing is not None and at < float(existing["started_at"]):
+                    continue
+                if existing is not None and existing["mac"] == identity.mac:
+                    mount_id = str(existing["mount_id"])
+                    self._conn.execute(
+                        "UPDATE client_mounts SET last_confirmed_at = ?, radio = ?, ssid = ?, "
+                        "bssid = ?, vlan_id = ? WHERE mount_id = ?",
+                        (
+                            max(float(existing["last_confirmed_at"]), at),
+                            identity.radio,
+                            identity.ssid,
+                            identity.bssid,
+                            identity.vlan_id,
+                            mount_id,
+                        ),
+                    )
+                    opened[index] = mount_id
+                    continue
+                if existing is not None:
+                    self._conn.execute(
+                        "UPDATE client_mounts SET ended_at = ?, end_source = 'replaced' "
+                        "WHERE mount_id = ?",
+                        (at, existing["mount_id"]),
+                    )
+                mount_id = uuid4().hex
+                start_source = "created" if observation_source == "created" else "discovered"
+                self._conn.execute(
+                    f"INSERT INTO client_mounts ({_MOUNT_SELECT}) "
+                    f"VALUES ({', '.join('?' for _ in _MOUNT_COLUMNS)})",
+                    (
+                        mount_id,
+                        device,
+                        kind,
+                        index,
+                        identity.mac,
+                        at,
+                        start_source,
+                        at,
+                        None,
+                        None,
+                        identity.radio,
+                        identity.ssid,
+                        identity.bssid,
+                        identity.vlan_id,
+                    ),
+                )
+                opened[index] = mount_id
+                open_by_index[index] = {
+                    "mount_id": mount_id,
+                    "device_id": device,
+                    "client_type": kind,
+                    "index": index,
+                    "mac": identity.mac,
+                    "started_at": at,
+                    "start_source": start_source,
+                    "last_confirmed_at": at,
+                    "ended_at": None,
+                    "end_source": None,
+                    "radio": identity.radio,
+                    "ssid": identity.ssid,
+                    "bssid": identity.bssid,
+                    "vlan_id": identity.vlan_id,
+                }
+            if inventory_complete:
+                present = set(normalized)
+                end_source = (
+                    observation_source if observation_source in _END_SOURCES else "absence_seen"
+                )
+                for index, existing in open_by_index.items():
+                    if index in present or at < float(existing["started_at"]):
+                        continue
+                    self._conn.execute(
+                        "UPDATE client_mounts SET ended_at = ?, end_source = ? WHERE mount_id = ?",
+                        (at, end_source, existing["mount_id"]),
+                    )
+            if state is None:
+                self._conn.execute(
+                    "INSERT INTO mount_inventory_state "
+                    "(device_id, client_type, last_observed_at, last_complete_at) "
+                    "VALUES (?, ?, ?, ?)",
+                    (device, kind, at, at if inventory_complete else None),
+                )
+            else:
+                last_complete_at = (
+                    at if inventory_complete else state[1]
+                )
+                self._conn.execute(
+                    "UPDATE mount_inventory_state SET last_observed_at = ?, last_complete_at = ? "
+                    "WHERE device_id = ? AND client_type = ?",
+                    (at, last_complete_at, device, kind),
+                )
+        return opened
+
+    def find_mount_id(
+        self,
+        device_id: str,
+        client_type: str,
+        index: int,
+        mac: str,
+        at: float,
+    ) -> str | None:
+        """Return the unique mount containing ``at`` for this exact identity."""
+        try:
+            at_value = self._finite_time(at, "at")
+            index_value = int(index)
+        except (TypeError, ValueError):
+            return None
+        normalized_mac = normalize_mac(mac)
+        if not normalized_mac:
+            return None
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT mount_id FROM client_mounts WHERE device_id = ? AND client_type = ? "
+                'AND "index" = ? AND mac = ? AND started_at <= ? '
+                "AND (ended_at IS NULL OR ? < ended_at) ORDER BY started_at",
+                (str(device_id), str(client_type), index_value, normalized_mac, at_value, at_value),
+            ).fetchall()
+        return str(rows[0][0]) if len(rows) == 1 else None
+
+    def write_business_attempts(self, attempts: Sequence[BusinessAttempt]) -> None:
+        """Batch-upsert attempt observations without moving a terminal backwards."""
+        if not attempts:
+            return
+        prepared = [attempt for attempt in attempts if isinstance(attempt, BusinessAttempt)]
+        if not prepared:
+            return
+        with self._lock, self._conn:
+            for attempt in prepared:
+                existing_row = self._conn.execute(
+                    f"SELECT {_BUSINESS_SELECT} FROM business_attempts WHERE attempt_id = ?",
+                    (attempt.attempt_id,),
+                ).fetchone()
+                if existing_row is None:
+                    self._conn.execute(
+                        f"INSERT INTO business_attempts ({_BUSINESS_SELECT}) "
+                        f"VALUES ({', '.join('?' for _ in _BUSINESS_COLUMNS)})",
+                        self._business_values(attempt),
+                    )
+                    continue
+                existing = dict(zip(_BUSINESS_COLUMNS, existing_row, strict=True))
+                if existing["status"] in TERMINAL_BUSINESS_STATUSES:
+                    continue
+                incoming_terminal = attempt.status in TERMINAL_BUSINESS_STATUSES
+                if not incoming_terminal and attempt.observed_at < float(existing["observed_at"]):
+                    continue
+                status = attempt.status
+                if existing["status"] == "running" and status == "queued":
+                    status = "running"
+                finished_at = existing["finished_at"]
+                if incoming_terminal:
+                    finished_at = (
+                        attempt.finished_at
+                        if attempt.finished_at is not None
+                        else attempt.observed_at
+                    )
+                started_at = (
+                    existing["started_at"]
+                    if existing["started_at"] is not None
+                    else attempt.started_at
+                )
+                self._conn.execute(
+                    "UPDATE business_attempts SET mount_id = ?, target_host = ?, rate_mbps = ?, "
+                    "queued_at = ?, started_at = ?, finished_at = ?, observed_at = ?, status = ?, "
+                    "exit_code = ?, rx_bytes_delta = ? WHERE attempt_id = ?",
+                    (
+                        existing["mount_id"]
+                        if existing["mount_id"] is not None
+                        else attempt.mount_id,
+                        attempt.target_host,
+                        attempt.rate_mbps
+                        if attempt.rate_mbps is not None
+                        else existing["rate_mbps"],
+                        min(float(existing["queued_at"]), attempt.queued_at),
+                        started_at,
+                        finished_at,
+                        max(float(existing["observed_at"]), attempt.observed_at),
+                        status,
+                        attempt.exit_code
+                        if attempt.exit_code is not None
+                        else existing["exit_code"],
+                        attempt.rx_bytes_delta
+                        if attempt.rx_bytes_delta is not None
+                        else existing["rx_bytes_delta"],
+                        attempt.attempt_id,
+                    ),
+                )
+
+    @staticmethod
+    def _business_values(attempt: BusinessAttempt) -> tuple[Any, ...]:
+        return (
+            attempt.attempt_id,
+            attempt.run_id,
+            attempt.device_id,
+            attempt.client_type,
+            attempt.index,
+            attempt.mac,
+            attempt.mount_id,
+            attempt.business_type,
+            attempt.target_host,
+            attempt.rate_mbps,
+            attempt.queued_at,
+            attempt.started_at,
+            attempt.finished_at,
+            attempt.observed_at,
+            attempt.status,
+            attempt.exit_code,
+            attempt.rx_bytes_delta,
+        )
+
+    def report_snapshot(self) -> AbstractContextManager[sqlite3.Connection]:
+        """Open an independent read-only connection with one established read snapshot."""
+
+        @contextmanager
+        def snapshot() -> Iterator[sqlite3.Connection]:
+            uri = self.path.resolve().as_uri() + "?mode=ro"
+            conn = sqlite3.connect(uri, uri=True, timeout=10.0, check_same_thread=False)
+            try:
+                conn.row_factory = sqlite3.Row
+                conn.execute("PRAGMA busy_timeout=5000")
+                conn.execute("PRAGMA query_only=ON")
+                conn.execute("BEGIN")
+                # A schema-independent read establishes the WAL snapshot at entry.
+                conn.execute("SELECT value FROM meta LIMIT 1").fetchone()
+                yield conn
+            finally:
+                if conn.in_transaction:
+                    conn.rollback()
+                conn.close()
+
+        return snapshot()
 
     @staticmethod
     def _query_sql_params(

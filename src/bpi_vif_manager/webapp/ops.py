@@ -86,7 +86,6 @@ def run_create_vifs(
             manager.create_vif(cfg)
         except Exception as e:  # noqa: BLE001 - per-VIF failure keeps the batch going
             log("ERROR", "w_create_failed", step=i, total=total, index=cfg.index, error=e)
-            on_result(cfg.index, "disconnect", "")
             continue
 
         created.append(cfg.index)

@@ -14,7 +14,7 @@ def ssh_exec(
     host: str,
     username: str,
     cmd: str,
-    timeout: int = 15,
+    timeout: float = 15,
     *,
     script: str | None = None,
 ) -> subprocess.CompletedProcess[str]:

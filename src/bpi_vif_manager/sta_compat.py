@@ -26,13 +26,13 @@ _APPLY = r'''
 fail() { printf '%s\n' "$*" >&2; exit 1; }
 ctrl() {
     ubus -t 2 call "wpa_supplicant.$dev" control "{\"command\":\"$*\"}" 2>/dev/null |
-        jsonfilter -e '@.result'
+        jsonfilter -e '@.result' 2>/dev/null
 }
 
 id=
 for i in 1 2 3 4 5 6 7 8 9 10; do
     dev=$(ubus -t 2 call "network.interface.$network" status 2>/dev/null |
-        jsonfilter -e '@.device') || dev=
+        jsonfilter -e '@.device' 2>/dev/null) || dev=
     case "$dev" in
         ''|*[!a-zA-Z0-9_.-]*) ;;
         *)

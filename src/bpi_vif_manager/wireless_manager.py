@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import re
 from subprocess import TimeoutExpired
+from time import monotonic
 from typing import Any
 
 from bpi_vif_manager.lan_ip import format_lan_ipaddr
@@ -15,6 +16,7 @@ from bpi_vif_manager.sta_compat import StaProfileError, sta_profile_command
 from bpi_vif_manager.ubus_client import UbusClient
 
 _DEFAULT_MAX_STAS = 19
+_STA_PROFILE_RESTORE_BUDGET_S = 12
 _logger = logging.getLogger(__name__)
 
 _VIF_NET_RE = re.compile(r"^vif(\d+)_net$")
@@ -144,26 +146,48 @@ class WirelessManager:
         except (OSError, TimeoutExpired):
             return False
 
-    def _apply_sta_profile(self, config: VifConfig) -> None:
+    def _apply_sta_profile(self, config: VifConfig, *, timeout: float = 45) -> None:
         command = sta_profile_command(config)
-        try:
+        deadline = monotonic() + timeout
+        detail = f"SSH unavailable or timed out for {config.network_name}"
+        for limit in (30, 15):
+            remaining = deadline - monotonic()
+            if remaining <= 0:
+                break
             try:
-                result = ssh_exec(self._client.host, self._ssh_username, command, timeout=30)
+                result = ssh_exec(
+                    self._client.host,
+                    self._ssh_username,
+                    "sh -s",
+                    timeout=min(limit, remaining),
+                    script=command + "\n",
+                )
             except TimeoutExpired:
-                # A lost SSH response can follow a successful router-side change.
-                # The command checks the current settings before writing again.
-                result = ssh_exec(self._client.host, self._ssh_username, command, timeout=15)
-        except (OSError, TimeoutExpired):
-            detail = f"SSH unavailable or timed out for {config.network_name}"
-            raise StaProfileError(detail) from None
-        if result.returncode != 0:
-            detail = result.stderr.strip() or f"No supplicant control for {config.network_name}"
-            raise StaProfileError(detail)
+                continue
+            except OSError:
+                break
+            if result.returncode == 0:
+                return
+            if result.stderr.strip():
+                detail = result.stderr.strip()
+            # The command checks the current settings before writing on retry.
+            if result.returncode != 255:
+                break
+        raise StaProfileError(detail)
 
     def _restore_sta_profiles(self) -> None:
-        for config in self._sta_profiles.values():
+        deadline = monotonic() + _STA_PROFILE_RESTORE_BUDGET_S
+        for tried, config in enumerate(self._sta_profiles.values()):
+            remaining = deadline - monotonic()
+            if remaining <= 0:
+                _logger.warning(
+                    "20 MHz restore timed out on %s before checking %d existing VIFs",
+                    self._client.host,
+                    len(self._sta_profiles) - tried,
+                )
+                break
             try:
-                self._apply_sta_profile(config)
+                self._apply_sta_profile(config, timeout=remaining)
             except StaProfileError as exc:
                 _logger.warning("Could not restore 20 MHz on %s: %s", config.network_name, exc)
 

@@ -182,7 +182,7 @@ def test_create_vifs_refused_while_locked(monkeypatch):
     manager = FakeWirelessManager()
     s._on_connected(manager, manager.get_radios(), "h", "root", "pw")
     s.vif_op_in_progress = True
-    s.create_vifs("radio0", "ssid", "aa", "psk2", "k", 1)
+    s.create_vifs("radio0", "ssid", "aa", "psk2", "test-pass", 1)
     job = wait_job(_last(s))
     assert job.state == "error"
     assert "Another VIF operation" in job.error["message"]
@@ -194,7 +194,7 @@ def test_create_vifs_enforces_max_stas(monkeypatch):
     manager = FakeWirelessManager()
     manager.residuals = {"radio0": list(range(19))}
     s._on_connected(manager, manager.get_radios(), "h", "root", "pw")
-    s.create_vifs("radio0", "ssid", "aa", "psk2", "k", 1)
+    s.create_vifs("radio0", "ssid", "aa", "psk2", "test-pass", 1)
     job = wait_job(_last(s))
     assert job.state == "error"
     assert "Cannot create 1 VIFs" in job.error["message"]
@@ -208,7 +208,7 @@ def test_create_vifs_batch_success(monkeypatch, no_sleep):
         f"vif{i}_net": {"up": True, "ip": f"192.168.50.{i + 2}"} for i in range(10)
     }
     s._on_connected(manager, manager.get_radios(), "h", "root", "pw")
-    s.create_vifs("radio0", "home", "aa:bb", "psk2", "secret", 10)
+    s.create_vifs("radio0", "home", "aa:bb", "psk2", "test-secret", 10)
     job = wait_job(_last(s))
     assert job.state == "done"
     assert job.result == {"indices": list(range(10))}
@@ -244,7 +244,7 @@ def test_create_vifs_continues_after_fourth_client_profile_failure(monkeypatch, 
 
     job = wait_job(
         s.create_vifs(
-            "radio1", "home", "8c:86:dd:48:93:fa", "psk2", "secret", 10, compat_frequency=5220
+            "radio1", "home", "8c:86:dd:48:93:fa", "psk2", "test-secret", 10, compat_frequency=5220
         )
     )
 
@@ -284,7 +284,7 @@ def test_create_vifs_rf_associated_without_lease_reports_offline(monkeypatch, no
     manager.associated = {0: True}  # RF link up...
     manager.iface_statuses = {}  # ...but no lease yet: iface never `up`
     s._on_connected(manager, manager.get_radios(), "h", "root", "pw")
-    s.create_vifs("radio0", "home", "aa:bb", "psk2", "secret", 1)
+    s.create_vifs("radio0", "home", "aa:bb", "psk2", "test-secret", 1)
     job = wait_job(_last(s))
     assert job.state == "done"
     texts = log_texts(s)
@@ -899,7 +899,7 @@ def test_create_vifs_stops_wireless_sim_only(monkeypatch, no_sleep):
     fake_ssh(monkeypatch)
     s = make_connected(monkeypatch)
     start_both(s)
-    s.create_vifs("radio0", "ssid", "aa", "psk2", "k", 1)
+    s.create_vifs("radio0", "ssid", "aa", "psk2", "test-pass", 1)
     job = wait_job(_last(s))
     assert job.state == "done"
     assert s.wireless_simulation.running is False

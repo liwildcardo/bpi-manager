@@ -263,18 +263,15 @@ def build_device_router(fleet: FleetManager) -> APIRouter:
     @guarded
     def create_vifs(device_id: str, body: CreateVifBody) -> JSONResponse:
         s = fleet.session(device_id)
-        try:
-            job = s.create_vifs(
-                body.radio_name,
-                body.ssid,
-                body.bssid,
-                body.encryption,
-                body.key,
-                max(1, body.count),
-                compat_frequency=body.compat_frequency,
-            )
-        except SessionError as e:
-            return err(str(e))
+        job = s.create_vifs(
+            body.radio_name,
+            body.ssid,
+            body.bssid,
+            body.encryption,
+            body.key,
+            max(1, body.count),
+            compat_frequency=body.compat_frequency,
+        )
         return ok({"job_id": job.id})
 
     @router.post("/vifs/delete")

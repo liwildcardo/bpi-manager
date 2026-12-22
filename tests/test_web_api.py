@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import time
 
+import pytest
 from fastapi.testclient import TestClient
 
 from bpi_vif_manager.models import ApInfo
@@ -126,7 +127,12 @@ def test_vif_delete_validation(monkeypatch, tmp_path):
     assert body["error"]["code"] == "bad_request"
 
 
-def test_create_vifs_applies_compatibility_only_when_requested(monkeypatch, tmp_path):
+@pytest.mark.parametrize(
+    ("encryption", "key"), [("none", ""), ("sae-mixed", "test1234"), ("psk2", "a1" * 32)]
+)
+def test_create_vifs_applies_compatibility_only_when_requested(
+    monkeypatch, tmp_path, encryption, key
+):
     client = make_client(monkeypatch, tmp_path)
     session = client.session_under_test
     manager = FakeWirelessManager()
@@ -137,7 +143,10 @@ def test_create_vifs_applies_compatibility_only_when_requested(monkeypatch, tmp_
     monkeypatch.setattr(manager, "supports_runtime_sta_profile", lambda: False, raising=False)
     session._on_connected(manager, manager.get_radios(), "h", "root", "pw")
     assert client.get(f"{BASE}/state").json()["data"]["vif_compat_selection"] is True
-    payload = {"radio_name": "radio1", "ssid": "MixMesh", "bssid": "02:aa:bb:cc:dd:ee"}
+    payload = {
+        "radio_name": "radio1", "ssid": "MixMesh", "bssid": "02:aa:bb:cc:dd:ee",
+        "encryption": encryption, "key": key,
+    }
 
     def create(data):
         response = client.post(f"{BASE}/vifs", json=data).json()
@@ -149,6 +158,26 @@ def test_create_vifs_applies_compatibility_only_when_requested(monkeypatch, tmp_
     monkeypatch.setattr(manager, "supports_runtime_sta_profile", lambda: True)
     assert create({**payload, "compat_frequency": 5220})["state"] == "done"
     assert [cfg.compat_frequency for cfg in manager.created] == [None, 5220]
+
+
+@pytest.mark.parametrize("key", ["", "test123", "z" * 64])
+def test_create_vifs_rejects_invalid_psk_before_starting_batch(monkeypatch, tmp_path, key):
+    client = make_client(monkeypatch, tmp_path)
+    session = client.session_under_test
+    manager = FakeWirelessManager()
+    monkeypatch.setattr(manager, "supports_runtime_sta_profile", lambda: False, raising=False)
+    session._on_connected(manager, manager.get_radios(), "h", "root", "pw")
+
+    body = client.post(f"{BASE}/vifs", json={
+        "radio_name": "radio1", "ssid": "MixMesh", "bssid": "02:aa:bb:cc:dd:ee",
+        "encryption": "sae-mixed", "key": key, "count": 10, "compat_frequency": 5220,
+    }).json()
+
+    assert body["ok"] is False
+    assert body["error"]["code"] == "invalid_vif_psk"
+    assert "8–63" in body["error"]["message"]
+    assert manager.created == []
+    assert session.next_vif_index == 0
 
 
 def test_wired_vlan_invalid_job(monkeypatch, tmp_path):

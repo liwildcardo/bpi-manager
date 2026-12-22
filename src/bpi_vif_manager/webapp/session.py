@@ -796,6 +796,14 @@ class DeviceSession:
         *,
         compat_frequency: int | None = None,
     ) -> Job:
+        mode = encryption.split("+", 1)[0]
+        if mode in {"psk", "psk2", "psk-mixed", "sae-mixed"}:
+            valid_passphrase = not re.search(r"[\x00\r\n\ud800-\udfff]", key) and (
+                8 <= len(key.encode("utf-8")) <= 63
+            )
+            if not valid_passphrase and not re.fullmatch(r"[a-fA-F0-9]{64}", key):
+                self.log("WARN", "invalid_vif_psk")
+                raise SessionError(self.tr("invalid_vif_psk"), code="invalid_vif_psk")
         return self.jobs.submit(
             "create_vifs",
             lambda job: self._job_create_vifs(

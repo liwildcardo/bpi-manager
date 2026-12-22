@@ -13,12 +13,20 @@ SH = shutil.which("sh") or "C:/Program Files/Git/bin/sh.exe"
 pytestmark = pytest.mark.skipif(not Path(SH).exists(), reason="POSIX shell unavailable")
 
 
-def run_profile(*, actual_mac="02:00:00:11:22:33", old="0", width=20, reassociate="OK"):
+def run_profile(*, actual_mac="02:00:00:11:22:33", old="0", width=20, reassociate="OK",
+                supplicant_ready=True):
     config = VifConfig(3, "radio0", "Test", "02:aa:bb:cc:dd:ee", "none", "",
                        "02:00:00:11:22:33", 5220)
     stubs = r"""
     exec 3>&2
-    jsonfilter() { command cat; }
+    jsonfilter() {
+        value=$(command cat)
+        if [ -z "$value" ]; then
+            echo 'Failed to parse JSON data: unexpected end of data' >&2
+            return 1
+        fi
+        printf '%s\n' "$value"
+    }
     cat() {
         case "$1" in
             /sys/class/net/wlan-test/address) echo "$actual_mac";;
@@ -29,6 +37,7 @@ def run_profile(*, actual_mac="02:00:00:11:22:33", old="0", width=20, reassociat
         case "$*" in
             *"network.interface.vif3_net status"*) echo wlan-test;;
             *"wpa_supplicant.wlan-test"*"LIST_NETWORKS"*)
+                [ "$supplicant_ready" = 1 ] || return 1
                 printf 'network id\n17\tTest\t02:aa:bb:cc:dd:ee\t[CURRENT]\n';;
             *"GET_NETWORK 17 scan_freq"*) echo FAIL;;
             *"STATUS"*) echo 'wpa_state=COMPLETED';;
@@ -46,6 +55,7 @@ def run_profile(*, actual_mac="02:00:00:11:22:33", old="0", width=20, reassociat
         [SH, "-s"],
         input=(
             f"actual_mac={actual_mac}\nold={old}\nwidth={width}\nreassociate={reassociate}\n"
+            f"supplicant_ready={int(supplicant_ready)}\n"
             + stubs
             + sta_profile_command(config)
         ),
@@ -69,6 +79,12 @@ def test_profile_skips_reassociation_if_already_applied():
     assert result.returncode == 0
     assert "SET_NETWORK" not in result.stderr
     assert "REASSOCIATE" not in result.stderr
+
+
+def test_profile_reports_only_one_error_when_supplicant_is_unavailable():
+    result = run_profile(supplicant_ready=False)
+    assert result.returncode != 0
+    assert result.stderr.strip() == "No single enabled supplicant network for vif3_net"
 
 
 @pytest.mark.parametrize("kwargs", [

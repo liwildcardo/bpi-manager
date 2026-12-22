@@ -52,6 +52,10 @@ export const translations: Translations = {
   },
   vif_created: { en: 'VIF-{index} created successfully.', zh: 'VIF-{index} 创建成功。' },
   create_vif_failed: { en: 'Create VIF failed: {error}', zh: '创建 VIF 失败: {error}' },
+  invalid_vif_psk: {
+    en: 'Enter an 8–63 byte Wi-Fi passphrase on one line or a 64-digit hexadecimal PSK.',
+    zh: '请输入 8–63 字节的单行 Wi-Fi 密码，或 64 个十六进制字符组成的 PSK。',
+  },
   deleting_vif: { en: 'Deleting VIF-{index}...', zh: '正在删除 VIF-{index}...' },
   vif_deleted: { en: 'VIF-{index} deleted.', zh: 'VIF-{index} 已删除。' },
   deleting_vifs: {

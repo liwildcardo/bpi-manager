@@ -22,6 +22,7 @@ from bpi_vif_manager.capture.capture_manager import CaptureManager
 from bpi_vif_manager.lan_ip import LanIpError, probe_login
 from bpi_vif_manager.models import ApInfo, RadioInfo, VifConfig
 from bpi_vif_manager.ssh_utils import ssh_exec, upload_file
+from bpi_vif_manager.webapp.report_model import ClientIdentity
 from bpi_vif_manager.wired_manager import WiredManager
 from bpi_vif_manager.wireless_manager import WirelessManager
 
@@ -66,6 +67,7 @@ def run_create_vifs(
     log: LogFn,
     on_result: Callable[[int, str, str], None],
     cancelled: CancelFn = lambda: False,
+    on_created: Callable[[ClientIdentity], None] | None = None,
 ) -> list[int]:
     """Create clients serially and return the indices successfully configured."""
     created: list[int] = []
@@ -89,6 +91,19 @@ def run_create_vifs(
             continue
 
         created.append(cfg.index)
+        if on_created is not None:
+            try:
+                on_created(
+                    ClientIdentity(
+                        cfg.index,
+                        cfg.macaddr,
+                        radio=cfg.radio_name,
+                        ssid=cfg.ssid,
+                        bssid=cfg.bssid,
+                    )
+                )
+            except Exception as e:  # noqa: BLE001 - report persistence cannot fail provisioning
+                log("WARN", "report_store_failed", error=e)
         log("INFO", "w_created_waiting", step=i, total=total, index=cfg.index)
         _wait_associate_and_dhcp(manager, cfg.index, i, total, log, on_result, cancelled)
 
@@ -195,12 +210,14 @@ def _wait_associate_and_dhcp(
         on_result(index, "offline", "")
 
 
-def run_delete_vifs(manager: WirelessManager, indices: list[int], log: LogFn) -> None:
+def run_delete_vifs(manager: WirelessManager, indices: list[int], log: LogFn) -> bool:
     """Port of DeleteVifsWorker: one batch commit + one wireless restart."""
     try:
         manager.delete_vifs(indices)
+        return True
     except Exception as e:  # noqa: BLE001
         log("ERROR", "delete_vifs_error", indices=", ".join(str(i) for i in indices), error=e)
+        return False
 
 
 def run_reconnect_vifs(
@@ -281,6 +298,7 @@ def run_create_wired(
     count: int,
     vlan_id: int | None,
     log: LogFn,
+    on_created: Callable[[ClientIdentity], None] | None = None,
 ) -> tuple[int, int]:
     """Port of CreateWiredClientsWorker.run. Returns (ok, total)."""
     try:
@@ -307,6 +325,11 @@ def run_create_wired(
                 error=e,
             )
             continue
+        if on_created is not None:
+            try:
+                on_created(ClientIdentity(index, mac, vlan_id=vlan_id))
+            except Exception as e:  # noqa: BLE001 - report persistence cannot fail provisioning
+                log("WARN", "report_store_failed", error=e)
         ip = _wait_wired_ip(manager, index)
         if ip:
             log(
@@ -352,17 +375,21 @@ def _wait_wired_ip(manager: WiredManager, index: int) -> str:
     return ""
 
 
-def run_delete_wired(manager: WiredManager, indices: list[int], log: LogFn) -> None:
+def run_delete_wired(manager: WiredManager, indices: list[int], log: LogFn) -> bool:
     """Port of DeleteWiredClientsWorker: delete each, then apply once."""
+    deleted_all = True
     for idx in indices:
         try:
             manager.delete_client(idx)
         except Exception as e:  # noqa: BLE001
+            deleted_all = False
             log("ERROR", "wired_delete_failed", index=idx, error=e)
     try:
         manager.apply()
     except Exception as e:  # noqa: BLE001
+        deleted_all = False
         log("ERROR", "wired_apply_failed", error=e)
+    return deleted_all
 
 
 def run_lan_ip_change(

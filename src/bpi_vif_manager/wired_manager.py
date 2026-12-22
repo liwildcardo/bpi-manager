@@ -7,6 +7,7 @@ import re
 from bpi_vif_manager.models import WiredClientStatus
 from bpi_vif_manager.policy_routing import commit_and_reload, stage_metric, stage_policy_route
 from bpi_vif_manager.ubus_client import UbusClient
+from bpi_vif_manager.webapp.report_model import ClientIdentity, ConfiguredInventory
 
 _WCL_DEV_RE = re.compile(r"^wcl(\d+)_dev$")
 _WCL_NET_RE = re.compile(r"^wcl(\d+)_net$")
@@ -39,11 +40,76 @@ class WiredManager:
         # eth1_<vid> node we added and not removed.
         self._deleted_indices: set[int] = set()
         self._staged_vlan_ids: set[int] = set()
+        self._staged_identities: dict[int, ClientIdentity] = {}
+        self._confirmed_identities: dict[int, ClientIdentity] | None = None
+        self._pending_config_change = False
+        self._operation_confirmed: dict[int, ClientIdentity] = {}
+        self._operation_deleted: set[int] = set()
 
     def _get_network_values(self) -> dict:
         """Return the `values` dict of the full network UCI config."""
         result = self._client.call("uci", "get", {"config": "network"})
         return result.get("values", {}) if isinstance(result, dict) else {}
+
+    def get_configured_clients(self) -> ConfiguredInventory | None:
+        """Project configured wired identities without treating failed reads as empty."""
+        try:
+            result = self._client.call("uci", "get", {"config": "network"})
+        except Exception:
+            return None
+        if not isinstance(result, dict) or not isinstance(result.get("values"), dict):
+            return None
+        values = result["values"]
+        identities: list[ClientIdentity] = []
+        referenced: set[int] = set()
+        inventory_complete = True
+        for key, entry in values.items():
+            if not isinstance(entry, dict):
+                inventory_complete = False
+                continue
+            name = str(entry.get(".name", key))
+            dev_match = _WCL_DEV_RE.fullmatch(name)
+            if dev_match is not None:
+                if entry.get(".type") != "device" or entry.get("type") != "macvlan":
+                    inventory_complete = False
+                    continue
+                index = int(dev_match.group(1))
+                referenced.add(index)
+                ifname = str(entry.get("ifname", ""))
+                vlan_match = _VLAN_IFNAME_RE.fullmatch(ifname)
+                if ifname.startswith("eth1.") and vlan_match is None:
+                    inventory_complete = False
+                identity = ClientIdentity(
+                    index,
+                    entry.get("macaddr", ""),
+                    vlan_id=int(vlan_match.group(1)) if vlan_match else None,
+                )
+                identities.append(identity)
+                if not identity.is_complete:
+                    inventory_complete = False
+                continue
+            net_match = re.fullmatch(r"wcl(\d+)_(?:net|zone|rule|rt)", name)
+            if net_match is not None:
+                referenced.add(int(net_match.group(1)))
+        present = {identity.index for identity in identities}
+        if referenced - present:
+            inventory_complete = False
+        by_index = {identity.index: identity for identity in identities if identity.is_complete}
+        if self._pending_config_change:
+            allowed = dict(self._confirmed_identities or {})
+            for index in self._operation_deleted:
+                allowed.pop(index, None)
+            allowed.update(self._operation_confirmed)
+            confirmed = [
+                by_index[index]
+                if index in by_index and by_index[index].mac == identity.mac
+                else identity
+                for index, identity in sorted(allowed.items())
+            ]
+            return ConfiguredInventory(confirmed, complete=False)
+        if inventory_complete:
+            self._confirmed_identities = by_index
+        return ConfiguredInventory(identities, complete=inventory_complete)
 
     def _vlan_device_exists(self, vlan_id: int) -> bool:
         """Whether the 8021q node eth1_<vid> exists, staged or on the device."""
@@ -70,6 +136,8 @@ class WiredManager:
         the VID has no eth1_<vid> node yet, the 8021q node is created first.
         """
         self._deleted_indices.discard(index)
+        self._pending_config_change = True
+        self._staged_identities[index] = ClientIdentity(index, macaddr, vlan_id=vlan_id)
         if vlan_id is None:
             ifname = "eth1"
         else:
@@ -147,13 +215,27 @@ class WiredManager:
                 self._client.uci_delete("network", f"eth1_{vlan_id}")
                 self._staged_vlan_ids.discard(vlan_id)
         self._deleted_indices.add(index)
+        self._staged_identities.pop(index, None)
+        self._pending_config_change = True
 
     def apply(self) -> None:
         """Commit UCI changes and reload network + firewall."""
         self._client.uci_commit("network")
+        self._operation_confirmed.update(self._staged_identities)
+        self._operation_deleted.update(self._deleted_indices)
         self._client.uci_commit("firewall")
         self._client.call("rc", "init", {"name": "network", "action": "reload"})
         self._client.call("rc", "init", {"name": "firewall", "action": "reload"})
+        if self._confirmed_identities is not None:
+            for index in self._operation_deleted:
+                self._confirmed_identities.pop(index, None)
+            self._confirmed_identities.update(self._operation_confirmed)
+        self._pending_config_change = False
+        self._staged_identities.clear()
+        self._deleted_indices.clear()
+        self._staged_vlan_ids.clear()
+        self._operation_confirmed = {}
+        self._operation_deleted = set()
 
     def discover_existing(self) -> dict[int, dict]:
         """Parse virtual wired clients from the UCI network config.

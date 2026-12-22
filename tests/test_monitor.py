@@ -36,6 +36,7 @@ from bpi_vif_manager.webapp.probes import (
     parse_ping,
     parse_station_dump,
 )
+from bpi_vif_manager.webapp.report_model import ClientIdentity
 
 DAY_S = 86400.0
 PROBE_KEYS = (
@@ -2197,3 +2198,80 @@ def test_iter_query_streams_all_rows_in_order_across_chunks(store):
     assert streamed == expected
     assert len(streamed) == 7
     assert list(store.iter_query([], 0.0, 1e12)) == []
+
+
+def test_sample_spanning_same_mac_remount_is_unassigned(store, monkeypatch):
+    identity = ClientIdentity(0, "02:00:00:00:00:0a")
+    old_id = store.observe_mounts(
+        "a", "wireless", [identity], observed_at=100.0, source="created", complete=False
+    )[0]
+
+    class ReportSampleSession:
+        device_id = "a"
+        host = "192.168.1.1"
+        username = "root"
+        manager = SimpleNamespace(get_vif_netdevs=lambda: {0: "phy1-sta0"})
+        wired_manager = None
+
+        def __init__(self):
+            self.current_id = old_id
+            self.current_mac = identity.mac
+            self.rows = [{**_vif_status(0), "report_mount_id": old_id}]
+
+        def report_sample_snapshot(self):
+            return [dict(row) for row in self.rows], []
+
+        def is_report_mount_current(self, client_type, index, mount_id):
+            return (
+                client_type == "wireless"
+                and index == 0
+                and mount_id == self.current_id
+                and self.current_mac == identity.mac
+            )
+
+    session = ReportSampleSession()
+    events = _RecordingBus()
+    fleet = _FakeFleet(
+        events, {"a": session}, records={"a": _FakeRecord("a", "192.168.1.1", "A")}
+    )
+    entered, release = threading.Event(), threading.Event()
+
+    def paused_probe(host, username, clients, targets):
+        entered.set()
+        assert release.wait(5.0)
+        return {"phy1-sta0": _probe_payload()}
+
+    sampler = MonitorSampler(fleet, store, probe_fn=paused_probe)
+    worker_time = {"now": 120.0}
+    monkeypatch.setattr(monitor_module.time, "time", lambda: worker_time["now"])
+    result: dict = {}
+    sampling = threading.Thread(target=lambda: result.update(rows=sampler.sample_once(119.0)))
+    sampling.start()
+    try:
+        assert entered.wait(2.0)
+        store.observe_mounts(
+            "a", "wireless", [], observed_at=121.0, source="deleted", complete=True
+        )
+        new_id = store.observe_mounts(
+            "a", "wireless", [identity], observed_at=122.0, source="created", complete=False
+        )[0]
+        session.current_id = new_id
+        session.rows[0]["report_mount_id"] = new_id
+        release.set()
+        sampling.join(timeout=3.0)
+        assert not sampling.is_alive()
+    finally:
+        release.set()
+        sampling.join(timeout=3.0)
+
+    first = result["rows"][0]
+    assert first["ts"] == 119.0
+    assert first["report_observed_at"] == 120.0
+    assert first["report_mount_id"] is None
+
+    worker_time["now"] = 124.0
+    monkeypatch.setattr(sampler, "_probe_fn", lambda *args: {"phy1-sta0": _probe_payload()})
+    second = sampler.sample_once(125.0)[0]
+    assert second["ts"] == 125.0
+    assert second["report_observed_at"] == 124.0
+    assert second["report_mount_id"] == new_id

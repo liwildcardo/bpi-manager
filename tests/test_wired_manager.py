@@ -170,6 +170,41 @@ def test_discover_existing_parses_network_config():
     }
 
 
+def test_configured_inventory_distinguishes_unavailable_partial_and_empty():
+    client = MagicMock()
+    client.call.side_effect = [
+        {"not_values": {}},
+        {
+            "values": {
+                "wcl0_dev": {
+                    ".type": "device",
+                    ".name": "wcl0_dev",
+                    "type": "macvlan",
+                    "ifname": "eth1.100",
+                    "macaddr": "02:11:22:33:44:55",
+                },
+                "wcl1_dev": {
+                    ".type": "device",
+                    ".name": "wcl1_dev",
+                    "type": "macvlan",
+                    "ifname": "eth1",
+                },
+            }
+        },
+        {"values": {}},
+    ]
+    wm = WiredManager(client)
+    assert wm.get_configured_clients() is None
+    partial = wm.get_configured_clients()
+    assert [(item.index, item.mac, item.vlan_id) for item in partial.identities] == [
+        (0, "02:11:22:33:44:55", 100),
+        (1, "", None),
+    ]
+    assert partial.complete is False
+    empty = wm.get_configured_clients()
+    assert empty.identities == [] and empty.complete is True
+
+
 def test_apply_commits_and_reloads():
     client = MagicMock()
     wm = WiredManager(client)

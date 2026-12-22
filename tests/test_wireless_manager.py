@@ -170,6 +170,37 @@ class TestGetRadios:
         assert radios[1].band == "5g"
 
 
+def test_configured_inventory_distinguishes_unavailable_partial_and_empty():
+    client = MagicMock()
+    client.uci_get.side_effect = [
+        {"not_values": {}},
+        {
+            "values": {
+                "vif_0": {
+                    ".name": "vif_0",
+                    ".type": "wifi-iface",
+                    "device": "radio0",
+                    "ssid": "lab",
+                    "bssid": "AA:BB:CC:DD:EE:FF",
+                    "macaddr": "02:00:00:00:00:0A",
+                },
+                "vif_1": {".name": "vif_1", ".type": "wifi-iface", "device": "radio0"},
+            }
+        },
+        {"values": {}},
+    ]
+    wm = WirelessManager(client)
+    assert wm.get_configured_clients() is None
+    partial = wm.get_configured_clients()
+    assert [(item.index, item.mac) for item in partial.identities] == [
+        (0, "02:00:00:00:00:0a"),
+        (1, ""),
+    ]
+    assert partial.complete is False
+    empty = wm.get_configured_clients()
+    assert empty.identities == [] and empty.complete is True
+
+
 class TestScan:
     def test_scan_returns_ap_list(self, manager: WirelessManager):
         aps = manager.scan("radio0")

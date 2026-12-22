@@ -170,6 +170,11 @@ class FleetManager:
             else:
                 session = DeviceSession(self.events, self.jobs, device_id=device_id)
             self._sessions[device_id] = session
+            report_store = self._monitor_store
+        if report_store is not None:
+            set_report_store = getattr(session, "set_report_store", None)
+            if callable(set_report_store):
+                set_report_store(report_store)
         # A session created after a language switch follows the fleet language.
         if hasattr(session, "set_language") and getattr(session, "language", None) != (
             self.language
@@ -687,6 +692,11 @@ class FleetManager:
         with self._lock:
             self._monitor_store = store
             self._sampler = sampler
+            sessions = list(self._sessions.values())
+        for session in sessions:
+            set_report_store = getattr(session, "set_report_store", None)
+            if callable(set_report_store):
+                set_report_store(store)
         if store is None or sampler is None:
             return
         set_log_sink = getattr(self.events, "set_log_sink", None)

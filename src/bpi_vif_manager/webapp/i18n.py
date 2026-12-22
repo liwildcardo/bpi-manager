@@ -227,6 +227,14 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "en": "Failed to provision policy routes: {error}",
         "zh": "策略路由补齐失败：{error}",
     },
+    "report_store_failed": {
+        "en": "Could not persist monitoring report records: {error}",
+        "zh": "无法保存监控报告记录：{error}",
+    },
+    "report_inventory_failed": {
+        "en": "Could not confirm the client inventory for monitoring reports: {error}",
+        "zh": "无法确认监控报告的客户端配置清单：{error}",
+    },
     "cleanup_wired": {"en": "Cleaning up wired clients...", "zh": "正在清理虚拟有线客户端..."},
     "cleanup_failed": {"en": "Cleanup failed: {error}", "zh": "清理失败：{error}"},
     "device_connecting": {

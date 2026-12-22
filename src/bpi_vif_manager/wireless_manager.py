@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import re
+from collections.abc import Callable
 from subprocess import TimeoutExpired
 from time import monotonic
 from typing import Any
@@ -14,6 +15,7 @@ from bpi_vif_manager.policy_routing import commit_and_reload, stage_metric, stag
 from bpi_vif_manager.ssh_utils import ssh_exec
 from bpi_vif_manager.sta_compat import StaProfileError, sta_profile_command
 from bpi_vif_manager.ubus_client import UbusClient
+from bpi_vif_manager.webapp.report_model import ClientIdentity, ConfiguredInventory
 
 _DEFAULT_MAX_STAS = 19
 _STA_PROFILE_RESTORE_BUDGET_S = 12
@@ -58,6 +60,10 @@ class WirelessManager:
         self._ssh_username = username
         self._cached_max_stas: int | None = None
         self._sta_profiles: dict[int, VifConfig] = {}
+        self._confirmed_identities: dict[int, ClientIdentity] | None = None
+        self._pending_config_change = False
+        self._operation_confirmed: dict[int, ClientIdentity] = {}
+        self._operation_deleted: set[int] = set()
 
     @property
     def client(self) -> UbusClient:
@@ -68,6 +74,73 @@ class WirelessManager:
         """Get full wireless UCI config."""
         result = self._client.uci_get("wireless")
         return result.get("values", {}) if isinstance(result, dict) else {}
+
+    def get_configured_clients(self) -> ConfiguredInventory | None:
+        """Project configured VIF identities, distinguishing failure from an empty inventory."""
+        try:
+            result = self._client.uci_get("wireless")
+        except Exception:
+            return None
+        if not isinstance(result, dict) or not isinstance(result.get("values"), dict):
+            return None
+        values = result["values"]
+        identities: list[ClientIdentity] = []
+        inventory_complete = True
+        for key, entry in values.items():
+            if not isinstance(entry, dict):
+                inventory_complete = False
+                continue
+            name = str(entry.get(".name", key))
+            if entry.get(".type") != "wifi-iface":
+                if name.startswith("vif_"):
+                    inventory_complete = False
+                continue
+            if not name.startswith("vif_"):
+                continue
+            match = re.fullmatch(r"vif_(\d+)", name)
+            if match is None:
+                inventory_complete = False
+                continue
+            identity = ClientIdentity(
+                int(match.group(1)),
+                entry.get("macaddr", ""),
+                radio=entry.get("device", ""),
+                ssid=entry.get("ssid", ""),
+                bssid=entry.get("bssid", ""),
+            )
+            identities.append(identity)
+            if not identity.is_complete:
+                inventory_complete = False
+        by_index = {identity.index: identity for identity in identities if identity.is_complete}
+        if self._pending_config_change:
+            allowed = dict(self._confirmed_identities or {})
+            for index in self._operation_deleted:
+                allowed.pop(index, None)
+            allowed.update(self._operation_confirmed)
+            confirmed = [
+                by_index[index]
+                if index in by_index and by_index[index].mac == identity.mac
+                else identity
+                for index, identity in sorted(allowed.items())
+            ]
+            return ConfiguredInventory(confirmed, complete=False)
+        if inventory_complete:
+            self._confirmed_identities = by_index
+        return ConfiguredInventory(identities, complete=inventory_complete)
+
+    def _begin_config_change(self) -> None:
+        self._pending_config_change = True
+        self._operation_confirmed = {}
+        self._operation_deleted = set()
+
+    def _finish_config_change(self) -> None:
+        if self._confirmed_identities is not None:
+            for index in self._operation_deleted:
+                self._confirmed_identities.pop(index, None)
+            self._confirmed_identities.update(self._operation_confirmed)
+        self._pending_config_change = False
+        self._operation_confirmed = {}
+        self._operation_deleted = set()
 
     def get_radios(self) -> list[RadioInfo]:
         """Query radio configuration from UCI wireless config."""
@@ -125,12 +198,13 @@ class WirelessManager:
             )
         return aps
 
-    def _restart_wireless(self) -> None:
+    def _restart_wireless(self) -> bool:
         """Restart wireless service to apply config changes."""
         try:
             self._client.call("rc", "init", {"name": "wireless", "action": "restart"})
+            return True
         except Exception:
-            pass
+            return False
 
     def supports_runtime_sta_profile(self) -> bool:
         """Check for the existing firmware tools before creating a VIF."""
@@ -252,9 +326,22 @@ class WirelessManager:
 
     def create_vifs(self, configs: list[VifConfig]) -> None:
         """Create multiple VIFs: configure all, then commit + restart once."""
+        self._begin_config_change()
         for cfg in configs:
             self._configure_vif(cfg)
-        self._commit_and_restart()
+
+        def confirmed_wireless_commit() -> None:
+            for cfg in configs:
+                self._operation_confirmed[cfg.index] = ClientIdentity(
+                    cfg.index,
+                    cfg.macaddr,
+                    radio=cfg.radio_name,
+                    ssid=cfg.ssid,
+                    bssid=cfg.bssid,
+                )
+                self._operation_deleted.discard(cfg.index)
+
+        self._commit_and_restart(on_wireless_commit=confirmed_wireless_commit)
         try:
             for cfg in configs:
                 if cfg.compat_frequency is not None:
@@ -263,6 +350,7 @@ class WirelessManager:
         except StaProfileError:
             self.delete_vifs([cfg.index for cfg in configs])
             raise
+        self._finish_config_change()
 
     def cleanup_all_vifs(self) -> None:
         """Remove all VIF configs and restart wireless. Used on exit."""
@@ -640,11 +728,16 @@ class WirelessManager:
             except Exception:
                 pass  # Section may not exist
 
-    def _commit_and_restart(self) -> None:
+    def _commit_and_restart(
+        self, on_wireless_commit: Callable[[], None] | None = None
+    ) -> None:
         self._client.uci_commit("wireless")
+        if on_wireless_commit is not None:
+            on_wireless_commit()
         self._client.uci_commit("network")
         self._client.uci_commit("firewall")
-        self._restart_wireless()
+        if not self._restart_wireless():
+            raise RuntimeError("wireless restart did not complete")
         self._restore_sta_profiles()
 
     def delete_vif(self, index: int) -> None:
@@ -653,10 +746,18 @@ class WirelessManager:
 
     def delete_vifs(self, indices: list[int]) -> None:
         """Delete VIFs in one batch: one commit + one wireless restart."""
+        self._begin_config_change()
         for index in indices:
             self._remove_vif_sections(index)
-            self._sta_profiles.pop(index, None)
-        self._commit_and_restart()
+        self._sta_profiles.pop(index, None)
+
+        def confirmed_wireless_commit() -> None:
+            self._operation_deleted.update(indices)
+            for index in indices:
+                self._operation_confirmed.pop(index, None)
+
+        self._commit_and_restart(on_wireless_commit=confirmed_wireless_commit)
+        self._finish_config_change()
 
     def get_vif_status(self, index: int) -> VifStatus | None:
         """Get VIF config status from UCI (no live runtime status)."""

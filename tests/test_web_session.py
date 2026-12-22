@@ -16,6 +16,8 @@ from bpi_vif_manager.webapp import ops
 from bpi_vif_manager.webapp import session as session_mod
 from bpi_vif_manager.webapp.events import EventBus
 from bpi_vif_manager.webapp.jobs import JobManager
+from bpi_vif_manager.webapp.monitor import MonitorStore
+from bpi_vif_manager.webapp.report_model import ClientIdentity, ConfiguredInventory
 from bpi_vif_manager.wireless_manager import WirelessManager
 from tests.test_web_simulation import FakeSsh
 from tests.web_fakes import FakeUbusClient, FakeWiredManager, FakeWirelessManager
@@ -1343,3 +1345,317 @@ def test_vif_publication_cannot_follow_disconnect_clear(monkeypatch):
     assert session.manager is None
     assert session.cached_vif_statuses() == []
     assert vif_events[-1]["items"] == []
+
+
+# ---------------------------------------------------------------------------
+# Client monitoring report: confirmed mount lifecycle
+# ---------------------------------------------------------------------------
+
+
+class _ReportWirelessManager(FakeWirelessManager):
+    def __init__(self) -> None:
+        super().__init__()
+        self.configured: dict[int, ClientIdentity] = {}
+        self.inventory_complete = True
+        self.inventory_fail = False
+        self.create_errors: dict[int, bool] = {}
+        self.delete_errors: set[int] = set()
+        self.delete_stages_absence_on_error = False
+
+    def get_configured_clients(self) -> ConfiguredInventory | None:
+        if self.inventory_fail:
+            return None
+        return ConfiguredInventory(list(self.configured.values()), self.inventory_complete)
+
+    def discover_existing_vifs(self) -> dict[str, list[int]]:
+        result: dict[str, list[int]] = {}
+        for index in self.configured:
+            result.setdefault("radio0", []).append(index)
+        return result
+
+    def create_vif(self, cfg) -> None:
+        self.created.append(cfg)
+        identity = ClientIdentity(
+            cfg.index,
+            cfg.macaddr,
+            radio=cfg.radio_name,
+            ssid=cfg.ssid,
+            bssid=cfg.bssid,
+        )
+        residual_on_error = self.create_errors.get(cfg.index)
+        if residual_on_error is not None:
+            if residual_on_error:
+                self.configured[cfg.index] = identity
+            raise RuntimeError(f"create {cfg.index} failed after staging")
+        self.configured[cfg.index] = identity
+
+    def delete_vifs(self, indices) -> None:
+        self.deleted.append(list(indices))
+        for index in indices:
+            if index in self.delete_errors:
+                if self.delete_stages_absence_on_error:
+                    self.configured.pop(index, None)
+                raise RuntimeError(f"delete {index} failed")
+            self.configured.pop(index, None)
+
+    def cleanup_all_vifs(self) -> None:
+        self.cleanup_calls += 1
+        self.configured.clear()
+        self.residuals.clear()
+
+    def get_vif_status(self, index: int):
+        identity = self.configured.get(index)
+        if identity is None:
+            return None
+        status = super().get_vif_status(index)
+        status.macaddr = identity.mac
+        return status
+
+
+class _ReportWiredManager(FakeWiredManager):
+    def __init__(self) -> None:
+        super().__init__()
+        self.configured: dict[int, ClientIdentity] = {}
+        self.inventory_complete = True
+        self.inventory_fail = False
+        self.delete_errors: set[int] = set()
+        self.fail_apply = False
+        self.staged_empty_on_error = False
+
+    def get_configured_clients(self) -> ConfiguredInventory | None:
+        if self.inventory_fail:
+            return None
+        return ConfiguredInventory(list(self.configured.values()), self.inventory_complete)
+
+    def discover_existing(self) -> dict[int, dict]:
+        if self.fail_probe:
+            raise RuntimeError("unreachable")
+        return {
+            index: {"macaddr": identity.mac, "vlan_id": identity.vlan_id}
+            for index, identity in self.configured.items()
+        }
+
+    def create_client(self, index: int, vlan_id, macaddr: str) -> None:
+        super().create_client(index, vlan_id, macaddr)
+        self.configured[index] = ClientIdentity(index, macaddr, vlan_id=vlan_id)
+
+    def delete_client(self, index: int) -> None:
+        self.deleted.append(index)
+        if index in self.delete_errors:
+            if self.staged_empty_on_error:
+                self.configured.pop(index, None)
+            raise RuntimeError(f"delete {index} failed")
+        self.configured.pop(index, None)
+
+    def apply(self) -> None:
+        if self.fail_apply:
+            raise RuntimeError("commit failed")
+        self.apply_calls += 1
+
+    def cleanup_all(self) -> None:
+        self.cleanup_calls += 1
+        self.configured.clear()
+        self.residuals.clear()
+
+
+def _report_rows(store: MonitorStore) -> list[dict]:
+    with store.report_snapshot() as conn:
+        return [dict(row) for row in conn.execute("SELECT * FROM client_mounts")]
+
+
+def test_create_observes_mount_before_dhcp(monkeypatch, no_sleep, tmp_path):
+    s = make_session(monkeypatch)
+    s.device_id = "dev-a"
+    store = MonitorStore(tmp_path / "monitor.sqlite")
+    manager = _ReportWirelessManager()
+    manager.iface_statuses = {"vif0_net": {"up": True, "ip": "10.0.0.2"}}
+    s.set_report_store(store)
+    s._report_clock = lambda: 100.0
+    s._on_connected(manager, manager.get_radios(), "h", "root", "pw")
+    s._stop_polling()
+    s._stop_wired_polling()
+    observed_before_dhcp: list[list[dict]] = []
+    created_on_device = {"ready": False}
+    create_vif = manager.create_vif
+
+    def tracked_create(config):
+        create_vif(config)
+        created_on_device["ready"] = True
+
+    monkeypatch.setattr(manager, "create_vif", tracked_create)
+
+    def associated(indices):
+        if created_on_device["ready"]:
+            observed_before_dhcp.append(_report_rows(store))
+        return {index: True for index in indices}
+
+    monkeypatch.setattr(manager, "get_associated_states", associated)
+    try:
+        job = s.create_vifs("radio0", "lab", "aa:bb:cc:dd:ee:ff", "psk2", "password123", 1)
+        wait_job(job)
+        assert job.state == "done"
+        assert observed_before_dhcp and observed_before_dhcp[0]
+        mount = observed_before_dhcp[0][0]
+        assert mount["device_id"] == "dev-a" and mount["client_type"] == "wireless"
+        assert mount["index"] == 0 and mount["mac"] == manager.created[0].macaddr
+        assert mount["start_source"] == "created" and mount["ended_at"] is None
+    finally:
+        s._stop_polling()
+        s._stop_wired_polling()
+        store.close()
+
+
+def test_create_batch_reconciles_committed_residuals(monkeypatch, no_sleep, tmp_path):
+    s = make_session(monkeypatch)
+    s.device_id = "dev-a"
+    store = MonitorStore(tmp_path / "monitor.sqlite")
+    manager = _ReportWirelessManager()
+    manager.create_errors = {1: True, 2: False}
+    s.set_report_store(store)
+    s._report_clock = lambda: 100.0
+    s._on_connected(manager, manager.get_radios(), "h", "root", "pw")
+    s._stop_polling()
+    s._stop_wired_polling()
+    try:
+        job = s.create_vifs("radio0", "lab", "aa:bb:cc:dd:ee:ff", "none", "", 3)
+        wait_job(job)
+        assert job.state == "error"
+        rows = sorted(_report_rows(store), key=lambda row: row["index"])
+        assert [(row["index"], row["start_source"]) for row in rows] == [
+            (0, "created"),
+            (1, "discovered"),
+        ]
+    finally:
+        s._stop_polling()
+        s._stop_wired_polling()
+        store.close()
+
+
+def test_delete_reconciles_only_confirmed_absence(monkeypatch, tmp_path):
+    s = make_session(monkeypatch)
+    s.device_id = "dev-a"
+    store = MonitorStore(tmp_path / "monitor.sqlite")
+    manager = _ReportWiredManager()
+    manager.configured = {
+        0: ClientIdentity(0, "02:00:00:00:00:0a"),
+        1: ClientIdentity(1, "02:00:00:00:00:0b"),
+    }
+    clock = {"now": 100.0}
+    s.set_report_store(store)
+    s._report_clock = lambda: clock["now"]
+    s._on_connected(_ReportWirelessManager(), [], "h", "root", "pw")
+    s.wired_manager = manager
+    s._observe_configured_mounts(
+        "wired", manager, observed_at=100.0, source="discovered", complete=True
+    )
+    original = {
+        row["index"]: row["mount_id"]
+        for row in _report_rows(store)
+        if row["client_type"] == "wired"
+    }
+    try:
+        clock["now"] = 200.0
+        manager.delete_errors = {1}
+        job = s.delete_wired([0, 1])
+        wait_job(job)
+        assert store.find_mount_id("dev-a", "wired", 0, "02:00:00:00:00:0a", 200.0) is None
+        assert store.find_mount_id("dev-a", "wired", 1, "02:00:00:00:00:0b", 200.0) == original[1]
+
+        # A staged empty view plus failed commit is not a confirmed absence.
+        clock["now"] = 210.0
+        manager.delete_errors = set()
+        manager.fail_apply = True
+        manager.staged_empty_on_error = True
+        manager.inventory_complete = False
+        job = s.delete_wired([1])
+        wait_job(job)
+        assert store.find_mount_id("dev-a", "wired", 1, "02:00:00:00:00:0b", 220.0) == original[1]
+
+        # A read failure likewise preserves the existing boundary.
+        manager.inventory_fail = True
+        s.refresh_wired()
+        assert store.find_mount_id("dev-a", "wired", 1, "02:00:00:00:00:0b", 230.0) == original[1]
+    finally:
+        s._stop_polling()
+        s._stop_wired_polling()
+        store.close()
+
+
+def test_reconnect_refresh_and_stale_inventory_do_not_split_mount(monkeypatch, tmp_path):
+    s = make_session(monkeypatch)
+    s.device_id = "dev-a"
+    store = MonitorStore(tmp_path / "monitor.sqlite")
+    identity = ClientIdentity(0, "02:00:00:00:00:0a", radio="radio0", ssid="lab")
+    old_manager = _ReportWirelessManager()
+    old_manager.configured = {0: identity}
+    old_manager.associated = {0: True}
+    old_manager.iface_statuses = {"vif0_net": {"up": True, "ip": "10.0.0.2"}}
+    clock = {"now": 100.0}
+    s.set_report_store(store)
+    s._report_clock = lambda: clock["now"]
+    s._on_connected(old_manager, old_manager.get_radios(), "h", "root", "pw")
+    s._stop_polling()
+    s._stop_wired_polling()
+    s.poll_vif_statuses([0])
+    mount_id = store.find_mount_id("dev-a", "wireless", 0, identity.mac, 100.0)
+    assert mount_id is not None
+    assert s.report_sample_snapshot()[0][0]["report_mount_id"] == mount_id
+    try:
+        clock["now"] = 102.0
+        old_manager.iface_statuses["vif0_net"]["ip"] = "10.0.0.9"
+        s.poll_vif_statuses([0])
+        assert store.find_mount_id("dev-a", "wireless", 0, identity.mac, 102.0) == mount_id
+
+        entered, release = threading.Event(), threading.Event()
+
+        def blocked_inventory():
+            entered.set()
+            assert release.wait(5.0)
+            return ConfiguredInventory([], True)
+
+        monkeypatch.setattr(old_manager, "get_configured_clients", blocked_inventory)
+        stale = threading.Thread(
+            target=s._observe_configured_mounts,
+            args=("wireless", old_manager),
+            kwargs={"observed_at": 115.0, "source": "absence_seen", "complete": True},
+        )
+        stale.start()
+        assert entered.wait(2.0)
+        s.disconnect()
+        assert store.find_mount_id("dev-a", "wireless", 0, identity.mac, 105.0) == mount_id
+
+        new_manager = _ReportWirelessManager()
+        new_manager.configured = {0: identity}
+        new_manager.associated = {0: True}
+        new_manager.iface_statuses = {"vif0_net": {"up": True, "ip": "10.0.0.10"}}
+        clock["now"] = 110.0
+        s._on_connected(new_manager, new_manager.get_radios(), "new-h", "root", "pw")
+        s._stop_polling()
+        s._stop_wired_polling()
+        assert store.find_mount_id("dev-a", "wireless", 0, identity.mac, 110.0) == mount_id
+        release.set()
+        stale.join(timeout=2.0)
+        assert not stale.is_alive()
+        assert store.find_mount_id("dev-a", "wireless", 0, identity.mac, 115.0) == mount_id
+
+        clock["now"] = 120.0
+        new_manager.configured = {}
+        s.refresh_clients()
+        assert store.find_mount_id("dev-a", "wireless", 0, identity.mac, 120.0) is None
+        old_row = next(row for row in _report_rows(store) if row["mount_id"] == mount_id)
+        assert old_row["ended_at"] == 120.0 and old_row["end_source"] == "absence_seen"
+
+        clock["now"] = 130.0
+        new_manager.configured = {0: identity}
+        s.refresh_clients()
+        recreated = store.find_mount_id("dev-a", "wireless", 0, identity.mac, 130.0)
+        assert recreated is not None and recreated != mount_id
+        clock["now"] = 140.0
+        s.shutdown()
+        recreated_row = next(row for row in _report_rows(store) if row["mount_id"] == recreated)
+        assert recreated_row["ended_at"] == 140.0 and recreated_row["end_source"] == "cleanup"
+    finally:
+        release.set() if "release" in locals() else None
+        s._stop_polling()
+        s._stop_wired_polling()
+        store.close()

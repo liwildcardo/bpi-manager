@@ -12,6 +12,7 @@ import math
 import re
 import threading
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any, Literal
 
@@ -24,6 +25,8 @@ from bpi_vif_manager.ubus_client import UbusClient
 from bpi_vif_manager.webapp import i18n, localfs, ops
 from bpi_vif_manager.webapp.events import EventBus
 from bpi_vif_manager.webapp.jobs import Job, JobCancelledError, JobManager, UserError
+from bpi_vif_manager.webapp.monitor import MonitorStore
+from bpi_vif_manager.webapp.report_model import ClientIdentity, normalize_mac
 from bpi_vif_manager.webapp.simulation import (
     MAX_CONCURRENT,
     SimulationBusyError,
@@ -179,6 +182,10 @@ class DeviceSession:
         self.simulations: dict[str, SimulationSession] = {}
         self._vif_statuses: list[dict] = []
         self._wired_statuses: list[dict] = []
+        self._report_store: MonitorStore | None = None
+        self._report_mounts: dict[tuple[str, int], tuple[str, str]] = {}
+        self._report_generation = 0
+        self._report_clock: Callable[[], float] = time.time
         self._policy_binding_snapshot: dict[int, tuple[str, str]] | None = None
         self._policy_route_lock = threading.Lock()
         self._shutdown_done = False
@@ -252,6 +259,218 @@ class DeviceSession:
     @staticmethod
     def default_save_dir() -> str:
         return localfs.DEFAULT_SAVE_DIR_NAME
+
+    def set_report_store(self, store: MonitorStore | None) -> None:
+        """Install report persistence for this session and reconcile existing config."""
+        with self._lock:
+            self._report_store = store
+            if store is None:
+                self._report_mounts.clear()
+                self._rebind_cached_report_mounts_locked()
+            wireless_manager = self.manager
+            wired_manager = self.wired_manager
+        if store is not None and wireless_manager is not None:
+            self._observe_configured_mounts(
+                "wireless", wireless_manager, source="discovered", complete=True
+            )
+        if store is not None and wired_manager is not None:
+            self._observe_configured_mounts(
+                "wired", wired_manager, source="discovered", complete=True
+            )
+
+    def report_sample_snapshot(self) -> tuple[list[dict], list[dict]]:
+        """Copy both cached client views together, retaining internal mount markers."""
+        with self._lock:
+            wireless = [dict(row) for row in self._vif_statuses]
+            wired = [dict(row) for row in self._wired_statuses]
+        return wireless, wired
+
+    def is_report_mount_current(self, client_type: str, index: int, mount_id: str) -> bool:
+        """Whether this session has confirmed exactly this mount in its current connection."""
+        try:
+            key = (str(client_type), int(index))
+        except (TypeError, ValueError):
+            return False
+        with self._lock:
+            binding = self._report_mounts.get(key)
+            if binding is None or binding[0] != str(mount_id):
+                return False
+            manager = self.manager if key[0] == "wireless" else self.wired_manager
+            return manager is not None
+
+    @staticmethod
+    def _public_status(row: dict) -> dict:
+        return {
+            key: value
+            for key, value in row.items()
+            if key not in ("report_mount_id", "report_observed_at")
+        }
+
+    def _invalidate_report_mounts(self, client_type: str, indices: list[int] | None = None) -> None:
+        wanted = None if indices is None else {int(index) for index in indices}
+        with self._lock:
+            for key in list(self._report_mounts):
+                if key[0] == client_type and (wanted is None or key[1] in wanted):
+                    self._report_mounts.pop(key, None)
+            self._rebind_cached_report_mounts_locked(client_type)
+
+    def _rebind_cached_report_mounts_locked(self, client_type: str | None = None) -> None:
+        for kind, rows in (("wireless", self._vif_statuses), ("wired", self._wired_statuses)):
+            if client_type is not None and kind != client_type:
+                continue
+            for row in rows:
+                if self._report_store is None:
+                    row.pop("report_mount_id", None)
+                    row.pop("report_observed_at", None)
+                    continue
+                try:
+                    index = int(row.get("index"))
+                except (TypeError, ValueError):
+                    index = -1
+                binding = self._report_mounts.get((kind, index))
+                mac = normalize_mac(row.get("macaddr"))
+                if binding is not None and mac == binding[1]:
+                    row["report_mount_id"] = binding[0]
+                else:
+                    row["report_mount_id"] = None
+
+    def _report_store_failure(self, error: BaseException) -> None:
+        try:
+            self.log("WARN", "report_store_failed", error=error)
+        except Exception:  # noqa: BLE001 - diagnostics must not affect device work
+            pass
+
+    def _record_created_mount(
+        self, client_type: str, manager: Any, generation: int, identity: ClientIdentity
+    ) -> None:
+        if not identity.is_complete:
+            return
+        with self._lock:
+            store = self._report_store
+            current = self.manager if client_type == "wireless" else self.wired_manager
+            if store is None or manager is not current or generation != self._report_generation:
+                return
+            observed_at = float(self._report_clock())
+        try:
+            opened = store.observe_mounts(
+                self.device_id,
+                client_type,
+                [identity],
+                observed_at=observed_at,
+                source="created",
+                complete=False,
+            )
+        except Exception as error:  # noqa: BLE001 - report persistence is best effort
+            self._report_store_failure(error)
+            return
+        mount_id = opened.get(identity.index)
+        if mount_id is None:
+            return
+        with self._lock:
+            current = self.manager if client_type == "wireless" else self.wired_manager
+            if (
+                self._report_store is store
+                and manager is current
+                and generation == self._report_generation
+            ):
+                self._report_mounts[(client_type, identity.index)] = (mount_id, identity.mac)
+                self._rebind_cached_report_mounts_locked(client_type)
+
+    def _observe_configured_mounts(
+        self,
+        client_type: str,
+        manager: Any,
+        *,
+        observed_at: float | None = None,
+        source: str,
+        complete: bool,
+        allow_last_wireless: bool = False,
+    ) -> dict[int, str]:
+        """Read and reconcile one owned remote inventory without holding the session lock."""
+        with self._lock:
+            store = self._report_store
+            generation = self._report_generation
+            current = self.manager if client_type == "wireless" else self.wired_manager
+            if client_type == "wireless" and current is None and allow_last_wireless:
+                current = self._last_wireless_manager
+            if store is None or manager is None or manager is not current:
+                return {}
+            if observed_at is None:
+                observed_at = float(self._report_clock())
+        reader = getattr(manager, "get_configured_clients", None)
+        if not callable(reader):
+            return {}
+        try:
+            inventory = reader()
+        except Exception as error:  # noqa: BLE001 - keep the last confirmed boundary
+            try:
+                self.log("WARN", "report_inventory_failed", error=error)
+            except Exception:  # noqa: BLE001
+                pass
+            return {}
+        if inventory is None:
+            return {}
+        identities = list(getattr(inventory, "identities", []) or [])
+        inventory_complete = bool(getattr(inventory, "complete", False)) and bool(complete)
+        with self._lock:
+            current = self.manager if client_type == "wireless" else self.wired_manager
+            if (
+                self._report_store is not store
+                or manager is not current
+                or generation != self._report_generation
+            ):
+                return {}
+        try:
+            opened = store.observe_mounts(
+                self.device_id,
+                client_type,
+                identities,
+                observed_at=observed_at,
+                source=source,
+                complete=inventory_complete,
+            )
+        except Exception as error:  # noqa: BLE001 - report persistence is best effort
+            self._report_store_failure(error)
+            return {}
+        if identities and not opened and any(
+            isinstance(identity, ClientIdentity) and identity.is_complete for identity in identities
+        ):
+            # The store rejects stale observations. Do not invalidate newer bindings.
+            return {}
+        with self._lock:
+            current = self.manager if client_type == "wireless" else self.wired_manager
+            if client_type == "wireless" and current is None and allow_last_wireless:
+                current = self._last_wireless_manager
+            if (
+                self._report_store is not store
+                or manager is not current
+                or generation != self._report_generation
+            ):
+                return {}
+            identity_by_index = {
+                identity.index: identity
+                for identity in identities
+                if isinstance(identity, ClientIdentity) and identity.is_complete
+            }
+            if inventory_complete:
+                for key in list(self._report_mounts):
+                    if key[0] == client_type and (
+                        key[1] not in identity_by_index or key[1] not in opened
+                    ):
+                        self._report_mounts.pop(key, None)
+            for index, mount_id in opened.items():
+                identity = identity_by_index.get(index)
+                if identity is not None:
+                    self._report_mounts[(client_type, index)] = (mount_id, identity.mac)
+            for identity in identities:
+                if (
+                    isinstance(identity, ClientIdentity)
+                    and identity.index >= 0
+                    and not identity.is_complete
+                ):
+                    self._report_mounts.pop((client_type, identity.index), None)
+            self._rebind_cached_report_mounts_locked(client_type)
+        return opened
 
     def state_snapshot(self) -> dict:
         with self._lock:
@@ -465,16 +684,42 @@ class DeviceSession:
                 return
             tracked = set(self.all_vif_indices())
             items = [row for row in items if row["index"] in tracked]
+            for row in items:
+                try:
+                    index = int(row.get("index"))
+                except (TypeError, ValueError):
+                    continue
+                binding = self._report_mounts.get(("wireless", index))
+                mac = normalize_mac(row.get("macaddr"))
+                if binding is not None and mac and mac != binding[1]:
+                    self._report_mounts.pop(("wireless", index), None)
             self._vif_statuses = items
-            self.events.publish({"type": "vifs", "items": items, "device_id": self.device_id})
+            self._rebind_cached_report_mounts_locked("wireless")
+            public_items = [self._public_status(row) for row in items]
+            self.events.publish(
+                {"type": "vifs", "items": public_items, "device_id": self.device_id}
+            )
 
     def publish_wired_statuses(self, statuses: list) -> None:
         items = [_dc(s) for s in statuses]
-        self._wired_statuses = items
-        self.events.publish({"type": "wired", "items": items, "device_id": self.device_id})
+        with self._lock:
+            for row in items:
+                try:
+                    index = int(row.get("index"))
+                except (TypeError, ValueError):
+                    continue
+                binding = self._report_mounts.get(("wired", index))
+                mac = normalize_mac(row.get("macaddr"))
+                if binding is not None and mac and mac != binding[1]:
+                    self._report_mounts.pop(("wired", index), None)
+            self._wired_statuses = items
+            self._rebind_cached_report_mounts_locked("wired")
+            public_items = [self._public_status(row) for row in items]
+        self.events.publish({"type": "wired", "items": public_items, "device_id": self.device_id})
 
     def cached_vif_statuses(self) -> list[dict]:
-        return list(self._vif_statuses)
+        with self._lock:
+            return [self._public_status(row) for row in self._vif_statuses]
 
     def _reconcile_vif_statuses(self) -> None:
         """Re-publish the cached client view against the tracked VIF indices.
@@ -487,10 +732,13 @@ class DeviceSession:
         tracked = set(self.all_vif_indices())
         items = [row for row in self._vif_statuses if row["index"] in tracked]
         self._vif_statuses = items
-        self.events.publish({"type": "vifs", "items": items, "device_id": self.device_id})
+        self._rebind_cached_report_mounts_locked("wireless")
+        public_items = [self._public_status(row) for row in items]
+        self.events.publish({"type": "vifs", "items": public_items, "device_id": self.device_id})
 
     def cached_wired_statuses(self) -> list[dict]:
-        return list(self._wired_statuses)
+        with self._lock:
+            return [self._public_status(row) for row in self._wired_statuses]
 
     # ------------------------------------------------------------------
     # Connect / disconnect (ports ConnectWorker + _on_connected/_on_disconnect)
@@ -601,6 +849,9 @@ class DeviceSession:
                 return
             self.manager = manager
             self._last_wireless_manager = manager
+            self._report_generation += 1
+            self._report_mounts.clear()
+            self._rebind_cached_report_mounts_locked()
             attached = True
             self._policy_binding_snapshot = None
             self._ever_connected = True
@@ -644,6 +895,13 @@ class DeviceSession:
                 return
             self.vif_indices = existing
             self.next_vif_index = next_vif_index
+        self._observe_configured_mounts(
+            "wireless",
+            manager,
+            source="discovered",
+            observed_at=float(self._report_clock()),
+            complete=True,
+        )
 
         # Virtual wired clients: discover residuals and self-heal the wan
         # suppression only when no residual wcl_* clients remain.
@@ -678,6 +936,13 @@ class DeviceSession:
                     return
                 self.wired_manager = wired_manager
                 self.publish_wired_statuses([])
+        self._observe_configured_mounts(
+            "wired",
+            wired_manager,
+            source="discovered",
+            observed_at=float(self._report_clock()),
+            complete=True,
+        )
 
         # Independent sessions per client type (spec §5.1): separate /tmp
         # state and PID files, queues and concurrency caps — never shared.
@@ -721,6 +986,8 @@ class DeviceSession:
         # must not wait behind (or be cleared by) the old workers' teardown.
         with self._lock:
             self._disconnect_generation += 1
+            self._report_generation += 1
+            self._report_mounts.clear()
             simulations = self.simulations
             self.simulations = {}
             poller = self._poller
@@ -734,6 +1001,7 @@ class DeviceSession:
             self.next_vif_index = 0
             self._vif_statuses = []
             self._wired_statuses = []
+            self._rebind_cached_report_mounts_locked()
             self._policy_binding_snapshot = None
             self.events.publish({"type": "vifs", "items": [], "device_id": self.device_id})
             self.events.publish({"type": "wired", "items": [], "device_id": self.device_id})
@@ -886,19 +1154,31 @@ class DeviceSession:
         self._restart_polling()
         self.publish_state()
         created: list[int] = []
+        batch_failed = True
+        with self._lock:
+            report_generation = self._report_generation
 
         def cancelled() -> bool:
             return job.cancelled or self._shutdown_done or manager is not self.manager
+
+        def on_created(identity: ClientIdentity) -> None:
+            self._record_created_mount("wireless", manager, report_generation, identity)
 
         try:
             with self._vif_create_lock, self._policy_route_lock:
                 if cancelled():
                     raise JobCancelledError()
                 created = ops.run_create_vifs(
-                    manager, configs, self.log, self._on_vif_result, cancelled=cancelled
+                    manager,
+                    configs,
+                    self.log,
+                    self._on_vif_result,
+                    cancelled=cancelled,
+                    on_created=on_created,
                 )
                 if cancelled():
                     raise JobCancelledError()
+            batch_failed = len(created) != count
             if len(created) != count:
                 self.log("ERROR", "batch_create_incomplete", created=len(created), count=count)
                 raise SessionError(
@@ -916,6 +1196,13 @@ class DeviceSession:
                         del self.vif_indices[radio_name]
                 self.vif_op_in_progress = False
             if still_connected and not self._shutdown_done:
+                self._observe_configured_mounts(
+                    "wireless",
+                    manager,
+                    source="discovered",
+                    observed_at=float(self._report_clock()),
+                    complete=not batch_failed,
+                )
                 self._restart_polling()
                 if uncreated:
                     self._reconcile_vif_statuses()
@@ -954,6 +1241,7 @@ class DeviceSession:
         # wireless simulation (spec §5.6); a wired run keeps going.
         self._stop_simulation("wireless")
         self.log("INFO", "deleting_vifs", indices=", ".join(str(i) for i in indices))
+        self._invalidate_report_mounts("wireless", indices)
         self.publish_state()
         try:
             ops.run_delete_vifs(manager, indices, self.log)
@@ -965,9 +1253,19 @@ class DeviceSession:
                         break
         finally:
             self.vif_op_in_progress = False
-            self._restart_polling()
-            self._reconcile_vif_statuses()
-            self.publish_state()
+            with self._lock:
+                still_connected = self.manager is manager
+            if still_connected:
+                self._observe_configured_mounts(
+                    "wireless",
+                    manager,
+                    source="deleted",
+                    observed_at=float(self._report_clock()),
+                    complete=True,
+                )
+                self._restart_polling()
+                self._reconcile_vif_statuses()
+                self.publish_state()
         return {"deleted": indices}
 
     def delete_all_vifs(self) -> Job:
@@ -988,6 +1286,7 @@ class DeviceSession:
             self.vif_op_in_progress = True
         self._stop_simulation("wireless")
         self.log("INFO", "deleting_all_vifs")
+        self._invalidate_report_mounts("wireless")
         self.publish_state()
         try:
             manager.cleanup_all_vifs()
@@ -996,9 +1295,19 @@ class DeviceSession:
             self.log("INFO", "all_vifs_deleted")
         finally:
             self.vif_op_in_progress = False
-            self._restart_polling()
-            self._reconcile_vif_statuses()
-            self.publish_state()
+            with self._lock:
+                still_connected = self.manager is manager
+            if still_connected:
+                self._observe_configured_mounts(
+                    "wireless",
+                    manager,
+                    source="deleted",
+                    observed_at=float(self._report_clock()),
+                    complete=True,
+                )
+                self._restart_polling()
+                self._reconcile_vif_statuses()
+                self.publish_state()
         return {"deleted": "all"}
 
     def reconnect_vifs(self, indices: list[int]) -> Job:
@@ -1037,7 +1346,8 @@ class DeviceSession:
 
     def refresh_clients(self) -> dict:
         """Port of _on_refresh_clients (re-discover VIFs from the device)."""
-        if not self.manager:
+        manager = self.manager
+        if not manager:
             raise SessionError(self.tr("not_connected"))
         if self.vif_op_in_progress:
             self.log("WARN", "vif_op_in_progress")
@@ -1045,7 +1355,13 @@ class DeviceSession:
         if self._lan_ip_active:
             self.log("WARN", "lan_change_busy_op")
             raise SessionError(self.tr("lan_change_busy_op"))
-        existing = self.manager.discover_existing_vifs()
+        with self._lock:
+            report_generation = self._report_generation
+            observed_at = float(self._report_clock())
+        existing = manager.discover_existing_vifs()
+        with self._lock:
+            if manager is not self.manager or report_generation != self._report_generation:
+                raise SessionError(self.tr("not_connected"))
         self.vif_indices = existing
         if existing:
             self.next_vif_index = max(idx for indices in existing.values() for idx in indices) + 1
@@ -1054,6 +1370,13 @@ class DeviceSession:
         self._restart_polling()
         total = sum(len(v) for v in existing.values())
         self.log("INFO", "clients_refreshed", count=total)
+        self._observe_configured_mounts(
+            "wireless",
+            manager,
+            source="absence_seen",
+            observed_at=observed_at,
+            complete=True,
+        )
         self.publish_state()
         return {"vif_indices": {k: list(v) for k, v in existing.items()}}
 
@@ -1087,16 +1410,37 @@ class DeviceSession:
             vlan_id = parsed
         with self._lock:
             self.wired_op_in_progress = True
+            wired_manager = self.wired_manager
+            report_generation = self._report_generation
+        if wired_manager is None:
+            raise SessionError(self.tr("not_connected"))
         # Creating wired clients reloads wired networking: stop only the
         # wired simulation (spec §5.6); a wireless run keeps going.
         self._stop_simulation("wired")
         self.publish_state()
+        created_identities: list[ClientIdentity] = []
+        batch_failed = True
+
+        def on_created(identity: ClientIdentity) -> None:
+            created_identities.append(identity)
+            self._record_created_mount("wired", wired_manager, report_generation, identity)
+
         try:
-            ok, total = ops.run_create_wired(self.wired_manager, count, vlan_id, self.log)
+            ok, total = ops.run_create_wired(
+                wired_manager, count, vlan_id, self.log, on_created=on_created
+            )
+            batch_failed = len(created_identities) != count
             self.log("INFO", "wired_created_done", ok=ok, total=total)
         finally:
             self.wired_op_in_progress = False
             self.publish_state()
+            self._observe_configured_mounts(
+                "wired",
+                wired_manager,
+                source="discovered",
+                observed_at=float(self._report_clock()),
+                complete=not batch_failed,
+            )
         # Recovery condition: restore wan suppression when the batch left no
         # residual wcl_* clients behind.
         try:
@@ -1123,13 +1467,24 @@ class DeviceSession:
             raise SessionError(self.tr("lan_change_busy_op"))
         with self._lock:
             self.wired_op_in_progress = True
+            wired_manager = self.wired_manager
+        if wired_manager is None:
+            raise SessionError(self.tr("not_connected"))
         self._stop_simulation("wired")
+        self._invalidate_report_mounts("wired", indices)
         self.publish_state()
         try:
-            ops.run_delete_wired(self.wired_manager, indices, self.log)
+            ops.run_delete_wired(wired_manager, indices, self.log)
         finally:
             self.wired_op_in_progress = False
             self.publish_state()
+            self._observe_configured_mounts(
+                "wired",
+                wired_manager,
+                source="deleted",
+                observed_at=float(self._report_clock()),
+                complete=True,
+            )
         try:
             if self.wired_manager is not None and not self.wired_manager.discover_existing():
                 self.wired_manager.restore_wan_if_ours()
@@ -1166,14 +1521,23 @@ class DeviceSession:
 
     def _refresh_wired_locked(self) -> dict:
         assert self.wired_manager is not None
+        wired_manager = self.wired_manager
+        observed_at = float(self._report_clock())
         try:
-            existing = self.wired_manager.discover_existing()
-            statuses = self.wired_manager.get_client_statuses()
+            existing = wired_manager.discover_existing()
+            statuses = wired_manager.get_client_statuses()
         except Exception:  # noqa: BLE001 - degrade to keeping the current view
             self.log("WARN", "wired_probe_failed")
             return {"items": list(self._wired_statuses)}
         self.publish_wired_statuses(statuses)
         self.log("INFO", "wired_refreshed", count=len(existing))
+        self._observe_configured_mounts(
+            "wired",
+            wired_manager,
+            source="absence_seen",
+            observed_at=observed_at,
+            complete=True,
+        )
         return {"items": [_dc(s) for s in statuses]}
 
     # ------------------------------------------------------------------
@@ -1591,6 +1955,7 @@ class DeviceSession:
             wired_manager = self.wired_manager
             vif_indices = {k: list(v) for k, v in self.vif_indices.items()}
             wireless_cleanup = manager or (self._last_wireless_manager if not for_removal else None)
+            cleanup_observed_at = float(self._report_clock())
         lan_change_in_flight = self._lan_ip_active
         if lan_change_in_flight and self._lan_ip_job is not None:
             self._lan_ip_job.cancel()
@@ -1630,6 +1995,14 @@ class DeviceSession:
                 try:
                     with self._policy_route_lock:
                         wireless_cleanup.cleanup_all_vifs()
+                    self._observe_configured_mounts(
+                        "wireless",
+                        wireless_cleanup,
+                        source="cleanup",
+                        observed_at=cleanup_observed_at,
+                        complete=True,
+                        allow_last_wireless=not for_removal,
+                    )
                 except Exception as e:  # noqa: BLE001 - exit swallows, removal reports
                     if for_removal:
                         raise SessionError(self.tr("cleanup_failed", error=e)) from e
@@ -1637,6 +2010,13 @@ class DeviceSession:
             if wired_manager is not None:
                 try:
                     wired_manager.cleanup_all()
+                    self._observe_configured_mounts(
+                        "wired",
+                        wired_manager,
+                        source="cleanup",
+                        observed_at=cleanup_observed_at,
+                        complete=True,
+                    )
                 except Exception as e:  # noqa: BLE001 - exit swallows, removal reports
                     if for_removal:
                         raise SessionError(self.tr("cleanup_failed", error=e)) from e

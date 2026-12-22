@@ -83,6 +83,7 @@ class FakeSession:
         self.ever_connected = False
         self.disconnect_calls = 0
         self.shutdown_called = False
+        self.report_store = None
 
     def connect(self, host: str, username: str, password: str) -> Job:
         self.connect_calls += 1
@@ -126,6 +127,9 @@ class FakeSession:
 
     def set_language(self, lang: str) -> None:
         self.language = lang
+
+    def set_report_store(self, store) -> None:
+        self.report_store = store
 
 
 class World:
@@ -2219,3 +2223,18 @@ def test_fanout_error_entries_include_session_error_code(world):
     assert per_device[world.b]["state"] == "error"
     assert per_device[world.b]["code"] == "busy"
     assert "device is busy" in per_device[world.b]["error"]
+
+
+def test_monitor_store_is_installed_on_existing_and_later_sessions(world, tmp_path):
+    from bpi_vif_manager.webapp.monitor import MonitorSampler, MonitorStore
+
+    store = MonitorStore(tmp_path / "monitor.sqlite")
+    sampler = MonitorSampler(world.fleet, store)
+    try:
+        existing = world.fake_a
+        world.fleet.attach_monitor(store, sampler)
+        assert existing.report_store is store
+        later = world.fleet.session(world.b)
+        assert later.report_store is store
+    finally:
+        store.close()

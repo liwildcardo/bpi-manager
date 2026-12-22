@@ -1247,7 +1247,10 @@ class MonitorSampler(threading.Thread):
         self.store.insert(rows)
         events = getattr(self.fleet, "events", None)
         if events is not None:
-            events.publish({"type": "monitor", "device_id": device_id, "rows": rows})
+            public_rows = [
+                {key: value for key, value in row.items() if key in SAMPLE_COLUMNS} for row in rows
+            ]
+            events.publish({"type": "monitor", "device_id": device_id, "rows": public_rows})
 
     # ------------------------------------------------------------------
     # One sampling round
@@ -1382,14 +1385,34 @@ class MonitorSampler(threading.Thread):
         host = str(getattr(session, "host", "") or record_host)
         username = str(getattr(session, "username", "") or "")
 
-        try:
-            vif_statuses = list(session.cached_vif_statuses() or [])
-        except Exception:  # noqa: BLE001
-            vif_statuses = []
-        try:
-            wired_statuses = list(session.cached_wired_statuses() or [])
-        except Exception:  # noqa: BLE001
-            wired_statuses = []
+        report_observed_at: float | None = None
+        report_snapshot = getattr(session, "report_sample_snapshot", None)
+        if callable(report_snapshot):
+            try:
+                snapshot = report_snapshot()
+                vif_statuses = list(snapshot[0] or [])
+                wired_statuses = list(snapshot[1] or [])
+            except Exception:  # noqa: BLE001 - keep sampling with unassigned identities
+                try:
+                    vif_statuses = list(session.cached_vif_statuses() or [])
+                except Exception:  # noqa: BLE001
+                    vif_statuses = []
+                try:
+                    wired_statuses = list(session.cached_wired_statuses() or [])
+                except Exception:  # noqa: BLE001
+                    wired_statuses = []
+                for status in vif_statuses + wired_statuses:
+                    status["report_mount_id"] = None
+            report_observed_at = time.time()
+        else:
+            try:
+                vif_statuses = list(session.cached_vif_statuses() or [])
+            except Exception:  # noqa: BLE001
+                vif_statuses = []
+            try:
+                wired_statuses = list(session.cached_wired_statuses() or [])
+            except Exception:  # noqa: BLE001
+                wired_statuses = []
         if not vif_statuses and not wired_statuses:
             return []  # nothing to record: skip every ubus/SSH metadata call
         targets = self.targets
@@ -1441,6 +1464,9 @@ class MonitorSampler(threading.Thread):
                     "status": status,
                 }
             )
+            if report_observed_at is not None:
+                entries[-1]["report_mount_id"] = status.get("report_mount_id") or None
+                entries[-1]["report_observed_at"] = report_observed_at
         for status in wired_statuses:
             index = _as_int(status.get("index"))
             entries.append(
@@ -1486,6 +1512,17 @@ class MonitorSampler(threading.Thread):
             raw_probe = probe.get(iface) if iface else None
             data = raw_probe if isinstance(raw_probe, dict) else {}
             wireless = client_type == "wireless"
+            mount_id = entry.get("report_mount_id")
+            if report_observed_at is not None and mount_id is not None:
+                checker = getattr(session, "is_report_mount_current", None)
+                try:
+                    mount_current = bool(
+                        checker and checker(client_type, entry["index"], mount_id)
+                    )
+                except Exception:  # noqa: BLE001 - a failed ownership check cannot assign a mount
+                    mount_current = False
+                if not mount_current:
+                    mount_id = None
             row: dict = {
                 "ts": ts,
                 "device_id": str(getattr(session, "device_id", "") or device_id),
@@ -1517,6 +1554,9 @@ class MonitorSampler(threading.Thread):
                 "rx_bytes": data.get("rx_bytes"),
                 "tx_bytes": data.get("tx_bytes"),
             }
+            if report_observed_at is not None:
+                row["report_mount_id"] = mount_id
+                row["report_observed_at"] = report_observed_at
             self._fill_rates(row, entry, ts)
             rows.append(row)
         return rows

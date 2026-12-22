@@ -663,6 +663,32 @@ export function apiFleetExport(payload: FleetExportPayload): Promise<JobInfo> {
   return runJob(() => post<JobRef>('/api/fleet/export', payload));
 }
 
+export type MonitorReportClientType = 'all' | 'wired' | 'wireless';
+
+export interface MonitorReportPayload {
+  client_type: MonitorReportClientType;
+  from?: number;
+  to?: number;
+}
+
+export interface MonitorReportResult {
+  path: string;
+  mounts: number;
+  raw_samples: number;
+  rollup_rows: number;
+  attempts: number;
+  report_from: number;
+  report_to: number;
+}
+
+/** Generate one lifetime monitoring Markdown report for the accepted scope. */
+export function apiMonitorReport(
+  payload: MonitorReportPayload,
+  onProgress?: (job: JobInfo) => void
+): Promise<JobInfo> {
+  return runJob(() => post<JobRef>('/api/fleet/monitor-report', payload), onProgress);
+}
+
 // ────────────────────────────── Monitor ──
 
 /** One monitor sample row, mirroring backend `SAMPLE_COLUMNS` (monitor.py). */

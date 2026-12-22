@@ -1,30 +1,28 @@
 /**
- * Logs & Export page (Task 13) — scope-aware CSV export.
+ * Monitoring Report page (internal `logs` key) — scope-aware Markdown reports.
  *
- * One export covers the whole current scope (the backend snapshots the scope
- * when the request is accepted) and one time range:
- *   - 采样明细（含客户端汇总） → `kind:'samples'`: a detail CSV plus a sibling
- *     client-summary CSV (`summary_path`); optional wired/wireless filter;
- *   - 事件流水 → `kind:'events'`: one log-event CSV (`summary_path: null`);
- *     the client filter is ignored by the backend (still sent, per contract).
- *
- * `apiFleetExport` starts the job and resolves with the finished `JobInfo`;
- * the finished files live in `job.result = {path, rows, summary_path}`. The
- * last successful outcome stays on screen (and survives a failed re-run) with
- * copy buttons for both paths; the live log tape stays in `FleetLogPanel`.
+ * The backend snapshots scope, display names and the effective range when it
+ * accepts the request. The last successful report stays visible when a later
+ * attempt fails, and the live diagnostic tape remains in FleetLogPanel.
  */
 
 import { useEffect, useRef, useState } from 'react';
 import { Button, Input, Radio } from 'antd';
 import { CheckOutlined, CopyOutlined } from '@ant-design/icons';
 import {
-  apiFleetExport,
-  type FleetExportClientType,
-  type FleetExportKind,
-  type FleetExportPayload,
-  type FleetExportResult,
+  apiMonitorReport,
   type JobInfo,
+  type MonitorReportClientType,
+  type MonitorReportPayload,
+  type MonitorReportResult,
 } from '../fleet-api';
+import {
+  formatDateTime,
+  hasReportData,
+  initialCustomRange,
+  parseLocalInput,
+  readMonitorReportResult,
+} from '../monitor-report';
 import { useFleet } from '../fleet-context';
 import { runErrorText } from '../fleet-run';
 import { useI18n } from '../i18n';
@@ -37,66 +35,13 @@ export interface LogsTabProps {
 }
 
 type CopyStatus = 'idle' | 'copied' | 'failed';
+type RangeMode = 'lifetime' | 'custom';
 
-interface ExportOutcome {
-  payload: FleetExportPayload;
-  result: FleetExportResult;
-  /** Devices in scope when the export request was accepted. */
+interface ReportOutcome {
+  payload: MonitorReportPayload;
+  result: MonitorReportResult;
   devices: number;
-  /** Local epoch milliseconds when the job settled. */
   finishedAt: number;
-}
-
-const RANGE_MINUTES = 30;
-
-function pad2(value: number): string {
-  return String(value).padStart(2, '0');
-}
-
-/** Epoch ms → value for `<input type="datetime-local">` (local time, seconds precision). */
-function toLocalInput(epochMs: number): string {
-  const d = new Date(epochMs);
-  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}T${pad2(
-    d.getHours()
-  )}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`;
-}
-
-/** `<input type="datetime-local">` value → epoch seconds, or null when invalid. */
-function parseLocalInput(value: string): number | null {
-  if (!value) return null;
-  const ms = new Date(value).getTime();
-  if (!Number.isFinite(ms)) return null;
-  return Math.floor(ms / 1000);
-}
-
-/** Epoch seconds → `YYYY-MM-DD HH:mm:ss` in local time. */
-function formatDateTime(epochSeconds: number): string {
-  const d = new Date(epochSeconds * 1000);
-  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(
-    d.getHours()
-  )}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`;
-}
-
-/** Default range: the last 30 minutes, in local time. */
-function initialRange(): { from: string; to: string } {
-  const now = Date.now();
-  return { from: toLocalInput(now - RANGE_MINUTES * 60 * 1000), to: toLocalInput(now) };
-}
-
-/** Read `job.result` (`{path, rows, summary_path}`) or fail with a readable message. */
-function readExportResult(job: JobInfo, invalidMessage: string): FleetExportResult {
-  const raw = job.result;
-  if (!raw || typeof raw !== 'object') throw new Error(invalidMessage);
-  const value = raw as Partial<FleetExportResult>;
-  if (typeof value.path !== 'string' || value.path.trim() === '') {
-    throw new Error(invalidMessage);
-  }
-  const rows = typeof value.rows === 'number' && Number.isFinite(value.rows) ? value.rows : 0;
-  const summary =
-    typeof value.summary_path === 'string' && value.summary_path.trim() !== ''
-      ? value.summary_path
-      : null;
-  return { path: value.path, rows, summary_path: summary };
 }
 
 /** Clipboard write with an execCommand fallback for non-secure origins. */
@@ -126,7 +71,7 @@ async function copyToClipboard(text: string): Promise<boolean> {
   }
 }
 
-/** Copy-to-clipboard button with inline "Copied" / "Copy failed" feedback. */
+/** Copy-to-clipboard button with inline feedback. */
 function CopyButton({ text, copyKey }: { text: string; copyKey: string }): JSX.Element {
   const { t } = useI18n();
   const [status, setStatus] = useState<CopyStatus>('idle');
@@ -150,11 +95,7 @@ function CopyButton({ text, copyKey }: { text: string; copyKey: string }): JSX.E
   };
 
   const label =
-    status === 'copied'
-      ? t('logs_copied')
-      : status === 'failed'
-        ? t('logs_copy_failed')
-        : t('logs_copy');
+    status === 'copied' ? t('logs_copied') : status === 'failed' ? t('logs_copy_failed') : t('logs_copy');
   const className =
     status === 'copied'
       ? 'logs__copy logs__copy--ok'
@@ -181,86 +122,62 @@ export default function LogsTab({ onNavigate }: LogsTabProps): JSX.Element {
   const { t } = useI18n();
   const { fleet, scoped, toggle, loading, error: loadError, refresh } = useFleet();
 
-  const [kind, setKind] = useState<FleetExportKind>('samples');
-  const [clientType, setClientType] = useState<FleetExportClientType>('all');
-  const [range, setRange] = useState<{ from: string; to: string }>(initialRange);
-  // True once the user edited either end of the range. While untouched the
-  // default stays "the last 30 minutes": it is refreshed on a timer and again
-  // right before export, so a stale mount-time `to` is never sent.
-  const [rangeTouched, setRangeTouched] = useState(false);
+  const [rangeMode, setRangeMode] = useState<RangeMode>('lifetime');
+  const [clientType, setClientType] = useState<MonitorReportClientType>('all');
+  const [range, setRange] = useState(() => initialCustomRange(Date.now()));
   const [busy, setBusy] = useState(false);
+  const [jobState, setJobState] = useState<JobInfo['state'] | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [outcome, setOutcome] = useState<ExportOutcome | null>(null);
+  const [outcome, setOutcome] = useState<ReportOutcome | null>(null);
 
-  // Any form edit invalidates the previous export error (it described the old
-  // inputs).
   useEffect(() => {
     setError(null);
-  }, [kind, clientType, range.from, range.to]);
-
-  // Keep the untouched default range honest while the page stays open.
-  useEffect(() => {
-    if (rangeTouched) return undefined;
-    const timer = setInterval(() => setRange(initialRange()), 30_000);
-    return () => clearInterval(timer);
-  }, [rangeTouched]);
+  }, [rangeMode, clientType, range.from, range.to]);
 
   const fromEpoch = parseLocalInput(range.from);
   const toEpoch = parseLocalInput(range.to);
   let rangeError: string | null = null;
-  if (fromEpoch === null || toEpoch === null) rangeError = t('logs_range_invalid');
-  else if (fromEpoch > toEpoch) rangeError = t('logs_range_order');
+  if (rangeMode === 'custom') {
+    if (fromEpoch === null || toEpoch === null) rangeError = t('logs_range_invalid');
+    else if (fromEpoch >= toEpoch) rangeError = t('logs_range_order');
+  }
 
   const hasDevices = fleet.devices.length > 0;
   const emptyScope = scoped.length === 0;
-
-  const kindLabel = (value: FleetExportKind): string =>
-    value === 'samples' ? t('logs_kind_samples') : t('logs_kind_events');
-  const clientLabel = (value: FleetExportClientType): string =>
+  const rangeModeLabel = (value: RangeMode): string =>
+    value === 'lifetime' ? t('logs_range_lifetime') : t('logs_range_custom');
+  const clientLabel = (value: MonitorReportClientType): string =>
     value === 'all'
       ? t('logs_client_all')
       : value === 'wired'
         ? t('logs_client_wired')
         : t('logs_client_wireless');
 
-  const onExport = async () => {
-    if (busy || emptyScope || rangeError !== null || fromEpoch === null || toEpoch === null) {
-      return;
+  const applyPreset = (minutes: number) => {
+    setRange(initialCustomRange(Date.now(), minutes));
+  };
+
+  const onGenerate = async () => {
+    if (busy || emptyScope || rangeError !== null) return;
+    const payload: MonitorReportPayload = { client_type: clientType };
+    if (rangeMode === 'custom') {
+      if (fromEpoch === null || toEpoch === null) return;
+      payload.from = fromEpoch;
+      payload.to = toEpoch;
     }
-    // The user never touched the range: export the last 30 minutes as of now
-    // (not as of when the page mounted) and show that range in the inputs.
-    let exportFrom = fromEpoch;
-    let exportTo = toEpoch;
-    if (!rangeTouched) {
-      const fresh = initialRange();
-      const freshFrom = parseLocalInput(fresh.from);
-      const freshTo = parseLocalInput(fresh.to);
-      if (freshFrom === null || freshTo === null) return;
-      setRange(fresh);
-      exportFrom = freshFrom;
-      exportTo = freshTo;
-    }
-    const payload: FleetExportPayload = {
-      kind,
-      from: exportFrom,
-      to: exportTo,
-      // Event exports ignore the filter, but the payload always carries it.
-      client_type: clientType,
-    };
-    // The backend snapshots the scope when it accepts the request, so record
-    // the count now rather than reading a possibly changed scope afterwards.
     const devices = scoped.length;
     setBusy(true);
+    setJobState('queued');
     setError(null);
     try {
-      const job = await apiFleetExport(payload);
-      const result = readExportResult(job, t('logs_result_invalid'));
+      const job = await apiMonitorReport(payload, (progress) => setJobState(progress.state));
+      const result = readMonitorReportResult(job, t('logs_result_invalid'));
       setOutcome({ payload, result, devices, finishedAt: Date.now() });
     } catch (e: unknown) {
-      // Keep the last successful outcome on screen; show the failure near the form.
       setError(runErrorText(e));
     } finally {
       setBusy(false);
+      setJobState(null);
     }
   };
 
@@ -306,16 +223,16 @@ export default function LogsTab({ onNavigate }: LogsTabProps): JSX.Element {
             {emptyScope ? (
               <div className="logs__scope-empty" data-logs-scope-empty="1">
                 <div className="clients__chips">
-                  {fleet.devices.map((d) => (
+                  {fleet.devices.map((device) => (
                     <button
-                      key={d.id}
+                      key={device.id}
                       type="button"
                       className="clients__chip"
-                      data-add-channel={d.id}
-                      onClick={() => toggle(d.id)}
+                      data-add-channel={device.id}
+                      onClick={() => toggle(device.id)}
                       title={t('scope_add')}
                     >
-                      <DeviceTag deviceId={d.id} />
+                      <DeviceTag deviceId={device.id} />
                       <span className="clients__chip-act">{t('scope_add')}</span>
                     </button>
                   ))}
@@ -324,19 +241,19 @@ export default function LogsTab({ onNavigate }: LogsTabProps): JSX.Element {
             ) : null}
 
             <div className="logs__grid">
-              <div className="logs__field" data-logs-field="kind">
-                <span className="logs__label">{t('logs_kind_label')}</span>
+              <div className="logs__field" data-logs-field="range-mode">
+                <span className="logs__label">{t('logs_range_mode_label')}</span>
                 <Radio.Group
                   className="logs__seg"
-                  value={kind}
-                  onChange={(event) => setKind(event.target.value as FleetExportKind)}
+                  value={rangeMode}
+                  onChange={(event) => setRangeMode(event.target.value as RangeMode)}
                   disabled={busy}
                   optionType="button"
                   buttonStyle="solid"
-                  aria-label={t('logs_kind_label')}
+                  aria-label={t('logs_range_mode_label')}
                 >
-                  <Radio.Button value="samples">{t('logs_kind_samples')}</Radio.Button>
-                  <Radio.Button value="events">{t('logs_kind_events')}</Radio.Button>
+                  <Radio.Button value="lifetime">{t('logs_range_lifetime')}</Radio.Button>
+                  <Radio.Button value="custom">{t('logs_range_custom')}</Radio.Button>
                 </Radio.Group>
               </div>
               <div className="logs__field" data-logs-field="client">
@@ -344,9 +261,7 @@ export default function LogsTab({ onNavigate }: LogsTabProps): JSX.Element {
                 <Radio.Group
                   className="logs__seg"
                   value={clientType}
-                  onChange={(event) =>
-                    setClientType(event.target.value as FleetExportClientType)
-                  }
+                  onChange={(event) => setClientType(event.target.value as MonitorReportClientType)}
                   disabled={busy}
                   optionType="button"
                   buttonStyle="solid"
@@ -359,49 +274,61 @@ export default function LogsTab({ onNavigate }: LogsTabProps): JSX.Element {
               </div>
             </div>
 
-            <p className="logs__kind-hint" data-logs-kind-hint={kind}>
-              {kind === 'samples'
-                ? t('logs_kind_samples_hint')
-                : `${t('logs_kind_events_hint')} ${t('logs_events_client_hint')}`}
+            <p className="logs__kind-hint" data-logs-kind-hint={rangeMode}>
+              {rangeMode === 'lifetime' ? t('logs_lifetime_hint') : t('logs_custom_hint')}
             </p>
 
-            <div className="logs__grid logs__grid--range" data-logs-field="range">
-              <label className="logs__field logs__field--range">
-                <span className="logs__label">{t('logs_from_label')}</span>
-                <Input
-                  className="logs__date"
-                  type="datetime-local"
-                  step={1}
-                  value={range.from}
-                  onChange={(event) => {
-                    setRangeTouched(true);
-                    setRange((prev) => ({ ...prev, from: event.target.value }));
-                  }}
-                  disabled={busy}
-                  status={rangeError ? 'error' : undefined}
-                  data-logs-from="1"
-                  aria-label={t('logs_from_label')}
-                />
-              </label>
-              <label className="logs__field logs__field--range">
-                <span className="logs__label">{t('logs_to_label')}</span>
-                <Input
-                  className="logs__date"
-                  type="datetime-local"
-                  step={1}
-                  value={range.to}
-                  onChange={(event) => {
-                    setRangeTouched(true);
-                    setRange((prev) => ({ ...prev, to: event.target.value }));
-                  }}
-                  disabled={busy}
-                  status={rangeError ? 'error' : undefined}
-                  data-logs-to="1"
-                  aria-label={t('logs_to_label')}
-                />
-              </label>
-            </div>
-            <p className="logs__range-hint">{t('logs_range_hint')}</p>
+            {rangeMode === 'custom' ? (
+              <>
+                <div className="logs__grid logs__grid--range" data-logs-field="range">
+                  <label className="logs__field logs__field--range">
+                    <span className="logs__label">{t('logs_from_label')}</span>
+                    <Input
+                      className="logs__date"
+                      type="datetime-local"
+                      step={1}
+                      value={range.from}
+                      onChange={(event) => setRange((prev) => ({ ...prev, from: event.target.value }))}
+                      disabled={busy}
+                      status={rangeError ? 'error' : undefined}
+                      data-logs-from="1"
+                      aria-label={t('logs_from_label')}
+                    />
+                  </label>
+                  <label className="logs__field logs__field--range">
+                    <span className="logs__label">{t('logs_to_label')}</span>
+                    <Input
+                      className="logs__date"
+                      type="datetime-local"
+                      step={1}
+                      value={range.to}
+                      onChange={(event) => setRange((prev) => ({ ...prev, to: event.target.value }))}
+                      disabled={busy}
+                      status={rangeError ? 'error' : undefined}
+                      data-logs-to="1"
+                      aria-label={t('logs_to_label')}
+                    />
+                  </label>
+                </div>
+                <div className="logs__presets" aria-label={t('logs_presets_label')}>
+                  <Button size="small" disabled={busy} onClick={() => applyPreset(30)}>
+                    {t('logs_preset_30m')}
+                  </Button>
+                  <Button size="small" disabled={busy} onClick={() => applyPreset(60)}>
+                    {t('logs_preset_1h')}
+                  </Button>
+                  <Button size="small" disabled={busy} onClick={() => applyPreset(24 * 60)}>
+                    {t('logs_preset_24h')}
+                  </Button>
+                  <Button size="small" disabled={busy} onClick={() => applyPreset(7 * 24 * 60)}>
+                    {t('logs_preset_7d')}
+                  </Button>
+                </div>
+              </>
+            ) : null}
+            <p className="logs__range-hint">
+              {rangeMode === 'lifetime' ? t('logs_lifetime_detail') : t('logs_range_hint')}
+            </p>
 
             {error ? (
               <div className="logs__error" role="alert" data-logs-error="1">
@@ -414,7 +341,7 @@ export default function LogsTab({ onNavigate }: LogsTabProps): JSX.Element {
                 type="primary"
                 loading={busy}
                 disabled={busy || emptyScope || rangeError !== null}
-                onClick={() => void onExport()}
+                onClick={() => void onGenerate()}
                 data-action="logs-export"
                 data-logs-submit="1"
               >
@@ -431,7 +358,9 @@ export default function LogsTab({ onNavigate }: LogsTabProps): JSX.Element {
                 {rangeError
                   ? rangeError
                   : busy
-                    ? t('logs_export_wait')
+                    ? jobState === 'queued'
+                      ? t('logs_job_queued')
+                      : t('logs_export_wait')
                     : emptyScope
                       ? t('logs_scope_empty_hint')
                       : t('logs_action_hint')}
@@ -456,37 +385,55 @@ export default function LogsTab({ onNavigate }: LogsTabProps): JSX.Element {
             <div
               className="logs__result"
               data-logs-result="1"
-              data-logs-result-kind={outcome.payload.kind}
+              data-logs-result-kind={outcome.payload.from === undefined ? 'lifetime' : 'custom'}
             >
               <div className="logs__result-about" data-logs-result-meta="1">
-                {outcome.payload.kind === 'samples'
-                  ? t('logs_result_meta', {
-                      kind: kindLabel(outcome.payload.kind),
-                      clients: clientLabel(outcome.payload.client_type),
-                      devices: outcome.devices,
-                      range: `${formatDateTime(outcome.payload.from)} – ${formatDateTime(
-                        outcome.payload.to
-                      )}`,
-                    })
-                  : t('logs_result_meta_events', {
-                      kind: kindLabel(outcome.payload.kind),
-                      devices: outcome.devices,
-                      range: `${formatDateTime(outcome.payload.from)} – ${formatDateTime(
-                        outcome.payload.to
-                      )}`,
-                    })}
+                {t('logs_result_meta', {
+                  mode: rangeModeLabel(outcome.payload.from === undefined ? 'lifetime' : 'custom'),
+                  clients: clientLabel(outcome.payload.client_type),
+                  devices: outcome.devices,
+                  range: `${formatDateTime(outcome.result.report_from)} – ${formatDateTime(
+                    outcome.result.report_to
+                  )}`,
+                })}
               </div>
               <div className="logs__stats">
                 <div className="logs__stat">
-                  <span className="logs__stat-label">{t('logs_result_rows')}</span>
+                  <span className="logs__stat-label">{t('logs_result_mounts')}</span>
+                  <span className="logs__stat-value mono" data-logs-mounts={outcome.result.mounts}>
+                    {outcome.result.mounts}
+                  </span>
+                </div>
+                <div className="logs__stat">
+                  <span className="logs__stat-label">{t('logs_result_raw')}</span>
                   <span
                     className="logs__stat-value mono"
-                    data-logs-rows={outcome.result.rows}
+                    data-logs-rows={outcome.result.raw_samples}
                   >
-                    {outcome.result.rows}
+                    {outcome.result.raw_samples}
+                  </span>
+                </div>
+                <div className="logs__stat">
+                  <span className="logs__stat-label">{t('logs_result_rollups')}</span>
+                  <span
+                    className="logs__stat-value mono"
+                    data-logs-rollups={outcome.result.rollup_rows}
+                  >
+                    {outcome.result.rollup_rows}
+                  </span>
+                </div>
+                <div className="logs__stat">
+                  <span className="logs__stat-label">{t('logs_result_attempts')}</span>
+                  <span className="logs__stat-value mono" data-logs-attempts={outcome.result.attempts}>
+                    {outcome.result.attempts}
                   </span>
                 </div>
               </div>
+              {!hasReportData(outcome.result) ? (
+                <p className="logs__note" data-logs-no-data="1">
+                  {t('logs_result_no_data')}
+                </p>
+              ) : null}
               <div className="logs__file" data-logs-file="path">
                 <span className="logs__file-label">{t('logs_result_file')}</span>
                 <code className="logs__path mono" data-logs-path={outcome.result.path}>
@@ -494,22 +441,6 @@ export default function LogsTab({ onNavigate }: LogsTabProps): JSX.Element {
                 </code>
                 <CopyButton text={outcome.result.path} copyKey="path" />
               </div>
-              {outcome.result.summary_path ? (
-                <div className="logs__file" data-logs-file="summary">
-                  <span className="logs__file-label">{t('logs_result_summary')}</span>
-                  <code
-                    className="logs__path mono"
-                    data-logs-path={outcome.result.summary_path}
-                  >
-                    {outcome.result.summary_path}
-                  </code>
-                  <CopyButton text={outcome.result.summary_path} copyKey="summary" />
-                </div>
-              ) : outcome.payload.kind === 'events' ? (
-                <p className="logs__note" data-logs-no-summary="1">
-                  {t('logs_result_no_summary')}
-                </p>
-              ) : null}
               <p className="logs__note">{t('logs_result_saved_hint')}</p>
             </div>
           ) : (

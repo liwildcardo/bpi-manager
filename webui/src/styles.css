@@ -3919,7 +3919,7 @@ body {
   }
 }
 
-/* ── Logs & export page (Task 13) ── */
+/* ── Monitoring report page (internal key: logs) ── */
 
 .logs__scope-hint {
   margin: 0 0 10px;
@@ -4001,6 +4001,19 @@ body {
   color: var(--dim);
 }
 
+.logs__presets {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 0 0 10px;
+}
+
+.logs__presets .ant-btn {
+  height: 26px;
+  padding: 0 9px;
+  font-size: 11.5px;
+}
+
 .logs__actions {
   display: flex;
   flex-wrap: wrap;
@@ -4067,16 +4080,19 @@ body {
 }
 
 .logs__stats {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: baseline;
-  gap: 8px 24px;
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+  padding: 10px 0;
+  border-top: 1px solid var(--line);
+  border-bottom: 1px solid var(--line);
 }
 
 .logs__stat {
   display: flex;
-  align-items: baseline;
-  gap: 8px;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
 }
 
 .logs__stat-label {
@@ -4089,7 +4105,7 @@ body {
 }
 
 .logs__stat-value {
-  font-size: 22px;
+  font-size: 21px;
   font-weight: 500;
   line-height: 1.2;
   color: var(--text);
@@ -4159,5 +4175,9 @@ body {
 
   .logs__field--range {
     max-width: none;
+  }
+
+  .logs__stats {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }

@@ -14,6 +14,7 @@ import math
 import threading
 import time
 from collections.abc import Iterator
+from dataclasses import asdict
 from pathlib import Path
 from typing import Any, Literal
 
@@ -30,6 +31,7 @@ from bpi_vif_manager.webapp.fleet import (
     DeviceNotFound,
     FleetManager,
 )
+from bpi_vif_manager.webapp.monitor_report import ReportRequest, write_monitor_report
 from bpi_vif_manager.webapp.probes import ProbeTargets
 from bpi_vif_manager.webapp.session import SessionError
 from bpi_vif_manager.webapp.shutdown_guard import ShutdownGuard
@@ -104,6 +106,14 @@ class FleetExportBody(BaseModel):
     from_: float = Field(alias="from")
     to: float
     client_type: str = "all"
+
+
+class FleetMonitorReportBody(BaseModel):
+    """Body of ``POST /api/fleet/monitor-report`` (optional lifetime range)."""
+
+    client_type: str = "all"
+    from_: float | None = Field(default=None, alias="from")
+    to: float | None = None
 
 
 class FleetSimStartBody(BaseModel):
@@ -305,6 +315,50 @@ def _export_events(
             pass
         raise
     return {"path": str(path), "rows": rows_written, "summary_path": None}
+
+
+def _default_monitor_report_range(
+    store: Any,
+    device_ids: list[str],
+    client_type: str,
+    earliest: float,
+    accepted_at: float,
+) -> tuple[float, float] | None:
+    """Return the union of current mounts clipped to the available history."""
+    if not device_ids:
+        return earliest, accepted_at
+    placeholders = ", ".join("?" for _ in device_ids)
+    client_sql = "" if client_type == "all" else ' AND "client_type" = ?'
+    params: list[Any] = list(device_ids)
+    if client_type != "all":
+        params.append(client_type)
+    params.extend((accepted_at, earliest))
+    start: float | None = None
+    end: float | None = None
+    try:
+        with store.report_snapshot() as conn:
+            rows = conn.execute(
+                "SELECT started_at, ended_at FROM client_mounts "
+                f"WHERE device_id IN ({placeholders}){client_sql} "
+                "AND started_at < ? AND (ended_at IS NULL OR ended_at > ?)",
+                params,
+            ).fetchall()
+        for row in rows:
+            started_at = max(float(row["started_at"]), earliest)
+            ended_at = (
+                accepted_at
+                if row["ended_at"] is None
+                else min(float(row["ended_at"]), accepted_at)
+            )
+            if started_at >= ended_at:
+                continue
+            start = started_at if start is None else min(start, started_at)
+            end = ended_at if end is None else max(end, ended_at)
+    except Exception:
+        return None
+    if start is None or end is None:
+        return earliest, accepted_at
+    return start, end
 
 
 def create_app(fleet: FleetManager) -> FastAPI:
@@ -550,6 +604,86 @@ def create_app(fleet: FleetManager) -> FastAPI:
             return {"job_id": job.id}
 
         return guarded(_submit_export)
+
+    @app.post("/api/fleet/monitor-report")
+    def fleet_monitor_report(body: FleetMonitorReportBody) -> JSONResponse:
+        store = fleet.monitor_store
+        if store is None:
+            return _monitor_unavailable()
+        if body.client_type not in ("all", "wired", "wireless"):
+            return err(
+                "client_type must be 'all', 'wired' or 'wireless'",
+                code="invalid_report_request",
+            )
+        if (body.from_ is None) != (body.to is None):
+            return err("from and to must be provided together", code="invalid_report_range")
+        if body.from_ is not None and body.to is not None:
+            if not (math.isfinite(float(body.from_)) and math.isfinite(float(body.to))):
+                return err("from and to must be finite numbers", code="invalid_report_range")
+            if float(body.from_) >= float(body.to):
+                return err("from must be earlier than to", code="invalid_report_range")
+        device_ids = list(fleet.scope())
+        if not device_ids:
+            return err("no devices are in scope", code="empty_report_scope")
+
+        # Everything below is fixed at acceptance, not when the worker starts.
+        accepted_at = time.time()
+        earliest = accepted_at - monitor.ROLLUP_RETENTION_S
+        if body.from_ is None or body.to is None:
+            default_range = _default_monitor_report_range(
+                store, device_ids, body.client_type, earliest, accepted_at
+            )
+            if default_range is None:
+                return _monitor_unavailable()
+            start, end = default_range
+        else:
+            start = max(float(body.from_), earliest)
+            end = min(float(body.to), accepted_at)
+        if not (math.isfinite(start) and math.isfinite(end) and start < end):
+            return err(
+                "the report range has no available intersection",
+                code="invalid_report_range",
+            )
+        device_names: dict[str, str] = {}
+        for device_id in device_ids:
+            try:
+                device_names[device_id] = fleet.get(device_id).name or device_id
+            except DeviceNotFound:
+                device_names[device_id] = device_id
+        try:
+            interval = float(fleet.monitor_config.get("interval_s", DEFAULT_MONITOR_INTERVAL_S))
+        except Exception:
+            interval = DEFAULT_MONITOR_INTERVAL_S
+        if not math.isfinite(interval) or interval <= 0:
+            interval = DEFAULT_MONITOR_INTERVAL_S
+        try:
+            request = ReportRequest(
+                tuple(device_ids),
+                device_names,
+                body.client_type,
+                start,
+                end,
+                accepted_at,
+                interval,
+            )
+        except ValueError as error:
+            return err(str(error), code="invalid_report_range")
+
+        def _submit_report() -> dict:
+            job = fleet.jobs.submit(
+                "monitor_report",
+                lambda current_job: asdict(
+                    write_monitor_report(
+                        store,
+                        request,
+                        Path(exporter.EXPORT_DIR),
+                        cancelled=lambda: current_job.cancelled,
+                    )
+                ),
+            )
+            return {"job_id": job.id}
+
+        return guarded(_submit_report)
 
     # ------------------------------------------------------------------
     # Local filesystem browsing (global)

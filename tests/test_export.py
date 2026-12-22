@@ -12,6 +12,7 @@ import csv
 import io
 import math
 import re
+import sqlite3
 import time
 from datetime import datetime
 from pathlib import Path
@@ -1257,3 +1258,172 @@ def test_export_rollup_start_floors_non_aligned_from_and_tags_bucket_width():
     raw_out = list(_iter_export_rows(raw_store, ["dev-a"], 140.0, 150.0, "all", now=now))
     assert raw_store.calls == [(140.0, 150.0, 5.0)]
     assert raw_out[0]["_bucket_s"] == monitor_module.DEFAULT_BUCKET_S
+
+
+# ---------------------------------------------------------------------------
+# Client monitoring Markdown report API
+# ---------------------------------------------------------------------------
+
+
+def test_monitor_report_uses_accepted_scope_and_range(api, monkeypatch):
+    from bpi_vif_manager.webapp import app as app_module
+    from bpi_vif_manager.webapp.monitor_report import ReportResult
+    from bpi_vif_manager.webapp.report_model import ClientIdentity
+
+    clock = {"now": 2_000_000_000.0}
+    monkeypatch.setattr(app_module.time, "time", lambda: clock["now"])
+    start = clock["now"] - 100.0
+    end = clock["now"]
+    assert api.client.post("/api/fleet/scope", json={"ids": [api.device_a]}).json()["ok"]
+    mount_id = api.monitor_store.observe_mounts(
+        api.device_a,
+        "wireless",
+        [ClientIdentity(0, "02:00:00:00:00:0a", radio="radio0", ssid="lab")],
+        observed_at=start,
+        source="created",
+        complete=False,
+    )[0]
+    api.monitor_store.insert(
+        [
+            _sample(
+                api.device_a,
+                clock["now"] - 30.0,
+                device_name="router-a",
+                ip="198.51.100.2",
+                report_mount_id=mount_id,
+                report_observed_at=clock["now"] - 30.0,
+            )
+        ]
+    )
+
+    pending: list[tuple[Job, object]] = []
+    real_submit = api.fleet.jobs.submit
+
+    def defer(kind, fn, device_id=""):
+        if kind != "monitor_report":
+            return real_submit(kind, fn, device_id)
+        job = Job(kind, device_id=device_id)
+        pending.append((job, fn))
+        return job
+
+    monkeypatch.setattr(api.fleet.jobs, "submit", defer)
+    body = api.client.post(
+        "/api/fleet/monitor-report",
+        json={"client_type": "wireless", "from": start, "to": end},
+    ).json()
+    assert body["ok"] is True, body
+    assert set(body["data"]) == {"job_id"}
+    assert len(pending) == 1
+    job, fn = pending[0]
+    assert job.id == body["data"]["job_id"]
+
+    # Changes after acceptance cannot affect the queued report.
+    assert api.client.post("/api/fleet/scope", json={"ids": [api.device_b]}).json()["ok"]
+    assert api.client.patch(f"/api/devices/{api.device_a}", json={"name": "renamed-late"}).json()[
+        "ok"
+    ]
+    clock["now"] = end + 3600.0
+    api.monitor_store.insert(
+        [
+            _sample(
+                api.device_a,
+                end + 10.0,
+                device_name="renamed-late",
+                ip="203.0.113.99",
+                report_mount_id=mount_id,
+                report_observed_at=end + 10.0,
+            )
+        ]
+    )
+
+    result = fn(job)
+    ReportResult(**result)
+    assert set(result) == {
+        "path",
+        "mounts",
+        "raw_samples",
+        "rollup_rows",
+        "attempts",
+        "report_from",
+        "report_to",
+    }
+    assert result["mounts"] == 1 and result["raw_samples"] == 1
+    assert result["report_from"] == start and result["report_to"] == end
+    text = Path(result["path"]).read_text(encoding="utf-8")
+    assert "router-a" in text and "renamed-late" not in text
+    assert "router-b" not in text and "203.0.113.99" not in text
+
+
+def test_monitor_report_validation_and_empty_result(api, tmp_path):
+    from bpi_vif_manager.webapp import app as app_module
+
+    now = 2_000_000_000.0
+    monkeypatch = pytest.MonkeyPatch()
+    monkeypatch.setattr(app_module.time, "time", lambda: now)
+    try:
+        assert api.client.post("/api/fleet/scope", json={"ids": []}).json()["ok"]
+        empty_scope = api.client.post(
+            "/api/fleet/monitor-report", json={"client_type": "all"}
+        ).json()
+        assert empty_scope["ok"] is False
+        assert empty_scope["error"]["code"] == "empty_report_scope"
+
+        partial = api.client.post(
+            "/api/fleet/monitor-report", json={"client_type": "all", "from": now - 10}
+        ).json()
+        assert partial["ok"] is False
+        assert partial["error"]["code"] == "invalid_report_range"
+
+        assert api.client.post("/api/fleet/scope", json={"ids": [api.device_a]}).json()["ok"]
+        for payload in (
+            {"client_type": "all", "from": 200, "to": 100},
+            {"client_type": "all", "from": now + 100, "to": now + 200},
+            {"client_type": "bluetooth"},
+        ):
+            body = api.client.post("/api/fleet/monitor-report", json=payload).json()
+            assert body["ok"] is False, body
+            assert body["error"]["code"] in ("invalid_report_range", "invalid_report_request")
+
+        raw = '{"client_type":"all","from":NaN,"to":200}'
+        nan_body = api.client.post(
+            "/api/fleet/monitor-report", content=raw, headers={"content-type": "application/json"}
+        ).json()
+        assert nan_body["ok"] is False
+        assert nan_body["error"]["code"] == "invalid_report_range"
+
+        start, end = now - 20.0, now - 10.0
+        accepted = api.client.post(
+            "/api/fleet/monitor-report",
+            json={"client_type": "all", "from": start, "to": end},
+        ).json()
+        assert accepted["ok"] is True, accepted
+        job = _wait_job(api.client, accepted["data"]["job_id"])
+        assert job["state"] == "done", job
+        assert job["result"]["mounts"] == 0 and job["result"]["raw_samples"] == 0
+        assert job["result"]["report_from"] == start and job["result"]["report_to"] == end
+        report_path = Path(job["result"]["path"])
+        assert report_path.parent == api.export_dir
+        assert "暂无可用监控数据" in report_path.read_text(encoding="utf-8")
+
+        bare = _bare_fleet(tmp_path / "bare")
+        bare_client = TestClient(create_app(bare))
+        created = bare_client.post("/api/devices", json={"host": "10.0.0.1", "name": "bare"}).json()
+        assert created["ok"] is True
+        unavailable = bare_client.post(
+            "/api/fleet/monitor-report", json={"client_type": "all"}
+        ).json()
+        assert unavailable["ok"] is False
+        assert unavailable["error"]["code"] == "monitor_unavailable"
+
+        monkeypatch.setattr(
+            api.monitor_store,
+            "report_snapshot",
+            lambda: (_ for _ in ()).throw(sqlite3.OperationalError("database is locked")),
+        )
+        read_failure = api.client.post(
+            "/api/fleet/monitor-report", json={"client_type": "all"}
+        ).json()
+        assert read_failure["ok"] is False
+        assert read_failure["error"]["code"] == "monitor_unavailable"
+    finally:
+        monkeypatch.undo()

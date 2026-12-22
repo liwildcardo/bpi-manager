@@ -730,3 +730,172 @@ def test_email_is_wrapped_as_inline_code_for_gfm():
     from bpi_vif_manager.webapp.monitor_report import _md
 
     assert _md("person@evil.example") == "`person@evil.example`"
+
+
+def test_refresh_tracking_assignment_is_atomic(monkeypatch, tmp_path):
+    store = MonitorStore(tmp_path / "monitor.sqlite")
+    try:
+        identity = ClientIdentity(0, MAC_A)
+        entered, release = threading.Event(), threading.Event()
+
+        class Manager(FakeWirelessManager):
+            def __init__(self):
+                super().__init__()
+                self.present = True
+
+            def discover_existing_vifs(self):
+                entered.set()
+                assert release.wait(3)
+                return {"radio0": [0]}
+
+            def get_configured_clients(self):
+                if not self.present:
+                    return ConfiguredInventory([], True)
+                return ConfiguredInventory([identity], True)
+
+            def delete_vifs(self, indices):
+                self.present = False
+
+        class LockProbe:
+            def __init__(self, real):
+                self.real = real
+                self.armed = False
+                self.callback = None
+
+            def __enter__(self):
+                self.real.acquire()
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                self.real.release()
+                if self.armed:
+                    self.armed = False
+                    self.callback()
+
+        manager = Manager()
+        mount_id = store.observe_mounts(
+            "A", "wireless", [identity], observed_at=100.0, source="created", complete=False
+        )[0]
+        session = _session(monkeypatch)
+        session.manager = manager
+        session._report_store = store
+        session._report_mounts = {("wireless", 0): (mount_id, MAC_A)}
+        session.vif_indices = {"radio0": [0]}
+        probe = LockProbe(session._lock)
+        session._lock = probe
+        errors = []
+
+        def refresh():
+            try:
+                session.refresh_clients()
+            except BaseException as error:
+                errors.append(error)
+
+        def delete_during_refresh():
+            job = session.delete_vifs([0])
+            deadline = time.time() + 3
+            while job.state in ("queued", "running") and time.time() < deadline:
+                time.sleep(0.01)
+            assert job.state == "done", job.error
+
+        worker = threading.Thread(target=refresh)
+        worker.start()
+        assert entered.wait(2)
+        probe.callback = delete_during_refresh
+        probe.armed = True
+        release.set()
+        worker.join(timeout=3)
+        assert not worker.is_alive() and not errors
+        assert session.vif_indices == {}
+    finally:
+        store.close()
+
+
+def test_delete_all_and_bare_delete_require_confirmed_absence(monkeypatch, tmp_path):
+    client = MagicMock()
+    client.uci_get.return_value = {
+        "values": {
+            "vif_0": {
+                ".name": "vif_0",
+                ".type": "wifi-iface",
+                "device": "radio0",
+                "macaddr": MAC_A,
+            }
+        }
+    }
+    client.uci_delete.side_effect = UbusError(4, "not found")
+    manager = WirelessManager(client)
+    session = _session(monkeypatch)
+    session.manager = manager
+    session.vif_indices = {"radio0": [0]}
+    job = session.delete_all_vifs()
+    deadline = time.time() + 3
+    while job.state in ("queued", "running") and time.time() < deadline:
+        time.sleep(0.01)
+    assert job.state == "error"
+    assert session.vif_indices == {"radio0": [0]}
+
+    identity = ClientIdentity(0, MAC_A)
+
+    class NoOpDelete(FakeWirelessManager):
+        def get_configured_clients(self):
+            return ConfiguredInventory([identity], True)
+
+        def delete_vifs(self, indices):
+            pass
+
+    bare = _session(monkeypatch)
+    bare.manager = NoOpDelete()
+    bare.vif_indices = {"radio0": [0]}
+    job = bare.delete_vifs([0])
+    deadline = time.time() + 3
+    while job.state in ("queued", "running") and time.time() < deadline:
+        time.sleep(0.01)
+    assert job.state == "error"
+    assert bare.vif_indices == {"radio0": [0]}
+
+
+def test_report_store_failure_does_not_override_confirmed_device_absence(monkeypatch, tmp_path):
+    import sqlite3
+
+    store = MonitorStore(tmp_path / "monitor.sqlite")
+    try:
+        identity = ClientIdentity(0, MAC_A)
+        mount_id = store.observe_mounts(
+            "A", "wireless", [identity], observed_at=100.0, source="created", complete=False
+        )[0]
+
+        class Manager(FakeWirelessManager):
+            def __init__(self):
+                super().__init__()
+                self.present = True
+
+            def get_configured_clients(self):
+                if not self.present:
+                    return ConfiguredInventory([], True)
+                return ConfiguredInventory([identity], True)
+
+            def delete_vifs(self, indices):
+                self.present = False
+
+        manager = Manager()
+        session = _session(monkeypatch)
+        session.manager = manager
+        session._report_store = store
+        session._report_mounts = {("wireless", 0): (mount_id, MAC_A)}
+        session.vif_indices = {"radio0": [0]}
+        monkeypatch.setattr(
+            store,
+            "reconcile_mounts",
+            lambda *args, **kwargs: (_ for _ in ()).throw(
+                sqlite3.OperationalError("database is locked")
+            ),
+        )
+        job = session.delete_vifs([0])
+        deadline = time.time() + 3
+        while job.state in ("queued", "running") and time.time() < deadline:
+            time.sleep(0.01)
+        assert job.state == "done", job.error
+        assert session.vif_indices == {}
+    finally:
+        store.close()

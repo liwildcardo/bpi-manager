@@ -211,11 +211,31 @@ class WirelessManager:
         return aps
 
     def _restart_wireless(self) -> bool:
-        """Restart wireless service to apply config changes."""
+        """Apply wireless config through the device's supported reload path."""
+        try:
+            result = ssh_exec(
+                self._client.host,
+                self._ssh_username,
+                "wifi reload",
+                timeout=30,
+            )
+        except Exception as error:
+            _logger.warning("wifi reload failed on %s: %s", self._client.host, error)
+            return False
+        if result.returncode == 0:
+            return True
+        detail = result.stderr.strip() or result.stdout.strip() or f"exit {result.returncode}"
+        _logger.warning("wifi reload failed on %s: %s", self._client.host, detail)
+        command_missing = result.returncode == 127 or "not found" in detail.lower()
+        if not command_missing:
+            return False
         try:
             self._client.call("rc", "init", {"name": "wireless", "action": "restart"})
             return True
-        except Exception:
+        except Exception as error:
+            _logger.warning(
+                "wireless init fallback failed on %s: %s", self._client.host, error
+            )
             return False
 
     def supports_runtime_sta_profile(self) -> bool:

@@ -140,6 +140,18 @@ class WmUbusHandler(BaseHTTPRequestHandler):
         pass
 
 
+@pytest.fixture(autouse=True)
+def wifi_reload_success(monkeypatch):
+    calls: list[str] = []
+
+    def ssh(host, username, cmd, timeout=0, **_kwargs):
+        calls.append(cmd)
+        return CompletedProcess([], 0, stdout="", stderr="")
+
+    monkeypatch.setattr("bpi_vif_manager.wireless_manager.ssh_exec", ssh)
+    return calls
+
+
 @pytest.fixture
 def wm_server():
     WmUbusHandler.received_calls.clear()
@@ -212,7 +224,9 @@ class TestScan:
 
 
 class TestCreateVif:
-    def test_create_vif_commits_and_restarts(self, manager: WirelessManager):
+    def test_create_vif_commits_and_restarts(
+        self, manager: WirelessManager, wifi_reload_success
+    ):
         from bpi_vif_manager.models import VifConfig
 
         WmUbusHandler.received_calls.clear()
@@ -229,20 +243,24 @@ class TestCreateVif:
         methods = [m for m, _ in WmUbusHandler.received_calls]
         assert "uci.add" in methods
         assert "uci.commit" in methods
-        assert "rc.init" in methods
+        assert "rc.init" not in methods
+        assert wifi_reload_success == ["wifi reload"]
 
 
 class TestDeleteVif:
-    def test_delete_vif_commits_and_restarts(self, manager: WirelessManager):
+    def test_delete_vif_commits_and_restarts(
+        self, manager: WirelessManager, wifi_reload_success
+    ):
         WmUbusHandler.received_calls.clear()
         manager.delete_vif(0)
         methods = [m for m, _ in WmUbusHandler.received_calls]
         assert "uci.delete" in methods
         assert "uci.commit" in methods
-        assert "rc.init" in methods
+        assert "rc.init" not in methods
+        assert wifi_reload_success == ["wifi reload"]
 
 
-def test_delete_vifs_removes_every_index_and_restarts_once():
+def test_delete_vifs_removes_every_index_and_restarts_once(wifi_reload_success):
     client = MagicMock()
     wm = WirelessManager(client)
     wm.delete_vifs([0, 2])
@@ -251,7 +269,8 @@ def test_delete_vifs_removes_every_index_and_restarts_once():
     assert "vif_2" in deleted_sections
     assert "vif_1" not in deleted_sections
     assert client.uci_commit.call_count == 3
-    client.call.assert_called_once_with("rc", "init", {"name": "wireless", "action": "restart"})
+    client.call.assert_not_called()
+    assert wifi_reload_success == ["wifi reload"]
 
 
 def test_restart_interface_bounces_interface_via_ssh(monkeypatch):
@@ -279,6 +298,97 @@ def test_restart_interface_reports_ssh_failure(monkeypatch):
     monkeypatch.setattr("bpi_vif_manager.wireless_manager.ssh_exec", boom)
     wm = WirelessManager(MagicMock())
     assert wm.restart_interface("vif0_net") is False
+
+
+def test_create_vif_uses_wifi_reload_when_wireless_init_service_is_missing(monkeypatch):
+    from bpi_vif_manager.ubus_client import UbusError
+
+    calls: list[tuple[str, str, str]] = []
+
+    def ssh(host, username, cmd, timeout=0):
+        calls.append((host, username, cmd))
+        return CompletedProcess([], 0, stdout="", stderr="")
+
+    monkeypatch.setattr("bpi_vif_manager.wireless_manager.ssh_exec", ssh)
+    client = MagicMock()
+    client.host = "192.168.199.1"
+    client.call.side_effect = UbusError(4, "not found")
+    wm = WirelessManager(client, username="root")
+    cfg = VifConfig(
+        index=0,
+        radio_name="radio1",
+        ssid="MixMesh",
+        bssid="8C:86:DD:48:93:FA",
+        encryption="sae-mixed",
+        key="12345670",
+        macaddr="02:00:00:00:00:01",
+    )
+
+    wm.create_vif(cfg)
+
+    assert calls == [("192.168.199.1", "root", "wifi reload")]
+
+
+def test_restart_wireless_falls_back_to_init_when_wifi_is_unavailable(monkeypatch):
+    calls: list[str] = []
+
+    def ssh(host, username, cmd, timeout=0):
+        calls.append(cmd)
+        return CompletedProcess([], 127, stdout="", stderr="wifi: not found")
+
+    monkeypatch.setattr("bpi_vif_manager.wireless_manager.ssh_exec", ssh)
+    client = MagicMock()
+    client.host = "192.168.1.1"
+    client.call.return_value = {}
+    wm = WirelessManager(client, username="root")
+
+    assert wm._restart_wireless() is True
+    assert calls == ["wifi reload"]
+    client.call.assert_called_once_with("rc", "init", {"name": "wireless", "action": "restart"})
+
+
+def test_restart_wireless_does_not_hide_real_reload_failure(monkeypatch):
+    def ssh(host, username, cmd, timeout=0):
+        return CompletedProcess([], 1, stdout="", stderr="reload failed")
+
+    monkeypatch.setattr("bpi_vif_manager.wireless_manager.ssh_exec", ssh)
+    client = MagicMock()
+    client.host = "192.168.199.1"
+    client.call.return_value = {}
+    wm = WirelessManager(client, username="root")
+
+    assert wm._restart_wireless() is False
+    client.call.assert_not_called()
+
+
+def test_create_vif_reports_failure_when_reload_actually_fails(monkeypatch):
+    from bpi_vif_manager.ubus_client import UbusError
+
+    calls: list[str] = []
+
+    def ssh(host, username, cmd, timeout=0):
+        calls.append(cmd)
+        return CompletedProcess([], 1, stdout="", stderr="reload failed")
+
+    monkeypatch.setattr("bpi_vif_manager.wireless_manager.ssh_exec", ssh)
+    client = MagicMock()
+    client.host = "192.168.199.1"
+    client.call.side_effect = UbusError(4, "not found")
+    wm = WirelessManager(client, username="root")
+    cfg = VifConfig(
+        index=0,
+        radio_name="radio1",
+        ssid="MixMesh",
+        bssid="8C:86:DD:48:93:FA",
+        encryption="sae-mixed",
+        key="12345670",
+        macaddr="02:00:00:00:00:01",
+    )
+
+    with pytest.raises(RuntimeError, match="wireless restart did not complete"):
+        wm.create_vif(cfg)
+    assert calls == ["wifi reload"]
+    client.call.assert_not_called()
 
 
 class TestGetVifStatus:
@@ -558,13 +668,22 @@ def test_create_vif_rechecks_profile_after_ssh_disconnect(monkeypatch, first_att
     manager = WirelessManager(client)
     config = _vif3_config()
     config.compat_frequency = 5220
-    ssh = MagicMock(side_effect=[first_attempt, CompletedProcess("ssh", 0, "", "")])
+    ssh = MagicMock(
+        side_effect=[
+            CompletedProcess("wifi", 0, "", ""),
+            first_attempt,
+            CompletedProcess("ssh", 0, "", ""),
+        ]
+    )
     monkeypatch.setattr("bpi_vif_manager.wireless_manager.ssh_exec", ssh)
 
     manager.create_vif(config)
 
-    assert ssh.call_count == 2
-    assert all(call.args[2] == "sh -s" and call.kwargs["script"] for call in ssh.call_args_list)
+    assert ssh.call_count == 3
+    assert ssh.call_args_list[0].args[2] == "wifi reload"
+    assert all(
+        call.args[2] == "sh -s" and call.kwargs["script"] for call in ssh.call_args_list[1:]
+    )
     client.uci_delete.assert_not_called()
 
 

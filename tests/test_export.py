@@ -1427,3 +1427,43 @@ def test_monitor_report_validation_and_empty_result(api, tmp_path):
         assert read_failure["error"]["code"] == "monitor_unavailable"
     finally:
         monkeypatch.undo()
+
+
+def test_monitor_report_default_includes_history_outside_current_mount(api, monkeypatch):
+    from bpi_vif_manager.webapp import app as app_module
+    from bpi_vif_manager.webapp.report_model import ClientIdentity
+
+    now = 2_000_000_000.0
+    monkeypatch.setattr(app_module.time, "time", lambda: now)
+    assert api.client.post("/api/fleet/scope", json={"ids": [api.device_a]}).json()["ok"]
+    api.monitor_store.observe_mounts(
+        api.device_a,
+        "wireless",
+        [ClientIdentity(0, "02:00:00:00:00:0a")],
+        observed_at=now - 100.0,
+        source="created",
+        complete=False,
+    )
+    api.monitor_store.insert(
+        [
+            _sample(
+                api.device_a,
+                now - 3600.0,
+                device_name="router-a",
+                ip="198.51.100.77",
+                report_mount_id=None,
+                report_observed_at=None,
+            )
+        ]
+    )
+    accepted = api.client.post(
+        "/api/fleet/monitor-report", json={"client_type": "wireless"}
+    ).json()
+    assert accepted["ok"] is True, accepted
+    job = _wait_job(api.client, accepted["data"]["job_id"])
+    assert job["state"] == "done", job
+    assert job["result"]["raw_samples"] == 1
+    assert job["result"]["report_from"] == now - 30 * 86400.0
+    assert job["result"]["report_to"] == now
+    text = Path(job["result"]["path"]).read_text(encoding="utf-8")
+    assert "198.51.100.77" in text

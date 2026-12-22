@@ -371,7 +371,7 @@ def test_report_atomic_output_and_markdown_escaping(tmp_path, monkeypatch):
         paths_before = {path.name for path in directory.iterdir()}
         text = open(results[0].path, encoding="utf-8").read()
         assert "A\\|&lt;b&gt;name&lt;/b&gt; line2" in text
-        assert "lab\\| &lt;script&gt;alert(1)&lt;/script&gt;\\`tick\\`" in text
+        assert "lab\\| &lt;script&gt;alert\\(1\\)&lt;/script&gt;\\`tick\\`" in text
         assert "<script>" not in text and "<b>" not in text
         assert "LOG_BODY_SECRET" not in text and "QUERY_SECRET" not in text
         assert "https://user:password" not in text

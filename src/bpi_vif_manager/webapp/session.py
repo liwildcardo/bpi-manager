@@ -129,6 +129,8 @@ class _WiredPoller(threading.Thread):
             self._wake.clear()
             manager = self._session.wired_manager
             if manager is not None:
+                with self._session._lock:
+                    generation = self._session._disconnect_generation
                 try:
                     statuses = manager.get_client_statuses()
                 except Exception:  # noqa: BLE001
@@ -141,7 +143,9 @@ class _WiredPoller(threading.Thread):
                     and self._running
                     and self._session.wired_manager is manager
                 ):
-                    self._session.publish_wired_statuses(statuses)
+                    self._session.publish_wired_statuses(
+                        statuses, owner=manager, generation=generation
+                    )
             self._wake.wait(self.interval_s)
 
 
@@ -362,9 +366,7 @@ class DeviceSession:
         if binding is None or store is None:
             return None
         try:
-            confirmed = store.find_mount_id(
-                self.device_id, key[0], key[1], binding[1], at_value
-            )
+            confirmed = store.find_mount_id(self.device_id, key[0], key[1], binding[1], at_value)
         except Exception as error:  # noqa: BLE001 - an unresolved mount never blocks a download
             self._report_store_failure(error)
             return None
@@ -415,6 +417,8 @@ class DeviceSession:
         source: str,
         complete: bool,
         allow_last_wireless: bool = False,
+        absent_indices: set[int] | None = None,
+        candidate_indices: list[int] | None = None,
     ) -> dict[int, str]:
         """Read and reconcile one owned remote inventory without holding the session lock."""
         with self._lock:
@@ -441,6 +445,15 @@ class DeviceSession:
         if inventory is None:
             return {}
         identities = list(getattr(inventory, "identities", []) or [])
+        confirmed_indices = getattr(inventory, "confirmed_indices", None)
+        if confirmed_indices is None:
+            confirmed_identities = identities
+        else:
+            confirmed_identities = [
+                identity
+                for identity in identities
+                if isinstance(identity, ClientIdentity) and identity.index in confirmed_indices
+            ]
         inventory_complete = bool(getattr(inventory, "complete", False)) and bool(complete)
         with self._lock:
             current = self.manager if client_type == "wireless" else self.wired_manager
@@ -451,10 +464,10 @@ class DeviceSession:
             ):
                 return {}
         try:
-            opened = store.observe_mounts(
+            opened, accepted = store.reconcile_mounts(
                 self.device_id,
                 client_type,
-                identities,
+                confirmed_identities,
                 observed_at=observed_at,
                 source=source,
                 complete=inventory_complete,
@@ -462,8 +475,15 @@ class DeviceSession:
         except Exception as error:  # noqa: BLE001 - report persistence is best effort
             self._report_store_failure(error)
             return {}
-        if identities and not opened and any(
-            isinstance(identity, ClientIdentity) and identity.is_complete for identity in identities
+        if not accepted:
+            return {}
+        if (
+            confirmed_identities
+            and not opened
+            and any(
+                isinstance(identity, ClientIdentity) and identity.is_complete
+                for identity in confirmed_identities
+            )
         ):
             # The store rejects stale observations. Do not invalidate newer bindings.
             return {}
@@ -479,9 +499,14 @@ class DeviceSession:
                 return {}
             identity_by_index = {
                 identity.index: identity
-                for identity in identities
+                for identity in confirmed_identities
                 if isinstance(identity, ClientIdentity) and identity.is_complete
             }
+            if absent_indices is not None and candidate_indices is not None and inventory_complete:
+                confirmed_present = {index for index in identity_by_index if index in opened}
+                absent_indices.update(
+                    index for index in candidate_indices if index not in confirmed_present
+                )
             if inventory_complete:
                 for key in list(self._report_mounts):
                     if key[0] == client_type and (
@@ -496,7 +521,13 @@ class DeviceSession:
                 if (
                     isinstance(identity, ClientIdentity)
                     and identity.index >= 0
-                    and not identity.is_complete
+                    and (
+                        not identity.is_complete
+                        or (
+                            confirmed_indices is not None
+                            and identity.index not in confirmed_indices
+                        )
+                    )
                 ):
                     self._report_mounts.pop((client_type, identity.index), None)
             self._rebind_cached_report_mounts_locked(client_type)
@@ -559,9 +590,7 @@ class DeviceSession:
             self._poller.set_interval(self.vif_interval_s)
             self._poller.start()
 
-    def _stop_polling(
-        self, poller: _VifPoller | None = None, *, use_current: bool = True
-    ) -> None:
+    def _stop_polling(self, poller: _VifPoller | None = None, *, use_current: bool = True) -> None:
         with self._lock:
             if poller is None:
                 if not use_current:
@@ -730,9 +759,19 @@ class DeviceSession:
                 {"type": "vifs", "items": public_items, "device_id": self.device_id}
             )
 
-    def publish_wired_statuses(self, statuses: list) -> None:
+    def publish_wired_statuses(
+        self,
+        statuses: list,
+        *,
+        owner: Any | None = None,
+        generation: int | None = None,
+    ) -> bool:
         items = [_dc(s) for s in statuses]
         with self._lock:
+            if owner is not None and (
+                self.wired_manager is not owner or generation != self._disconnect_generation
+            ):
+                return False
             for row in items:
                 try:
                     index = int(row.get("index"))
@@ -746,6 +785,7 @@ class DeviceSession:
             self._rebind_cached_report_mounts_locked("wired")
             public_items = [self._public_status(row) for row in items]
         self.events.publish({"type": "wired", "items": public_items, "device_id": self.device_id})
+        return True
 
     def cached_vif_statuses(self) -> list[dict]:
         with self._lock:
@@ -915,9 +955,7 @@ class DeviceSession:
             total = sum(len(v) for v in existing.values())
             log("INFO", "discovered_existing_vifs", count=total)
             next_vif_index = max(idx for indices in existing.values() for idx in indices) + 1
-            self._refresh_policy_routes(
-                manager, self._disconnect_generation, force=True
-            )
+            self._refresh_policy_routes(manager, self._disconnect_generation, force=True)
         else:
             next_vif_index = 0
         with self._lock:
@@ -1277,14 +1315,17 @@ class DeviceSession:
         self.log("INFO", "deleting_vifs", indices=", ".join(str(i) for i in indices))
         self._invalidate_report_mounts("wireless", indices)
         self.publish_state()
+        operation_ok = False
+        confirmed_absent: set[int] = set()
         try:
-            ops.run_delete_vifs(manager, indices, self.log)
-            self.log("INFO", "vifs_deleted", indices=", ".join(str(i) for i in indices))
-            for index in indices:
-                for radio_indices in self.vif_indices.values():
-                    if index in radio_indices:
-                        radio_indices.remove(index)
-                        break
+            operation_ok = ops.run_delete_vifs(manager, indices, self.log)
+            if operation_ok:
+                self.log("INFO", "vifs_deleted", indices=", ".join(str(i) for i in indices))
+                for index in indices:
+                    for radio_indices in self.vif_indices.values():
+                        if index in radio_indices:
+                            radio_indices.remove(index)
+                            break
         finally:
             self.vif_op_in_progress = False
             with self._lock:
@@ -1296,10 +1337,24 @@ class DeviceSession:
                     source="deleted",
                     observed_at=float(self._report_clock()),
                     complete=True,
+                    absent_indices=confirmed_absent,
+                    candidate_indices=indices,
                 )
+                if not operation_ok:
+                    for index in confirmed_absent:
+                        for radio_indices in self.vif_indices.values():
+                            if index in radio_indices:
+                                radio_indices.remove(index)
+                                break
                 self._restart_polling()
                 self._reconcile_vif_statuses()
                 self.publish_state()
+        if not operation_ok and set(indices) != confirmed_absent:
+            raise SessionError(
+                self.tr("delete_vif_failed", error="device did not confirm deletion")
+            )
+        if not operation_ok:
+            self.log("INFO", "vifs_deleted", indices=", ".join(str(i) for i in indices))
         return {"deleted": indices}
 
     def delete_all_vifs(self) -> Job:
@@ -1507,8 +1562,10 @@ class DeviceSession:
         self._stop_simulation("wired")
         self._invalidate_report_mounts("wired", indices)
         self.publish_state()
+        operation_ok = False
+        confirmed_absent: set[int] = set()
         try:
-            ops.run_delete_wired(wired_manager, indices, self.log)
+            operation_ok = ops.run_delete_wired(wired_manager, indices, self.log)
         finally:
             self.wired_op_in_progress = False
             self.publish_state()
@@ -1518,6 +1575,8 @@ class DeviceSession:
                 source="deleted",
                 observed_at=float(self._report_clock()),
                 complete=True,
+                absent_indices=confirmed_absent,
+                candidate_indices=indices,
             )
         try:
             if self.wired_manager is not None and not self.wired_manager.discover_existing():
@@ -1525,7 +1584,15 @@ class DeviceSession:
         except Exception:  # noqa: BLE001
             self.log("WARN", "wired_probe_failed")
         self._refresh_wired_locked()
-        return {"deleted": indices}
+        if not operation_ok and set(indices) != confirmed_absent:
+            raise SessionError(
+                self.tr("wired_delete_failed", error="device did not confirm deletion")
+            )
+        return {
+            "deleted": indices
+            if operation_ok
+            else [index for index in indices if index in confirmed_absent]
+        }
 
     def delete_all_wired(self) -> Job:
         return self.jobs.submit(
@@ -1555,15 +1622,21 @@ class DeviceSession:
 
     def _refresh_wired_locked(self) -> dict:
         assert self.wired_manager is not None
-        wired_manager = self.wired_manager
-        observed_at = float(self._report_clock())
+        with self._lock:
+            wired_manager = self.wired_manager
+            generation = self._disconnect_generation
+            observed_at = float(self._report_clock())
         try:
             existing = wired_manager.discover_existing()
             statuses = wired_manager.get_client_statuses()
         except Exception:  # noqa: BLE001 - degrade to keeping the current view
             self.log("WARN", "wired_probe_failed")
             return {"items": list(self._wired_statuses)}
-        self.publish_wired_statuses(statuses)
+        published = self.publish_wired_statuses(
+            statuses, owner=wired_manager, generation=generation
+        )
+        if not published:
+            return {"items": list(self._wired_statuses)}
         self.log("INFO", "wired_refreshed", count=len(existing))
         self._observe_configured_mounts(
             "wired",

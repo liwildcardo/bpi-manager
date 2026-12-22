@@ -87,10 +87,13 @@ class ConfiguredInventory:
 
     identities: list[ClientIdentity] = field(default_factory=list)
     complete: bool = False
+    confirmed_indices: frozenset[int] | None = None
 
     def __post_init__(self) -> None:
         self.identities = list(self.identities)
         self.complete = bool(self.complete)
+        if self.confirmed_indices is not None:
+            self.confirmed_indices = frozenset(int(index) for index in self.confirmed_indices)
 
 
 @dataclass(frozen=True, slots=True)

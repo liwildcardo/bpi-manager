@@ -620,6 +620,27 @@ class MonitorStore:
         An older observation for the same device/type is ignored. Incomplete
         inventories can add or replace known identities but never infer absence.
         """
+        opened, _accepted = self.reconcile_mounts(
+            device_id,
+            client_type,
+            identities,
+            observed_at=observed_at,
+            source=source,
+            complete=complete,
+        )
+        return opened
+
+    def reconcile_mounts(
+        self,
+        device_id: str,
+        client_type: str,
+        identities: Sequence[ClientIdentity],
+        *,
+        observed_at: float,
+        source: str,
+        complete: bool,
+    ) -> tuple[dict[int, str], bool]:
+        """Reconcile an observation and report whether the store accepted its order."""
         at = self._finite_time(observed_at, "observed_at")
         kind = str(client_type).strip().lower()
         if kind not in ("wired", "wireless"):
@@ -656,7 +677,7 @@ class MonitorStore:
                 (device, kind),
             ).fetchone()
             if state is not None and at < float(state[0]):
-                return {}
+                return {}, False
             open_rows = self._conn.execute(
                 f"SELECT {_MOUNT_SELECT} FROM client_mounts "
                 'WHERE device_id = ? AND client_type = ? AND ended_at IS NULL '
@@ -666,6 +687,16 @@ class MonitorStore:
             open_by_index = {
                 int(row[3]): dict(zip(_MOUNT_COLUMNS, row, strict=True)) for row in open_rows
             }
+            if (
+                state is not None
+                and at == float(state[0])
+                and inventory_complete
+                and not normalized
+                and any(float(item["started_at"]) >= at for item in open_by_index.values())
+            ):
+                # Equal timestamps have no intrinsic order. An empty replay must
+                # never close a mount created in the same observed instant.
+                return {}, False
             opened: dict[int, str] = {}
             for index in sorted(normalized):
                 identity = normalized[index]
@@ -739,7 +770,7 @@ class MonitorStore:
                     observation_source if observation_source in _END_SOURCES else "absence_seen"
                 )
                 for index, existing in open_by_index.items():
-                    if index in present or at < float(existing["started_at"]):
+                    if index in present or at <= float(existing["started_at"]):
                         continue
                     self._conn.execute(
                         "UPDATE client_mounts SET ended_at = ?, end_source = ? WHERE mount_id = ?",
@@ -761,7 +792,7 @@ class MonitorStore:
                     "WHERE device_id = ? AND client_type = ?",
                     (at, last_complete_at, device, kind),
                 )
-        return opened
+        return opened, True
 
     def find_mount_id(
         self,
@@ -1480,6 +1511,9 @@ class MonitorSampler(threading.Thread):
                     "status": status,
                 }
             )
+            if report_observed_at is not None:
+                entries[-1]["report_mount_id"] = status.get("report_mount_id") or None
+                entries[-1]["report_observed_at"] = report_observed_at
 
         # A client without a resolved DUT is kept: only its DUT probe is
         # skipped (empty target => no ping -I DUT line), while WAN/DNS/HTTP

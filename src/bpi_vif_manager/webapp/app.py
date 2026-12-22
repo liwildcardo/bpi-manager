@@ -324,41 +324,20 @@ def _default_monitor_report_range(
     earliest: float,
     accepted_at: float,
 ) -> tuple[float, float] | None:
-    """Return the union of current mounts clipped to the available history."""
+    """Validate store access and return the full available lifetime window.
+
+    Mount intervals are applied per mount while rendering. Keeping the request
+    window at the available-history boundary preserves legacy and unassigned
+    evidence even when a current mount exists.
+    """
     if not device_ids:
         return earliest, accepted_at
-    placeholders = ", ".join("?" for _ in device_ids)
-    client_sql = "" if client_type == "all" else ' AND "client_type" = ?'
-    params: list[Any] = list(device_ids)
-    if client_type != "all":
-        params.append(client_type)
-    params.extend((accepted_at, earliest))
-    start: float | None = None
-    end: float | None = None
     try:
         with store.report_snapshot() as conn:
-            rows = conn.execute(
-                "SELECT started_at, ended_at FROM client_mounts "
-                f"WHERE device_id IN ({placeholders}){client_sql} "
-                "AND started_at < ? AND (ended_at IS NULL OR ended_at > ?)",
-                params,
-            ).fetchall()
-        for row in rows:
-            started_at = max(float(row["started_at"]), earliest)
-            ended_at = (
-                accepted_at
-                if row["ended_at"] is None
-                else min(float(row["ended_at"]), accepted_at)
-            )
-            if started_at >= ended_at:
-                continue
-            start = started_at if start is None else min(start, started_at)
-            end = ended_at if end is None else max(end, ended_at)
+            conn.execute("SELECT mount_id FROM client_mounts LIMIT 1").fetchone()
     except Exception:
         return None
-    if start is None or end is None:
-        return earliest, accepted_at
-    return start, end
+    return earliest, accepted_at
 
 
 def create_app(fleet: FleetManager) -> FastAPI:

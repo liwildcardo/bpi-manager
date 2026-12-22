@@ -117,13 +117,19 @@ class WirelessManager:
             for index in self._operation_deleted:
                 allowed.pop(index, None)
             allowed.update(self._operation_confirmed)
-            confirmed = [
-                by_index[index]
-                if index in by_index and by_index[index].mac == identity.mac
-                else identity
-                for index, identity in sorted(allowed.items())
-            ]
-            return ConfiguredInventory(confirmed, complete=False)
+            confirmed = []
+            confirmed_indices: set[int] = set()
+            for index, identity in sorted(allowed.items()):
+                if index in by_index and by_index[index].mac == identity.mac:
+                    confirmed.append(by_index[index])
+                    confirmed_indices.add(index)
+                else:
+                    confirmed.append(identity)
+                    if index in self._operation_confirmed:
+                        confirmed_indices.add(index)
+            return ConfiguredInventory(
+                confirmed, complete=False, confirmed_indices=frozenset(confirmed_indices)
+            )
         if inventory_complete:
             self._confirmed_identities = by_index
         return ConfiguredInventory(identities, complete=inventory_complete)

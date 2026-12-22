@@ -130,7 +130,34 @@ def _md(value: Any) -> str:
     text = text.replace("\\", "\\\\")
     text = text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
     text = re.sub(r"[\r\n]+", " ", text)
-    return text.replace("|", "\\|").replace("`", "\\`")
+    text = re.sub(r"^(\s*)([-+])", r"\1\\\2", text)
+    return re.sub(r"([`*_{}\[\]()#+!~|>])", r"\\\1", text)
+
+
+def _source_label(value: Any) -> str:
+    labels = {
+        "created": "created（创建）",
+        "discovered": "discovered（发现）",
+        "deleted": "deleted（删除）",
+        "cleanup": "cleanup（清理）",
+        "absence_seen": "absence_seen（观察消失）",
+        "replaced": "replaced（替换）",
+    }
+    text = str(value or "")
+    return labels.get(text, text or "—")
+
+
+def _mount_boundary(mount: dict, window_end: float) -> tuple[str, str, str]:
+    ended_at = _float_or_none(mount.get("ended_at"))
+    if ended_at is None:
+        return "—", "—", "尚未确认结束"
+    if ended_at > window_end:
+        return "—（截止后确认）", "—", "截止时尚未确认结束"
+    return (
+        _iso(ended_at),
+        _source_label(mount.get("end_source")),
+        "已结束（观察边界）",
+    )
 
 
 def _table(headers: list[str], rows: list[list[Any]]) -> list[str]:
@@ -430,15 +457,13 @@ def _common_metric_cells(stats: SampleStats) -> list[str]:
 
 def _business_view(row: dict, window_start: float, window_end: float) -> dict | None:
     queued_at = float(row["queued_at"])
-    started_at = _float_or_none(row["started_at"])
     finished_at = _float_or_none(row["finished_at"])
     observed_at = float(row["observed_at"])
-    attempt_start = started_at if started_at is not None else queued_at
     record_end = finished_at if finished_at is not None else observed_at
-    if record_end < window_start or attempt_start >= window_end:
+    if record_end <= window_start or queued_at >= window_end:
         return None
     clipped = (
-        attempt_start < window_start
+        queued_at < window_start
         or (finished_at is not None and finished_at > window_end)
         or (finished_at is None and observed_at > window_end)
     )
@@ -455,6 +480,7 @@ def _business_view(row: dict, window_start: float, window_end: float) -> dict | 
         }.get(status, "未确认结果")
         exit_code = None
         visible_observed = observed_at if observed_at <= window_end else None
+    rx_value = row.get("rx_bytes_delta") if observed_at <= window_end else None
     return {
         "row": row,
         "clipped": clipped,
@@ -462,6 +488,8 @@ def _business_view(row: dict, window_start: float, window_end: float) -> dict | 
         "status": visible_status,
         "exit_code": exit_code,
         "observed_at": visible_observed,
+        "rx_value": rx_value,
+        "rx_suppressed": row.get("rx_bytes_delta") is not None and observed_at > window_end,
         "partial": clipped or not confirmed,
     }
 
@@ -705,8 +733,7 @@ def _build_report(
                 if float(mount["last_confirmed_at"]) <= window_end
                 else "—（截止后确认）"
             )
-            ended_at = _float_or_none(mount["ended_at"])
-            open_at_cutoff = ended_at is None or ended_at >= window_end
+            ended_text, end_source, end_status = _mount_boundary(mount, window_end)
             major_ip = stats.stats.ips.most_common(1)[0][0] if stats.stats.ips else "—"
             device_name = request.device_names.get(str(mount["device_id"]), str(mount["device_id"]))
             overview_rows.append(
@@ -716,8 +743,11 @@ def _build_report(
                     _md(mount["index"]),
                     _md(mount["mac"]),
                     _md(_iso(float(mount["started_at"]))),
+                    _md(_source_label(mount.get("start_source"))),
                     _md(visible_last_confirmed),
-                    "是" if open_at_cutoff else "否",
+                    _md(ended_text),
+                    _md(end_source),
+                    _md(end_status),
                     _md(_number(stats.observable_end - stats.observable_start) + " s"),
                     str(stats.raw_count),
                     _md(major_ip),
@@ -730,9 +760,12 @@ def _build_report(
                     "类型",
                     "编号",
                     "MAC",
-                    "首次确认",
+                    "开始观察时间",
+                    "开始来源",
                     "最后确认",
-                    "是否仍打开",
+                    "结束观察时间",
+                    "结束来源",
+                    "结束状态",
                     "可观察时长",
                     "样本量",
                     "主要IP",
@@ -757,6 +790,7 @@ def _build_report(
             observed_ips = (
                 ", ".join(f"{ip}×{count}" for ip, count in sorted(stats.stats.ips.items())) or "—"
             )
+            ended_text, end_source, end_status = _mount_boundary(mount, window_end)
             lines.append(
                 f"### {_md(device_name)} · {_md(mount['client_type'])} · "
                 f"#{_md(mount['index'])} · {_md(mount['mac'])} · {_md(mount_id)}"
@@ -765,6 +799,14 @@ def _build_report(
                 [
                     "",
                     f"- 原始样本数: {stats.raw_count}",
+                    (
+                        f"- 开始观察时间: {_md(_iso(float(mount['started_at'])))}；"
+                        f"开始来源: {_md(_source_label(mount.get('start_source')))}"
+                    ),
+                    (
+                        f"- 结束观察时间: {_md(ended_text)}；"
+                        f"结束来源: {_md(end_source)}；结束状态: {_md(end_status)}"
+                    ),
                     (
                         f"- SSID: {_md(mount.get('ssid') or '—')}；"
                         f"射频: {_md(mount.get('radio') or '—')}；"
@@ -893,8 +935,8 @@ def _build_report(
         has_window_rx = False
         for view in attempts:
             row = view["row"]
-            if not view["clipped"] and row.get("rx_bytes_delta") is not None:
-                window_rx_total += int(row["rx_bytes_delta"])
+            if not view["clipped"] and view["rx_value"] is not None:
+                window_rx_total += int(view["rx_value"])
                 has_window_rx = True
             notes: list[str] = []
             if view["clipped"]:
@@ -902,7 +944,9 @@ def _build_report(
                 notes.append("不计入窗口内流量合计")
             if not view["confirmed"]:
                 notes.append("未确认结果")
-            rx_value = row.get("rx_bytes_delta")
+            if view["rx_suppressed"]:
+                notes.append("截止后观测值未纳入")
+            rx_value = view["rx_value"]
             rx_text = _bytes(rx_value)
             if rx_value is not None and view["clipped"]:
                 rx_text += "（整轮已观测）"
@@ -913,6 +957,7 @@ def _build_report(
                     _md(row["client_type"]),
                     _md(row["index"]),
                     _md(row["mac"]),
+                    _md(row.get("mount_id") or "未归属"),
                     _md(_iso(_float_or_none(row["queued_at"]))),
                     _md(_iso(_float_or_none(row["started_at"]))),
                     _md(normalize_target_host(row.get("target_host")) or "—"),
@@ -933,6 +978,7 @@ def _build_report(
                     "类型",
                     "编号",
                     "MAC",
+                    "挂载ID",
                     "排队时间",
                     "启动时间",
                     "主机名",
@@ -1016,6 +1062,10 @@ def _build_report(
                     _percent(group.stats.dut.loss.average),
                     _percent(group.stats.wan.loss.average),
                     _value_unit(group.stats.rssi.average, "dBm"),
+                    _md(
+                        ", ".join(f"{ip}×{count}" for ip, count in sorted(group.stats.ips.items()))
+                        or "—"
+                    ),
                 ]
             )
         lines.extend(
@@ -1031,6 +1081,7 @@ def _build_report(
                     "平均DUT丢包率",
                     "平均WAN丢包率",
                     "平均RSSI",
+                    "观测IP",
                 ],
                 legacy_rows,
             )
@@ -1052,11 +1103,25 @@ def _build_report(
                     _md(_iso(group.first_observed)),
                     _md(_iso(group.last_observed)),
                     _md("；".join(sorted(group.markers)) or "—"),
+                    _md(
+                        ", ".join(f"{ip}×{count}" for ip, count in sorted(group.stats.ips.items()))
+                        or "—"
+                    ),
                 ]
             )
         lines.extend(
             _table(
-                ["设备", "类型", "编号", "MAC", "样本数", "首次采样", "最后采样", "挂载标记"],
+                [
+                    "设备",
+                    "类型",
+                    "编号",
+                    "MAC",
+                    "样本数",
+                    "首次采样",
+                    "最后采样",
+                    "挂载标记",
+                    "观测IP",
+                ],
                 unassigned_rows,
             )
         )
@@ -1064,7 +1129,6 @@ def _build_report(
         lines.extend(
             _table(["设备观察时间", "设备", "类型", "编号", "MAC", "状态", "挂载标记"], [])
         )
-        lines.append("")
         detail_text = raw_detail.read()
         report_text = "\n".join(lines) + "\n" + detail_text
         metadata = {

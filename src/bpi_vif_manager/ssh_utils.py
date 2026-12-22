@@ -15,7 +15,9 @@ def ssh_exec(
     username: str,
     cmd: str,
     timeout: int = 15,
-) -> subprocess.CompletedProcess:
+    *,
+    script: str | None = None,
+) -> subprocess.CompletedProcess[str]:
     """Execute a command on the remote host via SSH.
 
     Args:
@@ -23,20 +25,40 @@ def ssh_exec(
         username: SSH username.
         cmd: Shell command to execute remotely.
         timeout: SSH command timeout in seconds.
+        script: Script to send on stdin. Use a shell command such as ``sh -s``.
 
     Returns:
         CompletedProcess result from the SSH subprocess.
     """
+    connection = ["ssh", "-o", "StrictHostKeyChecking=no", "-o", "ConnectTimeout=5"]
+    destination = f"{username}@{host}"
+    if script is not None:
+        # Preserve LF when Windows sends a script to a POSIX shell. Alive
+        # checks also bound detection of a stalled management connection.
+        result = subprocess.run(
+            [
+                *connection,
+                "-T",
+                "-o",
+                "ServerAliveInterval=2",
+                "-o",
+                "ServerAliveCountMax=2",
+                destination,
+                cmd,
+            ],
+            input=script.encode("utf-8"),
+            timeout=timeout,
+            capture_output=True,
+            creationflags=CREATE_NO_WINDOW,
+        )
+        return subprocess.CompletedProcess(
+            result.args,
+            result.returncode,
+            result.stdout.decode("utf-8", errors="replace"),
+            result.stderr.decode("utf-8", errors="replace"),
+        )
     return subprocess.run(
-        [
-            "ssh",
-            "-o",
-            "StrictHostKeyChecking=no",
-            "-o",
-            "ConnectTimeout=5",
-            f"{username}@{host}",
-            cmd,
-        ],
+        [*connection, destination, cmd],
         timeout=timeout,
         capture_output=True,
         text=True,

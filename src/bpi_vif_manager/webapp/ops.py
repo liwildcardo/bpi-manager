@@ -22,7 +22,6 @@ from bpi_vif_manager.capture.capture_manager import CaptureManager
 from bpi_vif_manager.lan_ip import LanIpError, probe_login
 from bpi_vif_manager.models import ApInfo, RadioInfo, VifConfig
 from bpi_vif_manager.ssh_utils import ssh_exec, upload_file
-from bpi_vif_manager.sta_compat import StaProfileError
 from bpi_vif_manager.wired_manager import WiredManager
 from bpi_vif_manager.wireless_manager import WirelessManager
 
@@ -67,12 +66,13 @@ def run_create_vifs(
     log: LogFn,
     on_result: Callable[[int, str, str], None],
     cancelled: CancelFn = lambda: False,
-) -> None:
-    """Port of CreateVifWorker.run + _wait_associate_and_dhcp."""
+) -> list[int]:
+    """Create clients serially and return the indices successfully configured."""
+    created: list[int] = []
     total = len(configs)
     for i, cfg in enumerate(configs, 1):
         if cancelled():
-            return
+            return created
         log(
             "INFO",
             "w_create_step",
@@ -84,20 +84,21 @@ def run_create_vifs(
         )
         try:
             manager.create_vif(cfg)
-        except StaProfileError:
-            raise
         except Exception as e:  # noqa: BLE001 - per-VIF failure keeps the batch going
             log("ERROR", "w_create_failed", step=i, total=total, index=cfg.index, error=e)
             on_result(cfg.index, "disconnect", "")
             continue
 
+        created.append(cfg.index)
         log("INFO", "w_created_waiting", step=i, total=total, index=cfg.index)
         _wait_associate_and_dhcp(manager, cfg.index, i, total, log, on_result, cancelled)
 
-    try:
-        manager.ensure_policy_routes()
-    except Exception as e:  # noqa: BLE001 - provisioning failure must not fail the batch
-        log("WARN", "policy_route_failed", error=e)
+    if not cancelled():
+        try:
+            manager.ensure_policy_routes()
+        except Exception as e:  # noqa: BLE001 - provisioning failure must not fail the batch
+            log("WARN", "policy_route_failed", error=e)
+    return created
 
 
 def _wait_associate_and_dhcp(

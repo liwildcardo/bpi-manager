@@ -806,12 +806,12 @@ export const translations: Translations = {
   mon_health_wan: { en: 'WAN unreachable', zh: '公网不通' },
   mon_health_unknown: { en: 'No data', zh: '无数据' },
   mon_health_hint: {
-    en: 'DUT = the gateway a client is attached to. "DUT unreachable only" = ping to the gateway fails but WAN is OK; "WAN unreachable" = ping to the public target fails (clients whose DUT is also down count here). A client is healthy only when both are OK.',
-    zh: 'DUT = 客户端所连接的网关；「仅 DUT 不通」= ping 不通网关但公网正常；「公网不通」= ping 不通公网目标（DUT 也不通的客户端也计入这里）；两项都正常才算健康。',
+    en: 'Health measures how many clients can reach both their gateway (DUT) and the public target. Percentages use available probe results. Gaps indicate missing readings.',
+    zh: '能同时连通网关（DUT）和公网目标的客户端计为健康。百分比按有结果的探测计算，曲线空档表示缺测。',
   },
   mon_health_ok_count: {
-    en: '{ok}/{total} clients have DUT + WAN OK',
-    zh: '{ok}/{total} 客户端 DUT + 公网均正常',
+    en: '{ok}/{measured} measured clients healthy ({measured}/{total} measured)',
+    zh: '{ok}/{measured} 个有结果的客户端健康（已测 {measured}/{total}）',
   },
   mon_health_no_clients: { en: 'No clients sampled yet', zh: '暂无客户端采样' },
   mon_health_bar_aria: {

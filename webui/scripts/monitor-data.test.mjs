@@ -157,6 +157,7 @@ assert.equal(httpState(301), 'ok');
 assert.equal(httpState(500), 'ok', 'any HTTP response proves reachability');
 assert.equal(httpState(0), 'unknown', '000 (no response) is not a status code');
 assert.equal(httpState(null), 'unknown');
+assert.equal(httpState(null, 3000), 'fail', 'curl elapsed time confirms an HTTP attempt');
 assert.equal(healthTone({ ping_dut_loss: 0, ping_wan_loss: 0 }), 'ok');
 assert.equal(healthTone({ ping_dut_loss: 1, ping_wan_loss: 0 }), 'dut');
 assert.equal(healthTone({ ping_dut_loss: 0, ping_wan_loss: 1 }), 'wan');
@@ -185,7 +186,7 @@ assert.deepEqual(
   },
   { total: 4, ok: 1, dutOnly: 1, wanBroken: 1, unknown: 1, dutFails: 1, wanFails: 1 }
 );
-close(healthSummary.rate, 25, 'health rate');
+close(healthSummary.rate, 100 / 3, 'health rate among clients with results');
 assert.equal(summarizeHealth([]).rate, null, 'no clients → null rate');
 
 // ── aggregate: per-round rate sum, WAN averages, as-of health share ──
@@ -224,11 +225,12 @@ assert.deepEqual(agg.httpOkSeries, [
   { x: 100, y: 100 },
   { x: 110, y: 100 },
 ]);
-// Failures / missing readings count as not connected; a 5xx response still
-// proves the HTTP path is reachable.
+// Measured failures count, and a 5xx response proves the HTTP path is reachable.
 const connAgg = aggregateMonitor([
   sample({ ts: 200, index: 0, ping_dut_loss: 1, ping_wan_loss: 0, dns_ok: false, http_code: null }),
   sample({ ts: 200, index: 1, ping_dut_loss: 0, ping_wan_loss: 0, dns_ok: true, http_code: 500 }),
+  sample({ ts: 200, index: 2, ping_dut_loss: null, ping_wan_loss: null, dns_ok: null,
+    http_code: null, http_ms: null }),
 ]);
 assert.deepEqual(connAgg.dutOkSeries, [{ x: 200, y: 50 }]);
 assert.deepEqual(connAgg.wanOkSeries, [{ x: 200, y: 100 }]);
@@ -242,6 +244,37 @@ assert.equal(agg.totalSamples, 4);
 assert.equal(agg.summary.total, 2);
 assert.equal(agg.summary.ok, 2);
 assert.equal(agg.summary.rate, 100);
+
+const missingProbes = {
+  ping_dut_loss: null, ping_dut_rtt: null, ping_wan_loss: null, ping_wan_rtt: null,
+  dns_ok: null, dns_ms: null, http_code: null, http_ms: null,
+};
+const failedProbes = {
+  ping_dut_loss: 1, ping_dut_rtt: null, ping_wan_loss: 1, ping_wan_rtt: null,
+  dns_ok: false, http_code: null, http_ms: 3000,
+};
+const outageSamples = Array.from({ length: 10 }, (_, index) => sample({
+  ts: 310, index, ...missingProbes,
+}));
+const missingRound = aggregateMonitor(outageSamples);
+assert.equal(missingRound.summary.total, 10);
+assert.equal(missingRound.summary.unknown, 10);
+assert.equal(missingRound.summary.rate, null, 'missing samples do not report a 0% health score');
+
+const interrupted = aggregateMonitor([
+  ...outageSamples.map(({ index }) => sample({ ts: 300, index })),
+  ...outageSamples,
+  ...outageSamples.map(({ index }) => sample({ ts: 320, index, ...failedProbes })),
+  ...outageSamples.map(({ index }) => sample({ ts: 330, index })),
+]);
+for (const series of [
+  interrupted.dutOkSeries, interrupted.wanOkSeries, interrupted.dnsOkSeries, interrupted.httpOkSeries,
+]) {
+  assert.deepEqual(series, [
+    { x: 300, y: 100 }, { x: 310, y: null }, { x: 320, y: 0 }, { x: 330, y: 100 },
+  ]);
+}
+assert.equal(summarizeHealth([sample(failedProbes)]).rate, 0, 'confirmed failures remain at 0%');
 // Empty input is safe.
 const emptyAgg = aggregateMonitor([]);
 assert.deepEqual(emptyAgg.rateSeries, []);

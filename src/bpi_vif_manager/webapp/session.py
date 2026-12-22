@@ -367,6 +367,10 @@ class DeviceSession:
     def _refresh_policy_routes(
         self, manager: WirelessManager, generation: int, *, force: bool = False
     ) -> None:
+        # The wireless operation provisions routes after it finishes changing
+        # interfaces. A polling-triggered network reload can interrupt setup.
+        if self.vif_op_in_progress and not force:
+            return
         # Serialize policy work, not the session: a stop/reconnect must not wait
         # for a slow device write. Ownership is rechecked before local commits.
         with self._policy_route_lock:
@@ -375,6 +379,7 @@ class DeviceSession:
                     self._shutdown_done
                     or manager is not self.manager
                     or generation != self._disconnect_generation
+                    or (self.vif_op_in_progress and not force)
                 ):
                     return
             try:
@@ -872,34 +877,42 @@ class DeviceSession:
         self.log("INFO", "batch_start", count=count, ssid=ssid, bssid=bssid)
         self._restart_polling()
         self.publish_state()
+        created: list[int] = []
+
+        def cancelled() -> bool:
+            return job.cancelled or self._shutdown_done or manager is not self.manager
+
         try:
-            with self._vif_create_lock:
-                if self._shutdown_done:
+            with self._vif_create_lock, self._policy_route_lock:
+                if cancelled():
                     raise JobCancelledError()
-                try:
-                    ops.run_create_vifs(
-                        manager,
-                        configs,
-                        self.log,
-                        self._on_vif_result,
-                        cancelled=lambda: job.cancelled or self._shutdown_done,
-                    )
-                except StaProfileError as exc:
-                    try:
-                        remaining = manager.discover_existing_vifs()
-                    except Exception:
-                        remaining = None
-                    with self._lock:
-                        if remaining is not None and self.manager is manager:
-                            self.vif_indices = remaining
-                    raise SessionError(self.tr("vif_compat_failed", error=exc)) from exc
-        finally:
+                created = ops.run_create_vifs(
+                    manager, configs, self.log, self._on_vif_result, cancelled=cancelled
+                )
+                if cancelled():
+                    raise JobCancelledError()
+            if len(created) != count:
+                self.log("ERROR", "batch_create_incomplete", created=len(created), count=count)
+                raise SessionError(
+                    self.tr("batch_create_incomplete", created=len(created), count=count)
+                )
             self.log("INFO", "batch_completed")
-            self.vif_op_in_progress = False
-            if not self._shutdown_done:
+        finally:
+            uncreated = set(new_indices) - set(created)
+            with self._lock:
+                still_connected = self.manager is manager
+                if still_connected and uncreated:
+                    indices = self.vif_indices[radio_name]
+                    indices[:] = [index for index in indices if index not in uncreated]
+                    if not indices:
+                        del self.vif_indices[radio_name]
+                self.vif_op_in_progress = False
+            if still_connected and not self._shutdown_done:
                 self._restart_polling()
+                if uncreated:
+                    self._reconcile_vif_statuses()
                 self.publish_state()
-        return {"indices": new_indices}
+        return {"indices": created}
 
     def _on_vif_result(self, index: int, state: str, ip: str) -> None:
         if state == "online":

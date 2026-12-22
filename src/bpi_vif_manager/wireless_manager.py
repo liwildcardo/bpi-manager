@@ -145,10 +145,14 @@ class WirelessManager:
             return False
 
     def _apply_sta_profile(self, config: VifConfig) -> None:
+        command = sta_profile_command(config)
         try:
-            result = ssh_exec(
-                self._client.host, self._ssh_username, sta_profile_command(config), timeout=45
-            )
+            try:
+                result = ssh_exec(self._client.host, self._ssh_username, command, timeout=30)
+            except TimeoutExpired:
+                # A lost SSH response can follow a successful router-side change.
+                # The command checks the current settings before writing again.
+                result = ssh_exec(self._client.host, self._ssh_username, command, timeout=15)
         except (OSError, TimeoutExpired):
             detail = f"SSH unavailable or timed out for {config.network_name}"
             raise StaProfileError(detail) from None

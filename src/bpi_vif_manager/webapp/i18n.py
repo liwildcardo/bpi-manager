@@ -129,6 +129,10 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "en": "Batch creation completed.",
         "zh": "批量创建完成。",
     },
+    "batch_create_incomplete": {
+        "en": "Created {created}/{count} VIFs. See the log for individual failures.",
+        "zh": "已创建 {created}/{count} 个 VIF。失败详情见日志。",
+    },
     "vif_online": {"en": "VIF-{index} online, IP: {ip}", "zh": "VIF-{index} 在线，IP: {ip}"},
     "vif_offline": {
         "en": "VIF-{index} associated but no IP (DHCP failed)",

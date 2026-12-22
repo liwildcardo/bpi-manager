@@ -24,6 +24,19 @@ def test_ssh_exec_spawns_ssh_without_console_window(monkeypatch):
     assert captured["cmd"][0] == "ssh"
 
 
+def test_ssh_exec_streams_script_as_lf_bytes_and_checks_alive(monkeypatch):
+    def fake_run(cmd, **kwargs):
+        assert cmd[-2:] == ["root@192.168.1.1", "sh -s"]
+        assert "ServerAliveInterval=2" in cmd and "ServerAliveCountMax=2" in cmd
+        assert kwargs["input"] == b"echo ready\necho done\n"
+        assert kwargs["creationflags"] == _expected_flags()
+        return subprocess.CompletedProcess(cmd, 0, b"ready\ndone\n", b"")
+
+    monkeypatch.setattr(ssh_utils.subprocess, "run", fake_run)
+    result = ssh_utils.ssh_exec("192.168.1.1", "root", "sh -s", script="echo ready\necho done\n")
+    assert result.stdout == "ready\ndone\n"
+
+
 def test_upload_file_spawns_ssh_without_console_window(monkeypatch, tmp_path):
     captured: dict = {}
     local = tmp_path / "fw.apk"

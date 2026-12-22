@@ -10,6 +10,7 @@ import pytest
 
 from bpi_vif_manager.models import ApInfo
 from bpi_vif_manager.simulation import DownloadTarget
+from bpi_vif_manager.sta_compat import StaProfileError
 from bpi_vif_manager.ubus_client import UbusError
 from bpi_vif_manager.webapp import ops
 from bpi_vif_manager.webapp import session as session_mod
@@ -204,21 +205,56 @@ def test_create_vifs_batch_success(monkeypatch, no_sleep):
     s = make_session(monkeypatch)
     manager = FakeWirelessManager()
     manager.iface_statuses = {
-        "vif0_net": {"up": True, "ip": "192.168.50.2"},
-        "vif1_net": {"up": True, "ip": "192.168.50.3"},
+        f"vif{i}_net": {"up": True, "ip": f"192.168.50.{i + 2}"} for i in range(10)
     }
     s._on_connected(manager, manager.get_radios(), "h", "root", "pw")
-    s.create_vifs("radio0", "home", "aa:bb", "psk2", "secret", 2)
+    s.create_vifs("radio0", "home", "aa:bb", "psk2", "secret", 10)
     job = wait_job(_last(s))
     assert job.state == "done"
-    assert [c.index for c in manager.created] == [0, 1]
+    assert job.result == {"indices": list(range(10))}
+    assert [c.index for c in manager.created] == list(range(10))
     assert all(c.macaddr.startswith("02:") for c in manager.created)
     assert all(c.radio_name == "radio0" and c.ssid == "home" for c in manager.created)
-    assert s.vif_indices == {"radio0": [0, 1]}
+    assert s.vif_indices == {"radio0": list(range(10))}
     texts = log_texts(s)
     assert any("VIF-0 online, IP: 192.168.50.2" in t for t in texts)
-    assert any("VIF-1 online, IP: 192.168.50.3" in t for t in texts)
+    assert any("VIF-9 online, IP: 192.168.50.11" in t for t in texts)
     assert any("Batch creation completed." in t for t in texts)
+    assert s.vif_op_in_progress is False
+
+
+def test_create_vifs_continues_after_fourth_client_profile_failure(monkeypatch, no_sleep):
+    s = make_session(monkeypatch)
+    manager = FakeWirelessManager()
+    manager.iface_statuses = {
+        f"vif{i}_net": {"up": True, "ip": f"192.168.50.{i + 2}"} for i in range(10)
+    }
+    attempted = []
+
+    def create(config):
+        attempted.append(config.index)
+        assert config.compat_frequency == 5220
+        if config.index == 3:
+            raise StaProfileError("SSH timed out for vif3_net")
+        manager.created.append(config)
+
+    monkeypatch.setattr(manager, "create_vif", create)
+    monkeypatch.setattr(manager, "supports_runtime_sta_profile", lambda: True, raising=False)
+    s._on_connected(manager, manager.get_radios(), "h", "root", "pw")
+
+    job = wait_job(
+        s.create_vifs(
+            "radio1", "home", "8c:86:dd:48:93:fa", "psk2", "secret", 10, compat_frequency=5220
+        )
+    )
+
+    assert attempted == list(range(10))
+    assert s.vif_indices == {"radio1": [0, 1, 2, 4, 5, 6, 7, 8, 9]}
+    assert job.state == "error"
+    assert "9/10" in job.error["message"]
+    texts = log_texts(s)
+    assert any("VIF-3 creation failed: SSH timed out" in t for t in texts)
+    assert not any("Batch creation completed." in t for t in texts)
     assert s.vif_op_in_progress is False
 
 

@@ -7,9 +7,8 @@
  * the page derives from that one store, filtered to the current scope:
  *
  *   - 公网时延 / 丢包: mean WAN RTT (ms, left axis) + mean WAN loss (%, right);
- *   - 连通健康度: share of clients whose latest reading has BOTH the DUT and
- *     WAN links up (`loss < 1`; each client counted once, DUT-only amber, WAN
- *     red), with the per-link breakdown and history;
+ *   - 连通健康度: share of measured clients whose latest reading has BOTH the
+ *     DUT and WAN links up (`loss < 1`), with the per-link breakdown and history;
  *   - the two charts stack vertically, each spanning its own full-width row;
  *   - client detail table + row-expanded history charts;
  *   - monitor settings (targets + interval) via apiGet/apiSetMonitorConfig.
@@ -96,6 +95,10 @@ export default function MonitorTab({ onNavigate }: MonitorTabProps): JSX.Element
   const hasDevices = fleet.devices.length > 0;
   const hasRows = scopedSamples.length > 0;
   const summary: HealthSummary = aggregate.summary;
+  const measuredClients = summary.total - summary.unknown;
+  const healthCaption = measuredClients > 0
+    ? t('mon_health_ok_count', { ok: summary.ok, measured: measuredClients, total: summary.total })
+    : t(summary.total > 0 ? 'mon_health_unknown' : 'mon_health_no_clients');
   const chartEmptyText =
     monitorLoading && !hasRows ? t('mon_loading') : t('mon_no_data');
   const healthBarAria = t('mon_health_bar_aria', {
@@ -232,11 +235,7 @@ export default function MonitorTab({ onNavigate }: MonitorTabProps): JSX.Element
                   >
                     {formatHealthRate(summary.rate)}
                   </span>
-                  <span className="mon-health__caption">
-                    {summary.total > 0
-                      ? t('mon_health_ok_count', { ok: summary.ok, total: summary.total })
-                      : t('mon_health_no_clients')}
-                  </span>
+                  <span className="mon-health__caption">{healthCaption}</span>
                 </div>
                 {summary.total > 0 ? (
                   <div

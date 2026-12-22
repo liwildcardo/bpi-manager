@@ -8,12 +8,10 @@ runs an HTTP request, and finally dumps ``/proc/net/dev`` for the byte counters.
 Everything is parsed from plain text so a failed probe is data (``None`` fields
 / ``loss == 1.0``), never an exception reaching the sampler.
 
-The per-client probe bodies run **in parallel background subshells**, each
-writing its section to its own ``/tmp/bpi-probe-$$-<n>`` file; the script then
-``wait``s, ``cat``s those files in interface order, removes them and emits the
-``##NETDEV`` block. A slow or unreachable client therefore costs one client's
-probe budget instead of adding up across the whole batch, while stdout keeps
-the exact sequential framing the parser expects.
+Each client runs in a separate background subshell. The collector sends a
+client's section as soon as its file is complete and stops at a shared deadline.
+The SSH client retains complete sections after a timeout and retries clients
+whose sections were missing.
 
 Wire format (all on stdout, one SSH call per device)::
 
@@ -28,6 +26,7 @@ Wire format (all on stdout, one SSH call per device)::
     #HTTP                     only when targets.http_url is set
     <curl http_code> <time_total seconds>
     ...
+    #END                      completed client section
     ##NETDEV
     <cat /proc/net/dev>
 
@@ -38,11 +37,15 @@ ends with ``\\n`` (curl itself does not append one), otherwise the next
 
 from __future__ import annotations
 
+import logging
 import re
 import shlex
 from dataclasses import dataclass
+from subprocess import TimeoutExpired
 
 from bpi_vif_manager.ssh_utils import ssh_exec
+
+logger = logging.getLogger(__name__)
 
 # Sub-section markers inside one ``@@<iface>`` section. ``#DUT``/``#WAN`` are
 # quoted in the shell script: an unquoted ``#`` would start a shell comment.
@@ -187,9 +190,31 @@ def _probe_body(targets: ProbeTargets, iface: str, dut: str) -> list[str]:
     return lines
 
 
-def _batch_tmp_path(index: int) -> str:
-    """Per-client temp file for the parallel batch (the remote shell expands $$)."""
-    return f"/tmp/bpi-probe-$$-{index}"
+def _probe_budget_s(targets: ProbeTargets) -> int:
+    # Two 1 s pings, the optional bounded probes, and 2 s for router-side
+    # commands and collection. SSH has its own connection and delivery margin.
+    return 4 + (DNS_TIMEOUT_S if targets.dns else 0) + (HTTP_TIMEOUT_S if targets.http_url else 0)
+
+
+_COLLECT_SECTIONS = r'''
+read -r uptime _ </proc/uptime
+deadline=$(( ${uptime%%.*} + budget ))
+while [ -n "$pending" ]; do
+    remaining=
+    for index in $pending; do
+        if [ -f "$probe_dir/$index" ]; then
+            cat "$probe_dir/$index"
+        else
+            remaining="$remaining $index"
+        fi
+    done
+    pending=$remaining
+    [ -n "$pending" ] || break
+    read -r uptime _ </proc/uptime
+    [ "${uptime%%.*}" -lt "$deadline" ] || break
+    sleep 1
+done
+'''
 
 
 def build_batch_command(targets: ProbeTargets, clients: list[tuple[str, str]]) -> str:
@@ -198,27 +223,29 @@ def build_batch_command(targets: ProbeTargets, clients: list[tuple[str, str]]) -
     ``clients`` is ``[(iface, dut_addr)]``; ``dut_addr == ""`` means no DUT is
     known for that client (the DUT ping is skipped, the rest still runs). Every
     interface gets its own ``@@<iface>`` section: station dump, DUT ping, WAN
-    ping and the optional DNS/HTTP probes. Sections are gathered in parallel
-    background subshells into per-client temp files, then printed in interface
-    order so the stdout contract of :func:`parse_batch_output` is unchanged.
-    The script always ends with ``##NETDEV`` + ``cat /proc/net/dev``. All
-    external values go through :func:`shlex.quote`.
+    ping and the optional DNS/HTTP probes. Only the collector writes to stdout,
+    keeping each section contiguous even when they finish out of order.
     """
-    lines: list[str] = []
-    tmp_paths: list[str] = []
+    if not clients:
+        return "echo '##NETDEV'\ncat /proc/net/dev"
+
+    lines = [
+        "probe_dir=$(mktemp -d /tmp/bpi-probe.XXXXXX) || exit 1",
+        'trap \'active=$(jobs -p); [ -z "$active" ] || kill $active 2>/dev/null; '
+        'rm -f "$probe_dir"/*; rmdir "$probe_dir"\' EXIT',
+        "trap 'exit 1' HUP INT TERM",
+        "echo '##PROBE_START'",
+    ]
     for index, (iface, dut) in enumerate(clients):
-        tmp = _batch_tmp_path(index)
-        tmp_paths.append(tmp)
-        # Each client probes in its own background subshell writing to its own
-        # temp file: a slow client only delays its own section.
+        file = f'"$probe_dir/{index}"'
         lines.append("(")
+        # Rename after writing the trailer so the collector only sees finished files.
+        lines.append(f"trap 'echo \"#END\"; mv {file}.part {file}' EXIT")
         lines.extend(_probe_body(targets, iface, dut))
-        lines.append(f") > {tmp} 2>/dev/null &")
-    if tmp_paths:
-        lines.append("wait")
-        # Interface order is preserved: concatenate the files in client order.
-        lines.append("cat " + " ".join(tmp_paths) + " 2>/dev/null")
-        lines.append("rm -f " + " ".join(tmp_paths))
+        lines.append(f") > {file}.part 2>/dev/null &")
+    lines.append(f"pending='{' '.join(map(str, range(len(clients))))}'")
+    lines.append(f"budget={_probe_budget_s(targets)}")
+    lines.extend(_COLLECT_SECTIONS.strip().splitlines())
     lines.append(f"echo {shlex.quote('##NETDEV')}")
     lines.append("cat /proc/net/dev")
     return "\n".join(lines)
@@ -318,44 +345,52 @@ def probe_device(
     clients: list[tuple[str, str]],
     targets: ProbeTargets,
 ) -> dict[str, dict]:
-    """Run one SSH probe batch against a device; never raise.
-
-    Returns ``iface -> {8 probe fields, tx_rate, rx_rate, rssi, rx_bytes,
-    tx_bytes}``. Any failure (SSH error, timeout, empty output) returns ``{}``
-    so the caller records ``None`` probe fields.
-    """
-    try:
-        cmd = build_batch_command(targets, clients)
-        # All clients are probed concurrently inside the batch, so the wall
-        # clock worst case is ONE client's budget (two 1 s pings plus the
-        # optional probes, which the script bounds with ``timeout DNS_TIMEOUT_S
-        # nslookup`` and ``curl --max-time HTTP_TIMEOUT_S``) plus fixed SSH and
-        # file-gathering overhead — not clients × per-client. A timeout that
-        # scaled with the client count would turn a large unreachable batch
-        # into {} and lose every per-client loss == 1.0 reading.
-        per_client = (
-            2.0
-            + (float(DNS_TIMEOUT_S) if targets.dns else 0.0)
-            + (float(HTTP_TIMEOUT_S) if targets.http_url else 0.0)
-        )
-        timeout = int(max(15.0, per_client + 10.0))
-        result = ssh_exec(host, username, cmd, timeout=timeout)
-        text = result.stdout or ""
+    """Collect complete interface sections and retry any missing clients once."""
+    pending = clients
+    output: dict[str, dict] = {}
+    counters: dict[str, tuple[int, int]] = {}
+    issue = ""
+    for _ in range(2):
+        if not pending:
+            break
+        text, issue = _run_probe_batch(host, username, targets, pending)
         sections, netdev_text = _split_sections(text)
-        parsed = parse_batch_output(text)
-        netdev = parse_netdev(netdev_text)
-        out: dict[str, dict] = {}
-        for iface, metrics in parsed.items():
-            station = parse_station_dump(_subblocks(sections.get(iface, ""))["station"])
-            rx_tx = netdev.get(iface)
-            out[iface] = {
-                **metrics,
-                "tx_rate": station["tx_rate"],
-                "rx_rate": station["rx_rate"],
-                "rssi": station["rssi"],
-                "rx_bytes": rx_tx[0] if rx_tx is not None else None,
-                "tx_bytes": rx_tx[1] if rx_tx is not None else None,
-            }
-        return out
-    except Exception:  # noqa: BLE001 - probe failure is recorded as None fields
-        return {}
+        counters.update(parse_netdev(netdev_text))
+        for iface, metrics in parse_batch_output(text).items():
+            body = sections[iface]
+            if body.rstrip().rsplit("\n", 1)[-1] != "#END":
+                continue
+            output[iface] = {**metrics, **parse_station_dump(_subblocks(body)["station"])}
+        pending = [(iface, dut) for iface, dut in pending if iface not in output]
+
+    if pending:
+        logger.warning(
+            "SSH monitor sampling on %s missed %d/%d clients after retry (%s)",
+            host, len(pending), len(clients), issue,
+        )
+    for iface, metrics in output.items():
+        metrics["rx_bytes"], metrics["tx_bytes"] = counters.get(iface, (None, None))
+    return output
+
+
+def _run_probe_batch(
+    host: str, username: str, targets: ProbeTargets, clients: list[tuple[str, str]]
+) -> tuple[str, str]:
+    """Keep stdout from a failed SSH transfer, ending at the last complete line."""
+    script = build_batch_command(targets, clients) + "\n"
+    try:
+        result = ssh_exec(
+            host, username, "sh -s", timeout=_probe_budget_s(targets) + 4, script=script
+        )
+    except TimeoutExpired as exc:
+        partial = exc.stdout or b""
+        text = partial.decode("utf-8", errors="replace") if isinstance(partial, bytes) else partial
+        stage = "after" if "##PROBE_START" in text else "before"
+        return text.rpartition("\n")[0] + "\n", f"SSH timed out {stage} router probe start"
+    except OSError as exc:
+        return "", type(exc).__name__
+    text = result.stdout or ""
+    if result.returncode:
+        stage = "after" if "##PROBE_START" in text else "before"
+        return text, f"SSH exited {result.returncode} {stage} router probe start"
+    return text, "router probe deadline reached" if "##NETDEV" in text else "missing batch output"

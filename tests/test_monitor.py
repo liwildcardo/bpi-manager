@@ -274,11 +274,13 @@ def _batch_output() -> str:
         "DNS 0 12",
         "#HTTP",
         "200 0.123456",
+        "#END",
         "@@wcl0",
         "#DUT",
         _ping_ok("1.0"),
         "#WAN",
         _ping_loss(),
+        "#END",
         "##NETDEV",
         _NETDEV_TEXT,
     ]
@@ -301,19 +303,16 @@ def _run_generated_script(
     instead of a hand-written fixture, and frames it exactly like the remote
     shell: ``echo``, ``ping``, ``iw``, ``cat`` end their lines with a newline,
     while ``curl`` writes *exactly* its ``-w`` format (which only ends the line
-    because the script's format contains ``\\n``). Each client's ``( ... ) >
-    /tmp/bpi-probe-$$-<n> &`` subshell writes its own temp file; after ``wait``
-    the ``cat`` in interface order and the ``rm -f`` cleanup are emulated so
-    the framing the parser sees is the real post-``cat`` stdout. Any script
-    line the emulator does not recognise fails the test, so it cannot silently
-    drift from the builder.
+    because the script's format contains ``\\n``). Each client's subshell
+    writes a separate file and adds a trailer. Stub probes complete immediately,
+    so the collector emits each completed section on its first pass.
     """
     stations = stations or {}
     pings = pings or {}
     dns_results = dns_results or {}
     http_results = http_results or {}
     out: list[str] = []
-    files: dict[str, str] = {}
+    finished: list[str] = []
     current: list[str] | None = None
     env: dict[str, str] = {}
     pending_dns: tuple[int, int] = (1, 0)
@@ -322,7 +321,14 @@ def _run_generated_script(
         (current if current is not None else out).append(text)
 
     exited = False
+    collecting = False
     for line in cmd.splitlines():
+        if line == "echo '##NETDEV'":
+            collecting = False
+        if collecting:
+            continue
+        if line.startswith(("probe_dir=", "trap ")):
+            continue
         if exited and not line.startswith(") > "):
             continue
         if line == "(":
@@ -332,26 +338,16 @@ def _run_generated_script(
             pending_dns = (1, 0)
             continue
         if line.startswith(") > "):
-            close = re.fullmatch(r"\) > (\S+) 2>/dev/null &", line)
+            close = re.fullmatch(r'\) > "\$probe_dir/\d+"\.part 2>/dev/null &', line)
             assert close, f"unhandled subshell close: {line!r}"
             assert current is not None
-            files[close.group(1)] = "".join(current)
+            finished.append("".join(current) + "#END\n")
             current = None
             exited = False
             continue
-        if line == "wait":
-            assert current is None
-            continue
-        if line.startswith("cat /tmp/"):
-            paths = [tok for tok in shlex.split(line) if tok.startswith("/tmp/bpi-probe-")]
-            assert paths, f"unhandled cat line: {line!r}"
-            for path in paths:
-                out.append(files[path])
-            continue
-        if line.startswith("rm -f "):
-            for path in shlex.split(line)[2:]:
-                assert path in files, f"removing unknown temp file {path!r}"
-                files.pop(path)
+        if line.startswith("pending="):
+            out.extend(finished)
+            collecting = True
             continue
         if line.startswith("echo "):
             arg = line[len("echo ") :]
@@ -411,7 +407,6 @@ def _run_generated_script(
         else:
             raise AssertionError(f"unhandled script line: {line!r}")
     assert current is None, "unterminated subshell"
-    assert files == {}, f"temp probe files were not cleaned up: {sorted(files)}"
     return "".join(out)
 
 
@@ -548,31 +543,19 @@ def test_build_batch_command_contains_probes_and_quotes_values():
 
 
 def test_build_batch_command_probes_clients_in_parallel_temp_files():
-    """Each client runs in a background subshell; files are cat'ed in order."""
+    """Each client runs in a background subshell before the bounded collector starts."""
     targets = ProbeTargets(wan="8.8.8.8", dns="", http_url="")
     clients = [("phy1-sta0", "10.0.0.1"), ("wcl0", "10.0.1.1"), ("wcl1", "10.0.1.2")]
     lines = build_batch_command(targets, clients).splitlines()
 
     # One subshell per client, each writing its own /tmp file.
     assert lines.count("(") == 3
+    collect_at = lines.index("pending='0 1 2'")
     for index in range(3):
-        assert f") > /tmp/bpi-probe-$$-{index} 2>/dev/null &" in lines
-    # All clients are launched before a single wait; output order is the client
-    # order (the parser's @@<iface> framing stays sequential on stdout).
-    wait_at = lines.index("wait")
-    assert all(
-        lines.index(f") > /tmp/bpi-probe-$$-{index} 2>/dev/null &") < wait_at
-        for index in range(3)
-    )
-    assert (
-        lines[wait_at + 1]
-        == "cat /tmp/bpi-probe-$$-0 /tmp/bpi-probe-$$-1 /tmp/bpi-probe-$$-2 2>/dev/null"
-    )
-    assert (
-        lines[wait_at + 2]
-        == "rm -f /tmp/bpi-probe-$$-0 /tmp/bpi-probe-$$-1 /tmp/bpi-probe-$$-2"
-    )
-    assert lines[wait_at + 3] == "echo '##NETDEV'"
+        assert lines.index(f') > "$probe_dir/{index}".part 2>/dev/null &') < collect_at
+    assert '        if [ -f "$probe_dir/$index" ]; then' in lines[collect_at:]
+    assert '    [ "${uptime%%.*}" -lt "$deadline" ] || break' in lines[collect_at:]
+    assert lines[-2] == "echo '##NETDEV'"
     assert lines[-1] == "cat /proc/net/dev"
     # Each ping stays bound to its own iface, and appears inside its subshell.
     pings = [line for line in lines if line.startswith("ping ")]
@@ -759,8 +742,8 @@ def test_parse_batch_output_marks_failed_dns_and_http():
 def test_probe_device_merges_batch_sections_and_netdev(monkeypatch):
     calls: list[dict] = []
 
-    def fake_ssh(host, username, cmd, timeout=15):
-        calls.append({"host": host, "username": username, "cmd": cmd, "timeout": timeout})
+    def fake_ssh(host, username, cmd, *, timeout, script):
+        calls.append({"host": host, "username": username, "cmd": cmd, "script": script})
         return SimpleNamespace(stdout=_batch_output(), stderr="", returncode=0)
 
     monkeypatch.setattr(probes, "ssh_exec", fake_ssh)
@@ -771,8 +754,8 @@ def test_probe_device_merges_batch_sections_and_netdev(monkeypatch):
     assert len(calls) == 1
     assert calls[0]["host"] == "192.168.1.1"
     assert calls[0]["username"] == "root"
-    assert calls[0]["cmd"] == build_batch_command(targets, clients)
-    assert calls[0]["timeout"] >= 15
+    assert calls[0]["cmd"] == "sh -s"
+    assert calls[0]["script"] == build_batch_command(targets, clients) + "\n"
 
     wireless = result["phy1-sta0"]
     assert wireless["ping_dut_rtt"] == pytest.approx(2.345)
@@ -807,6 +790,31 @@ def test_probe_device_returns_empty_dict_on_any_failure(monkeypatch):
     assert probes.probe_device("h", "u", [("wcl0", "10.0.0.1")], ProbeTargets()) == {}
 
 
+def test_probe_device_keeps_completed_client_and_retries_missing_client(monkeypatch):
+    from subprocess import TimeoutExpired
+
+    first = f"@@phy1-sta0\n#DUT\n{_ping_ok()}#WAN\n{_ping_loss()}#END\n"
+    second = f"@@wcl0\n#DUT\n{_ping_ok()}#WAN\n{_ping_ok()}#END\n##NETDEV\n{_NETDEV_TEXT}"
+    calls = []
+
+    def fake_ssh(host, username, cmd, **kwargs):
+        calls.append(kwargs["script"])
+        if len(calls) == 1:
+            raise TimeoutExpired("ssh", 10, output=first.encode())
+        return SimpleNamespace(stdout=second, stderr="", returncode=0)
+
+    monkeypatch.setattr(probes, "ssh_exec", fake_ssh)
+    result = probes.probe_device(
+        "h", "u", [("phy1-sta0", "10.0.0.1"), ("wcl0", "10.0.1.1")], ProbeTargets()
+    )
+
+    assert result["phy1-sta0"]["ping_wan_loss"] == 1.0
+    assert result["wcl0"]["ping_wan_loss"] == 0.0
+    assert result["wcl0"]["rx_bytes"] == 8000
+    assert len(calls) == 2
+    assert "@@phy1-sta0" not in calls[1] and "@@wcl0" in calls[1]
+
+
 def test_builder_parser_roundtrip_with_http_url_configured(monkeypatch):
     """Regression: curl -w output must end its line before the next marker.
 
@@ -821,8 +829,8 @@ def test_builder_parser_roundtrip_with_http_url_configured(monkeypatch):
     stdout = _stub_stdout(script)
 
     # Framing: the HTTP result owns its line, followed by the next marker.
-    assert "200 0.123456\n@@wcl0\n" in stdout
-    assert "204 0.050000\n##NETDEV\n" in stdout
+    assert "200 0.123456\n#END\n@@wcl0\n" in stdout
+    assert "204 0.050000\n#END\n##NETDEV\n" in stdout
     assert "##NETDEV" in stdout.splitlines()
 
     parsed = parse_batch_output(stdout)
@@ -1363,8 +1371,8 @@ def test_sampler_default_probe_uses_ssh_batch(store, monkeypatch):
     )
     captured: dict = {}
 
-    def fake_ssh(host, username, cmd, timeout=15):
-        captured.update(host=host, username=username, cmd=cmd, timeout=timeout)
+    def fake_ssh(host, username, cmd, *, timeout, script):
+        captured.update(host=host, username=username, cmd=script, timeout=timeout)
         return SimpleNamespace(stdout=_batch_output(), stderr="", returncode=0)
 
     monkeypatch.setattr(probes, "ssh_exec", fake_ssh)
@@ -1413,12 +1421,12 @@ def test_sampler_default_probe_with_http_url_keeps_http_and_bandwidth(store, mon
     )
     counters = iter([(5000, 7000, 8000, 9000), (6000, 8000, 8500, 9500)])
 
-    def fake_ssh(host, username, cmd, timeout=15):
+    def fake_ssh(host, username, cmd, *, timeout, script):
         assert host == "192.168.1.1" and username == "root"
-        assert cmd == expected_cmd
+        assert script == expected_cmd + "\n"
         phy_rx, phy_tx, wcl_rx, wcl_tx = next(counters)
         netdev = _netdev_text((phy_rx, phy_tx), (wcl_rx, wcl_tx))
-        stdout = _stub_stdout(cmd, netdev=netdev)
+        stdout = _stub_stdout(script, netdev=netdev)
         return SimpleNamespace(stdout=stdout, stderr="", returncode=0)
 
     monkeypatch.setattr(probes, "ssh_exec", fake_ssh)
@@ -1735,9 +1743,11 @@ def test_sampler_binding_errors_are_guarded(store):
 def test_probe_device_timeout_is_independent_of_client_count(monkeypatch):
     timeouts: list[int] = []
 
-    def fake_ssh(host, username, cmd, timeout=15):
+    def fake_ssh(host, username, cmd, *, timeout, script):
         timeouts.append(timeout)
-        return SimpleNamespace(stdout="", stderr="", returncode=0)
+        markers = re.findall(r"^echo (@@\S+)$", script, re.M)
+        stdout = "".join(f"{marker}\n#END\n" for marker in markers)
+        return SimpleNamespace(stdout=stdout, stderr="", returncode=0)
 
     monkeypatch.setattr(probes, "ssh_exec", fake_ssh)
     targets = ProbeTargets(dns="example.com", http_url="http://example.com/health")
@@ -1750,8 +1760,7 @@ def test_probe_device_timeout_is_independent_of_client_count(monkeypatch):
     assert len(timeouts) == 2
     # Parallel per-client probes: the SSH budget covers one client's probe
     # window, never 40 × per-client (which would be hundreds of seconds).
-    assert timeouts[0] == timeouts[1] == 18
-    assert timeouts[1] <= 20
+    assert timeouts[0] == timeouts[1] == 14
 
 
 def test_sampler_bounds_device_concurrency_and_overlaps_devices(store):

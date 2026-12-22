@@ -9,7 +9,7 @@
  *
  * Health definition (design spec §5.6): a client is healthy when BOTH its
  * client→DUT link and its client→WAN link have no failure (`loss < 1`) in the
- * latest reading inside the window. Each client counts once in the percentage;
+ * latest reading inside the window. Each client with a known result counts once;
  * DUT-only failures are amber, WAN failures red (a client with both links down
  * is red / WAN-broken, never counted twice as two "unhealthy clients").
  */
@@ -221,11 +221,15 @@ export function dnsState(dnsOk: boolean | null | undefined): LinkState {
 
 /**
  * HTTP connectivity: any HTTP response (any status code - even 4xx/5xx) proves
- * the HTTP path is reachable. 0/null (curl's "000" = no response) is unknown.
+ * the HTTP path is reachable. Elapsed time with no status records a failed attempt.
  */
-export function httpState(httpCode: number | null | undefined): LinkState {
+export function httpState(
+  httpCode: number | null | undefined,
+  elapsedMs?: number | null
+): LinkState {
   const code = finiteOrNull(httpCode);
-  return code !== null && code > 0 ? 'ok' : 'unknown';
+  if (code !== null && code > 0) return 'ok';
+  return finiteOrNull(elapsedMs) === null ? 'unknown' : 'fail';
 }
 
 export function healthTone(
@@ -314,7 +318,7 @@ export interface HealthSummary {
   dutFails: number;
   /** Clients whose WAN link failed (per-link count; equals wanBroken). */
   wanFails: number;
-  /** `ok / total` as a percentage, or null when there are no clients. */
+  /** `ok / (total - unknown)` as a percentage, or null without probe results. */
   rate: number | null;
 }
 
@@ -335,7 +339,7 @@ export function summarizeHealth(latest: Iterable<MonitorSample>): HealthSummary 
     if (linkState(sample.ping_dut_loss) === 'fail') out.dutFails += 1;
     if (linkState(sample.ping_wan_loss) === 'fail') out.wanFails += 1;
   }
-  out.rate = out.total > 0 ? (out.ok / out.total) * 100 : null;
+  out.rate = resultPercentage(out.ok, out.total - out.unknown);
   return out;
 }
 
@@ -568,11 +572,21 @@ function lastY(points: readonly ChartPoint[]): number | null {
   return points[points.length - 1].y;
 }
 
+function resultPercentage(ok: number, measured: number): number | null {
+  return measured > 0 ? (ok / measured) * 100 : null;
+}
+
+function countProbe(tally: { ok: number; measured: number }, state: LinkState): void {
+  if (state === 'unknown') return;
+  tally.measured += 1;
+  if (state === 'ok') tally.ok += 1;
+}
+
 /**
  * One pass over the sorted samples: per-round rate / WAN stats plus the four
  * connectivity shares (DUT / WAN / DNS / HTTP — the four configured probes).
- * Each client counts once per round; a failed or missing reading is not
- * connected. The latest-sample health summary (DUT + WAN) is `summary`.
+ * Each client with a result counts once per probe per round. A round without a
+ * result leaves a gap. The latest-sample health summary (DUT + WAN) is `summary`.
  */
 export function aggregateMonitor(samples: readonly MonitorSample[]): MonitorAggregate {
   const byTs = new Map<number, MonitorSample[]>();
@@ -598,10 +612,10 @@ export function aggregateMonitor(samples: readonly MonitorSample[]): MonitorAggr
     let rttCount = 0;
     let lossSum = 0;
     let lossCount = 0;
-    let dutOk = 0;
-    let wanOk = 0;
-    let dnsOk = 0;
-    let httpOk = 0;
+    const dut = { ok: 0, measured: 0 };
+    const wan = { ok: 0, measured: 0 };
+    const dns = { ok: 0, measured: 0 };
+    const http = { ok: 0, measured: 0 };
     for (const sample of round) {
       const rate = finiteOrNull(sample.tx_rate);
       if (rate !== null) {
@@ -618,19 +632,18 @@ export function aggregateMonitor(samples: readonly MonitorSample[]): MonitorAggr
         lossSum += loss;
         lossCount += 1;
       }
-      if (linkState(sample.ping_dut_loss) === 'ok') dutOk += 1;
-      if (linkState(sample.ping_wan_loss) === 'ok') wanOk += 1;
-      if (dnsState(sample.dns_ok) === 'ok') dnsOk += 1;
-      if (httpState(sample.http_code) === 'ok') httpOk += 1;
+      countProbe(dut, linkState(sample.ping_dut_loss));
+      countProbe(wan, linkState(sample.ping_wan_loss));
+      countProbe(dns, dnsState(sample.dns_ok));
+      countProbe(http, httpState(sample.http_code, sample.http_ms));
     }
     rateSeries.push({ x: ts, y: rateCount > 0 ? rateSum : null });
     wanRttSeries.push({ x: ts, y: rttCount > 0 ? rttSum / rttCount : null });
     wanLossSeries.push({ x: ts, y: lossCount > 0 ? (lossSum / lossCount) * 100 : null });
-    const total = round.length;
-    dutOkSeries.push({ x: ts, y: total > 0 ? (dutOk / total) * 100 : null });
-    wanOkSeries.push({ x: ts, y: total > 0 ? (wanOk / total) * 100 : null });
-    dnsOkSeries.push({ x: ts, y: total > 0 ? (dnsOk / total) * 100 : null });
-    httpOkSeries.push({ x: ts, y: total > 0 ? (httpOk / total) * 100 : null });
+    dutOkSeries.push({ x: ts, y: resultPercentage(dut.ok, dut.measured) });
+    wanOkSeries.push({ x: ts, y: resultPercentage(wan.ok, wan.measured) });
+    dnsOkSeries.push({ x: ts, y: resultPercentage(dns.ok, dns.measured) });
+    httpOkSeries.push({ x: ts, y: resultPercentage(http.ok, http.measured) });
   }
 
   // Latest-sample snapshot = the per-client state map after the last round.

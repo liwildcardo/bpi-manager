@@ -1,6 +1,6 @@
 import json
 from http.server import BaseHTTPRequestHandler, HTTPServer
-from subprocess import CompletedProcess
+from subprocess import CompletedProcess, TimeoutExpired
 from threading import Thread
 from unittest.mock import MagicMock
 
@@ -515,6 +515,20 @@ def test_create_vif_applies_profile_without_a_persistent_wireless_option(monkeyp
     client.uci_add.assert_any_call(
         "network", "interface", "vif3_net", {"proto": "dhcp", "metric": "2003", "broadcast": "1"}
     )
+
+
+def test_create_vif_rechecks_profile_after_ssh_timeout(monkeypatch):
+    client = _policy_client()
+    manager = WirelessManager(client)
+    config = _vif3_config()
+    config.compat_frequency = 5220
+    ssh = MagicMock(side_effect=[TimeoutExpired("ssh", 30), CompletedProcess("ssh", 0, "", "")])
+    monkeypatch.setattr("bpi_vif_manager.wireless_manager.ssh_exec", ssh)
+
+    manager.create_vif(config)
+
+    assert ssh.call_count == 2
+    client.uci_delete.assert_not_called()
 
 
 def test_delete_vif_removes_policy_sections():

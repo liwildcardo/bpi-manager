@@ -15,6 +15,7 @@ import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any, Literal
+from uuid import uuid4
 
 from bpi_vif_manager.capture.capture_manager import CaptureManager
 from bpi_vif_manager.lan_ip import validate_lan_ip
@@ -23,6 +24,7 @@ from bpi_vif_manager.simulation import DownloadTarget
 from bpi_vif_manager.sta_compat import StaProfileError
 from bpi_vif_manager.ubus_client import UbusClient
 from bpi_vif_manager.webapp import i18n, localfs, ops
+from bpi_vif_manager.webapp.credentials import validate_wireless_credentials
 from bpi_vif_manager.webapp.events import EventBus
 from bpi_vif_manager.webapp.jobs import Job, JobCancelledError, JobManager, UserError
 from bpi_vif_manager.webapp.monitor import MonitorStore
@@ -131,6 +133,7 @@ class _WiredPoller(threading.Thread):
             if manager is not None:
                 with self._session._lock:
                     generation = self._session._disconnect_generation
+                    report_generation = self._session._report_generation
                 try:
                     statuses = manager.get_client_statuses()
                 except Exception:  # noqa: BLE001
@@ -144,7 +147,10 @@ class _WiredPoller(threading.Thread):
                     and self._session.wired_manager is manager
                 ):
                     self._session.publish_wired_statuses(
-                        statuses, owner=manager, generation=generation
+                        statuses,
+                        owner=manager,
+                        generation=generation,
+                        report_generation=report_generation,
                     )
             self._wake.wait(self.interval_s)
 
@@ -189,6 +195,8 @@ class DeviceSession:
         self._report_store: MonitorStore | None = None
         self._report_mounts: dict[tuple[str, int], tuple[str, str]] = {}
         self._report_generation = 0
+        self._report_observation_owner = uuid4().hex
+        self._report_observation_counter = 0
         self._report_clock: Callable[[], float] = time.time
         self._policy_binding_snapshot: dict[int, tuple[str, str]] | None = None
         self._policy_route_lock = threading.Lock()
@@ -317,6 +325,7 @@ class DeviceSession:
                 if key[0] == client_type and (wanted is None or key[1] in wanted):
                     self._report_mounts.pop(key, None)
             self._rebind_cached_report_mounts_locked(client_type)
+            self._report_generation += 1
 
     def _rebind_cached_report_mounts_locked(self, client_type: str | None = None) -> None:
         for kind, rows in (("wireless", self._vif_statuses), ("wired", self._wired_statuses)):
@@ -343,6 +352,10 @@ class DeviceSession:
             self.log("WARN", "report_store_failed", error=error)
         except Exception:  # noqa: BLE001 - diagnostics must not affect device work
             pass
+
+    def _next_report_observation_token(self) -> str:
+        self._report_observation_counter += 1
+        return f"{self._report_observation_owner}:{self._report_observation_counter:020d}"
 
     def _report_business_attempts(self, attempts) -> None:
         with self._lock:
@@ -373,16 +386,21 @@ class DeviceSession:
         return binding[0] if confirmed == binding[0] else None
 
     def _record_created_mount(
-        self, client_type: str, manager: Any, generation: int, identity: ClientIdentity
+        self, client_type: str, manager: Any, connection_generation: int, identity: ClientIdentity
     ) -> None:
         if not identity.is_complete:
             return
         with self._lock:
             store = self._report_store
             current = self.manager if client_type == "wireless" else self.wired_manager
-            if store is None or manager is not current or generation != self._report_generation:
+            if (
+                store is None
+                or manager is not current
+                or connection_generation != self._disconnect_generation
+            ):
                 return
             observed_at = float(self._report_clock())
+            observation_token = self._next_report_observation_token()
         try:
             opened = store.observe_mounts(
                 self.device_id,
@@ -391,6 +409,7 @@ class DeviceSession:
                 observed_at=observed_at,
                 source="created",
                 complete=False,
+                observation_token=observation_token,
             )
         except Exception as error:  # noqa: BLE001 - report persistence is best effort
             self._report_store_failure(error)
@@ -403,10 +422,13 @@ class DeviceSession:
             if (
                 self._report_store is store
                 and manager is current
-                and generation == self._report_generation
+                and connection_generation == self._disconnect_generation
             ):
+                before = self._report_mounts.copy()
                 self._report_mounts[(client_type, identity.index)] = (mount_id, identity.mac)
                 self._rebind_cached_report_mounts_locked(client_type)
+                if before != self._report_mounts:
+                    self._report_generation += 1
 
     def _observe_configured_mounts(
         self,
@@ -423,7 +445,7 @@ class DeviceSession:
         """Read and reconcile one owned remote inventory without holding the session lock."""
         with self._lock:
             store = self._report_store
-            generation = self._report_generation
+            connection_generation = self._disconnect_generation
             current = self.manager if client_type == "wireless" else self.wired_manager
             if client_type == "wireless" and current is None and allow_last_wireless:
                 current = self._last_wireless_manager
@@ -431,6 +453,7 @@ class DeviceSession:
                 return {}
             if observed_at is None:
                 observed_at = float(self._report_clock())
+            observation_token = self._next_report_observation_token()
         reader = getattr(manager, "get_configured_clients", None)
         if not callable(reader):
             return {}
@@ -460,7 +483,7 @@ class DeviceSession:
             if (
                 self._report_store is not store
                 or manager is not current
-                or generation != self._report_generation
+                or connection_generation != self._disconnect_generation
             ):
                 return {}
         try:
@@ -471,6 +494,7 @@ class DeviceSession:
                 observed_at=observed_at,
                 source=source,
                 complete=inventory_complete,
+                observation_token=observation_token,
             )
         except Exception as error:  # noqa: BLE001 - report persistence is best effort
             self._report_store_failure(error)
@@ -494,9 +518,10 @@ class DeviceSession:
             if (
                 self._report_store is not store
                 or manager is not current
-                or generation != self._report_generation
+                or connection_generation != self._disconnect_generation
             ):
                 return {}
+            before = self._report_mounts.copy()
             identity_by_index = {
                 identity.index: identity
                 for identity in confirmed_identities
@@ -531,6 +556,8 @@ class DeviceSession:
                 ):
                     self._report_mounts.pop((client_type, identity.index), None)
             self._rebind_cached_report_mounts_locked(client_type)
+            if before != self._report_mounts:
+                self._report_generation += 1
         return opened
 
     def state_snapshot(self) -> dict:
@@ -694,6 +721,7 @@ class DeviceSession:
         with self._lock:
             manager = self.manager
             generation = self._disconnect_generation
+            report_generation = self._report_generation
         if manager is None:
             return
         statuses: list[VifStatus] = []
@@ -717,7 +745,11 @@ class DeviceSession:
             associated = {}
         self._refresh_policy_routes(manager, generation)
         with self._lock:
-            if manager is not self.manager or generation != self._disconnect_generation:
+            if (
+                manager is not self.manager
+                or generation != self._disconnect_generation
+                or report_generation != self._report_generation
+            ):
                 return
             band_map = {r.name: r.band for r in self.radios}
         items = []
@@ -739,7 +771,11 @@ class DeviceSession:
         # joins with a timeout): only indices the session still tracks may
         # reach the view, or deleted rows get pushed back.
         with self._lock:
-            if manager is not self.manager or generation != self._disconnect_generation:
+            if (
+                manager is not self.manager
+                or generation != self._disconnect_generation
+                or report_generation != self._report_generation
+            ):
                 return
             tracked = set(self.all_vif_indices())
             items = [row for row in items if row["index"] in tracked]
@@ -765,11 +801,14 @@ class DeviceSession:
         *,
         owner: Any | None = None,
         generation: int | None = None,
+        report_generation: int | None = None,
     ) -> bool:
         items = [_dc(s) for s in statuses]
         with self._lock:
             if owner is not None and (
-                self.wired_manager is not owner or generation != self._disconnect_generation
+                self.wired_manager is not owner
+                or generation != self._disconnect_generation
+                or report_generation != self._report_generation
             ):
                 return False
             for row in items:
@@ -1136,14 +1175,10 @@ class DeviceSession:
         *,
         compat_frequency: int | None = None,
     ) -> Job:
-        mode = encryption.split("+", 1)[0]
-        if mode in {"psk", "psk2", "psk-mixed", "sae-mixed"}:
-            valid_passphrase = not re.search(r"[\x00\r\n\ud800-\udfff]", key) and (
-                8 <= len(key.encode("utf-8")) <= 63
-            )
-            if not valid_passphrase and not re.fullmatch(r"[a-fA-F0-9]{64}", key):
-                self.log("WARN", "invalid_vif_psk")
-                raise SessionError(self.tr("invalid_vif_psk"), code="invalid_vif_psk")
+        credential_error = validate_wireless_credentials(encryption, key)
+        if credential_error is not None:
+            self.log("WARN", credential_error)
+            raise SessionError(self.tr(credential_error), code=credential_error)
         return self.jobs.submit(
             "create_vifs",
             lambda job: self._job_create_vifs(
@@ -1228,13 +1263,13 @@ class DeviceSession:
         created: list[int] = []
         batch_failed = True
         with self._lock:
-            report_generation = self._report_generation
+            connection_generation = self._disconnect_generation
 
         def cancelled() -> bool:
             return job.cancelled or self._shutdown_done or manager is not self.manager
 
         def on_created(identity: ClientIdentity) -> None:
-            self._record_created_mount("wireless", manager, report_generation, identity)
+            self._record_created_mount("wireless", manager, connection_generation, identity)
 
         try:
             with self._vif_create_lock, self._policy_route_lock:
@@ -1445,11 +1480,11 @@ class DeviceSession:
             self.log("WARN", "lan_change_busy_op")
             raise SessionError(self.tr("lan_change_busy_op"))
         with self._lock:
-            report_generation = self._report_generation
+            connection_generation = self._disconnect_generation
             observed_at = float(self._report_clock())
         existing = manager.discover_existing_vifs()
         with self._lock:
-            if manager is not self.manager or report_generation != self._report_generation:
+            if manager is not self.manager or connection_generation != self._disconnect_generation:
                 raise SessionError(self.tr("not_connected"))
         self.vif_indices = existing
         if existing:
@@ -1500,7 +1535,7 @@ class DeviceSession:
         with self._lock:
             self.wired_op_in_progress = True
             wired_manager = self.wired_manager
-            report_generation = self._report_generation
+            connection_generation = self._disconnect_generation
         if wired_manager is None:
             raise SessionError(self.tr("not_connected"))
         # Creating wired clients reloads wired networking: stop only the
@@ -1512,7 +1547,7 @@ class DeviceSession:
 
         def on_created(identity: ClientIdentity) -> None:
             created_identities.append(identity)
-            self._record_created_mount("wired", wired_manager, report_generation, identity)
+            self._record_created_mount("wired", wired_manager, connection_generation, identity)
 
         try:
             ok, total = ops.run_create_wired(
@@ -1625,6 +1660,7 @@ class DeviceSession:
         with self._lock:
             wired_manager = self.wired_manager
             generation = self._disconnect_generation
+            report_generation = self._report_generation
             observed_at = float(self._report_clock())
         try:
             existing = wired_manager.discover_existing()
@@ -1633,7 +1669,10 @@ class DeviceSession:
             self.log("WARN", "wired_probe_failed")
             return {"items": list(self._wired_statuses)}
         published = self.publish_wired_statuses(
-            statuses, owner=wired_manager, generation=generation
+            statuses,
+            owner=wired_manager,
+            generation=generation,
+            report_generation=report_generation,
         )
         if not published:
             return {"items": list(self._wired_statuses)}

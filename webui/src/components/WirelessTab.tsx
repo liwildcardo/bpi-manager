@@ -43,6 +43,7 @@ import { downloadCsv, fileStamp, toCsv } from '../exportCsv';
 import { useI18n } from '../i18n';
 import { clientRowKey, useScopedStatus } from '../use-scoped-status';
 import { fitColumnWidths, SELECTION_COL_WIDTH, useTableWidth } from '../use-table-width';
+import { validateWirelessCredentials } from '../wireless-credentials';
 import type { PageKey } from './NavRail';
 import DeviceTag, { deviceLabel } from './DeviceTag';
 import Panel from './Panel';
@@ -77,7 +78,6 @@ const ENCRYPTION_OPTIONS = [
   { label: 'WPA3-SAE', value: 'sae' },
   { label: 'WPA2/WPA3-SAE', value: 'sae-mixed' },
 ];
-const PSK_MODES = new Set(['psk', 'psk2', 'psk-mixed', 'sae-mixed']);
 
 // ────────────────────────────── Scan + create (single device) ──
 
@@ -202,14 +202,10 @@ function ScanCreatePanel({ device: d, deviceRows, onReload }: ScanCreatePanelPro
 
   const onCreate = async () => {
     if (!selectedAp || !radioName) return;
-    if (PSK_MODES.has(encryption)) {
-      const bytes = new TextEncoder().encode(key).length;
-      const passphrase = bytes >= 8 && bytes <= 63 && !/[\0\r\n\uD800-\uDFFF]/u.test(key);
-      const rawPsk = key.length === 64 && /^[a-fA-F0-9]{64}$/.test(key);
-      if (!passphrase && !rawPsk) {
-        message.error(t('invalid_vif_psk'), 8);
-        return;
-      }
+    const credentialError = validateWirelessCredentials(encryption, key);
+    if (credentialError) {
+      message.error(t(credentialError), 8);
+      return;
     }
     // Normalise the count input (integer in [1, maxStas]) before both the
     // batch-limit check and the request body.

@@ -42,6 +42,7 @@ Design notes
 
 from __future__ import annotations
 
+import json
 import logging
 import math
 import sqlite3
@@ -475,10 +476,23 @@ class MonitorStore:
                     client_type TEXT NOT NULL,
                     last_observed_at REAL NOT NULL,
                     last_complete_at REAL,
+                    last_observation_token TEXT,
+                    last_observation_fingerprint TEXT,
                     PRIMARY KEY ("device_id", "client_type")
                 )
                 """
             )
+            inventory_columns = {
+                row[1] for row in self._conn.execute("PRAGMA table_info(mount_inventory_state)")
+            }
+            for name, kind in (
+                ("last_observation_token", "TEXT"),
+                ("last_observation_fingerprint", "TEXT"),
+            ):
+                if name not in inventory_columns:
+                    self._conn.execute(
+                        f"ALTER TABLE mount_inventory_state ADD COLUMN \"{name}\" {kind}"
+                    )
             self._conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS business_attempts (
@@ -614,6 +628,7 @@ class MonitorStore:
         observed_at: float,
         source: str,
         complete: bool,
+        observation_token: str | None = None,
     ) -> dict[int, str]:
         """Reconcile confirmed configured identities and return their open mount IDs.
 
@@ -627,6 +642,7 @@ class MonitorStore:
             observed_at=observed_at,
             source=source,
             complete=complete,
+            observation_token=observation_token,
         )
         return opened
 
@@ -639,6 +655,7 @@ class MonitorStore:
         observed_at: float,
         source: str,
         complete: bool,
+        observation_token: str | None = None,
     ) -> tuple[dict[int, str], bool]:
         """Reconcile an observation and report whether the store accepted its order."""
         at = self._finite_time(observed_at, "observed_at")
@@ -669,13 +686,59 @@ class MonitorStore:
         for index in uncertain:
             normalized.pop(index, None)
         inventory_complete = bool(complete) and not uncertain
+        fingerprint = self._observation_fingerprint(
+            normalized, observation_source, inventory_complete
+        )
 
         with self._lock, self._conn:
             state = self._conn.execute(
-                "SELECT last_observed_at, last_complete_at FROM mount_inventory_state "
+                "SELECT last_observed_at, last_complete_at, last_observation_token, "
+                "last_observation_fingerprint FROM mount_inventory_state "
                 "WHERE device_id = ? AND client_type = ?",
                 (device, kind),
             ).fetchone()
+            last_token = state[2] if state is not None else None
+            last_fingerprint = state[3] if state is not None else None
+            token_order = self._compare_observation_tokens(observation_token, last_token)
+            ordered_observation = token_order is not None and token_order > 0
+            exact_replay = (
+                state is not None
+                and token_order == 0
+                and fingerprint == last_fingerprint
+            ) or (
+                state is not None
+                and at == float(state[0])
+                and fingerprint == last_fingerprint
+                and (observation_token is None or observation_token == last_token)
+            )
+            if state is not None and token_order is not None and token_order < 0:
+                return {}, False
+            if (
+                state is not None
+                and token_order == 0
+                and fingerprint != last_fingerprint
+            ):
+                return {}, False
+            if exact_replay:
+                current: dict[int, str] = {}
+                open_rows = self._conn.execute(
+                    f"SELECT {_MOUNT_SELECT} FROM client_mounts "
+                    'WHERE device_id = ? AND client_type = ? AND ended_at IS NULL '
+                    'ORDER BY "index"',
+                    (device, kind),
+                ).fetchall()
+                open_by_index = {
+                    int(row[3]): dict(zip(_MOUNT_COLUMNS, row, strict=True)) for row in open_rows
+                }
+                for index, identity in normalized.items():
+                    existing = open_by_index.get(index)
+                    if (
+                        existing is not None
+                        and existing["mac"] == identity.mac
+                        and float(existing["started_at"]) <= at
+                    ):
+                        current[index] = str(existing["mount_id"])
+                return current, True
             if state is not None and at < float(state[0]):
                 return {}, False
             open_rows = self._conn.execute(
@@ -690,12 +753,11 @@ class MonitorStore:
             if (
                 state is not None
                 and at == float(state[0])
-                and inventory_complete
-                and not normalized
-                and any(float(item["started_at"]) >= at for item in open_by_index.values())
+                and not ordered_observation
+                and observation_source != "created"
             ):
-                # Equal timestamps have no intrinsic order. An empty replay must
-                # never close a mount created in the same observed instant.
+                # Without an explicit newer observation, conflicting equal-time
+                # replays are ambiguous and must not change mount boundaries.
                 return {}, False
             opened: dict[int, str] = {}
             for index in sorted(normalized):
@@ -703,7 +765,11 @@ class MonitorStore:
                 existing = open_by_index.get(index)
                 if existing is not None and at < float(existing["started_at"]):
                     continue
-                if existing is not None and existing["mac"] == identity.mac:
+                if (
+                    existing is not None
+                    and existing["mac"] == identity.mac
+                    and observation_source != "created"
+                ):
                     mount_id = str(existing["mount_id"])
                     self._conn.execute(
                         "UPDATE client_mounts SET last_confirmed_at = ?, radio = ?, ssid = ?, "
@@ -779,20 +845,64 @@ class MonitorStore:
             if state is None:
                 self._conn.execute(
                     "INSERT INTO mount_inventory_state "
-                    "(device_id, client_type, last_observed_at, last_complete_at) "
-                    "VALUES (?, ?, ?, ?)",
-                    (device, kind, at, at if inventory_complete else None),
+                    "(device_id, client_type, last_observed_at, last_complete_at, "
+                    "last_observation_token, last_observation_fingerprint) "
+                    "VALUES (?, ?, ?, ?, ?, ?)",
+                    (
+                        device,
+                        kind,
+                        at,
+                        at if inventory_complete else None,
+                        observation_token,
+                        fingerprint,
+                    ),
                 )
             else:
                 last_complete_at = (
                     at if inventory_complete else state[1]
                 )
                 self._conn.execute(
-                    "UPDATE mount_inventory_state SET last_observed_at = ?, last_complete_at = ? "
+                    "UPDATE mount_inventory_state SET last_observed_at = ?, last_complete_at = ?, "
+                    "last_observation_token = ?, last_observation_fingerprint = ? "
                     "WHERE device_id = ? AND client_type = ?",
-                    (at, last_complete_at, device, kind),
+                    (at, last_complete_at, observation_token, fingerprint, device, kind),
                 )
         return opened, True
+
+    @staticmethod
+    def _observation_fingerprint(
+        identities: dict[int, ClientIdentity], source: str, complete: bool
+    ) -> str:
+        values = [
+            [
+                index,
+                identity.mac,
+                identity.radio,
+                identity.ssid,
+                identity.bssid,
+                identity.vlan_id,
+            ]
+            for index, identity in sorted(identities.items())
+        ]
+        return json.dumps(
+            {"source": source, "complete": complete, "identities": values},
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+
+    @staticmethod
+    def _compare_observation_tokens(current: str | None, previous: str | None) -> int | None:
+        if not current or not previous:
+            return None
+        try:
+            current_owner, current_seq = current.rsplit(":", 1)
+            previous_owner, previous_seq = previous.rsplit(":", 1)
+            if current_owner != previous_owner:
+                return None
+            return int(current_seq) - int(previous_seq)
+        except (TypeError, ValueError):
+            return None
 
     def find_mount_id(
         self,
@@ -1152,7 +1262,9 @@ class MonitorSampler(threading.Thread):
         self._last_prune_at: float | None = None
         # Last successful byte counters per (device_id, client_type, index) so
         # rx_bps/tx_bps can be derived without persisting sampler state.
-        self._prev_bytes: dict[tuple[str, str, int], tuple[float, int, int]] = {}
+        self._prev_bytes: dict[
+            tuple[str, str, int], tuple[float, int, int, str, str | None]
+        ] = {}
         # Device workers run concurrently; each (device_id, client_type, index)
         # key is owned by one device's worker but guard the map anyway.
         self._rates_lock = threading.Lock()
@@ -1599,21 +1711,36 @@ class MonitorSampler(threading.Thread):
         """Derive rx_bps/tx_bps from /proc/net/dev byte counters (None if no baseline)."""
         rx_value = row["rx_bytes"]
         tx_value = row["tx_bytes"]
-        if rx_value is None or tx_value is None:
-            return  # probe missing: keep the last successful baseline
-        try:
-            rx_bytes = int(rx_value)
-            tx_bytes = int(tx_value)
-        except (TypeError, ValueError):
-            return
         key = (row["device_id"], entry["client_type"], entry["index"])
+        iface = str(row.get("iface") or "")
+        mount_id = row.get("report_mount_id")
         with self._rates_lock:
+            if rx_value is None or tx_value is None:
+                self._prev_bytes.pop(key, None)
+                return
+            try:
+                rx_bytes = int(rx_value)
+                tx_bytes = int(tx_value)
+            except (TypeError, ValueError):
+                self._prev_bytes.pop(key, None)
+                return
             previous = self._prev_bytes.get(key)
             if previous is not None:
-                prev_ts, prev_rx, prev_tx = previous
+                prev_ts, prev_rx, prev_tx, prev_iface, prev_mount = previous
                 elapsed = ts - prev_ts
-                # Counters reset when an interface is recreated: no bogus negative rate.
-                if elapsed > 0 and rx_bytes >= prev_rx and tx_bytes >= prev_tx:
+                try:
+                    interval = float(self.interval_s)
+                except (TypeError, ValueError):
+                    interval = DEFAULT_BUCKET_S
+                if not math.isfinite(interval) or interval <= 0:
+                    interval = DEFAULT_BUCKET_S
+                if (
+                    prev_iface == iface
+                    and prev_mount == mount_id
+                    and 0 < elapsed <= 2 * interval
+                    and rx_bytes >= prev_rx
+                    and tx_bytes >= prev_tx
+                ):
                     row["rx_bps"] = (rx_bytes - prev_rx) / elapsed
                     row["tx_bps"] = (tx_bytes - prev_tx) / elapsed
-            self._prev_bytes[key] = (ts, rx_bytes, tx_bytes)
+            self._prev_bytes[key] = (ts, rx_bytes, tx_bytes, iface, mount_id)

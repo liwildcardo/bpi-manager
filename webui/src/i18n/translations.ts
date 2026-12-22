@@ -56,6 +56,18 @@ export const translations: Translations = {
     en: 'Enter an 8–63 byte Wi-Fi passphrase on one line or a 64-digit hexadecimal PSK.',
     zh: '请输入 8–63 字节的单行 Wi-Fi 密码，或 64 个十六进制字符组成的 PSK。',
   },
+  invalid_vif_wep_key: {
+    en: 'WEP requires a 5- or 13-character key, or 10/26 hexadecimal digits.',
+    zh: 'WEP 需要 5 或 13 字符密钥，或 10/26 位十六进制密钥。',
+  },
+  invalid_vif_open_key: {
+    en: 'Open networks do not accept a Wi-Fi key.',
+    zh: '开放网络不应填写 Wi-Fi 密码。',
+  },
+  invalid_vif_encryption: {
+    en: 'Choose a supported wireless security mode.',
+    zh: '请选择支持的无线加密模式。',
+  },
   deleting_vif: { en: 'Deleting VIF-{index}...', zh: '正在删除 VIF-{index}...' },
   vif_deleted: { en: 'VIF-{index} deleted.', zh: 'VIF-{index} 已删除。' },
   deleting_vifs: {

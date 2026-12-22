@@ -131,6 +131,13 @@ def _md(value: Any) -> str:
     text = text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
     text = re.sub(r"[\r\n]+", " ", text)
     text = re.sub(r"^(\s*)([-+])", r"\1\\\2", text)
+    text = re.sub(
+        r"\b([A-Za-z][A-Za-z0-9+.-]*):/{2}",
+        lambda match: match.group(1) + "\\:\\/\\/",
+        text,
+    )
+    text = text.replace("@", "\\@")
+    text = re.sub(r"\bwww\.", lambda _match: "www\\.", text)
     return re.sub(r"([`*_{}\[\]()#+!~|>])", r"\\\1", text)
 
 
@@ -294,6 +301,7 @@ class MountStats:
     last_state_at: float | None = None
     disconnects: int = 0
     counter_previous: dict[str, tuple[float, int, int]] = field(default_factory=dict)
+    last_counter_iface: str | None = None
     rx_delta: int = 0
     tx_delta: int = 0
     has_counter_pair: bool = False
@@ -334,6 +342,12 @@ class MountStats:
         iface = str(row.get("iface") or "").strip()
         rx_bytes = _int_or_none(row.get("rx_bytes"))
         tx_bytes = _int_or_none(row.get("tx_bytes"))
+        if iface and self.last_counter_iface is not None and iface != self.last_counter_iface:
+            if self.counter_previous:
+                self.counter_gaps += 1
+            self.counter_previous.clear()
+        if iface:
+            self.last_counter_iface = iface
         previous = self.counter_previous.get(iface) if iface else None
         if iface and rx_bytes is not None and tx_bytes is not None:
             if previous is not None:
@@ -346,8 +360,13 @@ class MountStats:
                 else:
                     self.counter_gaps += 1
             self.counter_previous[iface] = (observed_at, rx_bytes, tx_bytes)
-        elif previous is not None:
-            self.counter_gaps += 1
+        else:
+            if previous is not None:
+                self.counter_gaps += 1
+            if iface:
+                self.counter_previous.pop(iface, None)
+            else:
+                self.counter_previous.clear()
 
 
 @dataclass
@@ -457,6 +476,7 @@ def _common_metric_cells(stats: SampleStats) -> list[str]:
 
 def _business_view(row: dict, window_start: float, window_end: float) -> dict | None:
     queued_at = float(row["queued_at"])
+    started_at = _float_or_none(row["started_at"])
     finished_at = _float_or_none(row["finished_at"])
     observed_at = float(row["observed_at"])
     record_end = finished_at if finished_at is not None else observed_at
@@ -472,14 +492,15 @@ def _business_view(row: dict, window_start: float, window_end: float) -> dict | 
     if confirmed:
         visible_status = {"success": "成功", "failed": "失败", "stopped": "已停止"}[status]
         exit_code = _int_or_none(row["exit_code"])
-        visible_observed = observed_at
+        visible_observed = observed_at if observed_at <= window_end else None
     else:
-        visible_status = {
-            "queued": "排队中",
-            "running": "运行中",
-        }.get(status, "未确认结果")
+        if started_at is not None and started_at <= window_end:
+            visible_status = "运行中"
+        else:
+            visible_status = "排队中"
         exit_code = None
         visible_observed = observed_at if observed_at <= window_end else None
+    visible_started = started_at if started_at is not None and started_at <= window_end else None
     rx_value = row.get("rx_bytes_delta") if observed_at <= window_end else None
     return {
         "row": row,
@@ -488,6 +509,7 @@ def _business_view(row: dict, window_start: float, window_end: float) -> dict | 
         "status": visible_status,
         "exit_code": exit_code,
         "observed_at": visible_observed,
+        "started_at": visible_started,
         "rx_value": rx_value,
         "rx_suppressed": row.get("rx_bytes_delta") is not None and observed_at > window_end,
         "partial": clipped or not confirmed,
@@ -959,7 +981,7 @@ def _build_report(
                     _md(row["mac"]),
                     _md(row.get("mount_id") or "未归属"),
                     _md(_iso(_float_or_none(row["queued_at"]))),
-                    _md(_iso(_float_or_none(row["started_at"]))),
+                    _md(_iso(view["started_at"])),
                     _md(normalize_target_host(row.get("target_host")) or "—"),
                     _value_unit(_float_or_none(row.get("rate_mbps")), "Mbps"),
                     _md(view["status"]),

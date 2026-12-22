@@ -14,7 +14,7 @@ from bpi_vif_manager.models import ApInfo, RadioInfo, VifConfig, VifStatus
 from bpi_vif_manager.policy_routing import commit_and_reload, stage_metric, stage_policy_route
 from bpi_vif_manager.ssh_utils import ssh_exec
 from bpi_vif_manager.sta_compat import StaProfileError, sta_profile_command
-from bpi_vif_manager.ubus_client import UbusClient
+from bpi_vif_manager.ubus_client import UbusClient, UbusError
 from bpi_vif_manager.webapp.report_model import ClientIdentity, ConfiguredInventory
 
 _DEFAULT_MAX_STAS = 19
@@ -22,6 +22,12 @@ _STA_PROFILE_RESTORE_BUDGET_S = 12
 _logger = logging.getLogger(__name__)
 
 _VIF_NET_RE = re.compile(r"^vif(\d+)_net$")
+
+
+def _is_uci_not_found(error: BaseException) -> bool:
+    return (isinstance(error, UbusError) and error.status_code == 4) or (
+        "not found" in str(error).lower()
+    )
 
 # Policy-routing table base: VIF N uses table/priority/metric _TABLE_BASE + N
 # (virtual wired clients use 1000 + N; the two ranges never collide).
@@ -731,8 +737,9 @@ class WirelessManager:
         ]:
             try:
                 self._client.uci_delete(config_name, section_name)
-            except Exception:
-                pass  # Section may not exist
+            except Exception as error:
+                if not _is_uci_not_found(error):
+                    raise  # Real delete failures must reach the operation result.
 
     def _commit_and_restart(
         self, on_wireless_commit: Callable[[], None] | None = None

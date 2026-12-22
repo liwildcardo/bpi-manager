@@ -1322,7 +1322,7 @@ def test_sampler_bandwidth_uses_netdev_delta(store):
     assert after_reset["tx_bps"] == pytest.approx(100.0)
 
 
-def test_sampler_keeps_byte_baseline_across_failed_probe(store):
+def test_sampler_invalidates_byte_baseline_across_failed_probe(store):
     events = _RecordingBus()
     session = _FakeSession("a", vif_statuses=[_vif_status(0)], netdevs={0: "phy1-sta0"})
     fleet = _FakeFleet(
@@ -1335,6 +1335,7 @@ def test_sampler_keeps_byte_baseline_across_failed_probe(store):
             {"rx_bytes": 1000, "tx_bytes": 2000},
             RuntimeError("probe timeout"),
             {"rx_bytes": 1500, "tx_bytes": 2500},
+            {"rx_bytes": 1600, "tx_bytes": 2600},
         ]
     )
 
@@ -1353,8 +1354,10 @@ def test_sampler_keeps_byte_baseline_across_failed_probe(store):
     assert missing["state"] == "online"
 
     recovered = sampler.sample_once(110.0)[0]
-    assert recovered["rx_bps"] == pytest.approx(50.0)  # (1500-1000)/10s
-    assert recovered["tx_bps"] == pytest.approx(50.0)
+    assert recovered["rx_bps"] is None and recovered["tx_bps"] is None
+    resumed = sampler.sample_once(115.0)[0]
+    assert resumed["rx_bps"] == pytest.approx(20.0)
+    assert resumed["tx_bps"] == pytest.approx(20.0)
 
 
 def test_sampler_default_probe_uses_ssh_batch(store, monkeypatch):

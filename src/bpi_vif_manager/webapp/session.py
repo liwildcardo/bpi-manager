@@ -340,6 +340,36 @@ class DeviceSession:
         except Exception:  # noqa: BLE001 - diagnostics must not affect device work
             pass
 
+    def _report_business_attempts(self, attempts) -> None:
+        with self._lock:
+            store = self._report_store
+        if store is None:
+            return
+        try:
+            store.write_business_attempts(attempts)
+        except Exception as error:  # noqa: BLE001 - live simulation semantics are unchanged
+            self._report_store_failure(error)
+
+    def _resolve_report_mount(self, index: int, client_type: str, at: float) -> str | None:
+        try:
+            key = (str(client_type), int(index))
+            at_value = float(at)
+        except (TypeError, ValueError):
+            return None
+        with self._lock:
+            binding = self._report_mounts.get(key)
+            store = self._report_store
+        if binding is None or store is None:
+            return None
+        try:
+            confirmed = store.find_mount_id(
+                self.device_id, key[0], key[1], binding[1], at_value
+            )
+        except Exception as error:  # noqa: BLE001 - an unresolved mount never blocks a download
+            self._report_store_failure(error)
+            return None
+        return binding[0] if confirmed == binding[0] else None
+
     def _record_created_mount(
         self, client_type: str, manager: Any, generation: int, identity: ClientIdentity
     ) -> None:
@@ -959,6 +989,8 @@ class DeviceSession:
                     pid_path="/tmp/bpi-sim-wired-pids",
                     client_type="wired",
                     device_id=self.device_id,
+                    report_sink=self._report_business_attempts,
+                    resolve_mount=self._resolve_report_mount,
                 ),
                 "wireless": SimulationSession(
                     self.host,
@@ -969,6 +1001,8 @@ class DeviceSession:
                     pid_path="/tmp/bpi-sim-wireless-pids",
                     client_type="wireless",
                     device_id=self.device_id,
+                    report_sink=self._report_business_attempts,
+                    resolve_mount=self._resolve_report_mount,
                 ),
             }
             self._start_polling()

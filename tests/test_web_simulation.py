@@ -6,7 +6,9 @@ import subprocess
 
 import pytest
 
+import bpi_vif_manager.webapp.simulation as simulation_module
 from bpi_vif_manager.simulation import POLL_SEP, DownloadTarget
+from bpi_vif_manager.webapp.monitor import MonitorStore
 from bpi_vif_manager.webapp.simulation import (
     MAX_CONCURRENT,
     SimulationBusyError,
@@ -308,3 +310,186 @@ def test_wireless_iface_rx_bytes_tracked(fake):
     sim._tick(now=100.0)
     row = sim.rows()[0]
     assert row["bytes"] == 500
+
+
+MAC_A = "02:00:00:00:00:0a"
+
+
+def _attempt_rows(store: MonitorStore) -> list[dict]:
+    with store.report_snapshot() as conn:
+        return [dict(row) for row in conn.execute("SELECT * FROM business_attempts")]
+
+
+def _sink(store: MonitorStore):
+    return lambda attempts: store.write_business_attempts(attempts)
+
+
+def test_business_attempts_survive_next_run_and_restart(fake, tmp_path):
+    path = tmp_path / "monitor.sqlite"
+    store = MonitorStore(path)
+    sim, _ = _custom_session(
+        fake,
+        client_type="wireless",
+        device_id="dev-a",
+        report_sink=_sink(store),
+        resolve_mount=lambda index, client_type, at: "mount-a",
+    )
+    sim._wall_clock = lambda: 100.0
+    fake.poll_script = [
+        poll_output({"phy1-sta0": 0}, {}),
+        poll_output({"phy1-sta0": 6000}, {0: 0}),
+    ]
+    url = "https://demo:token@example.com/file?secret=x"
+    try:
+        sim.start([DownloadTarget(0, "phy1-sta0", "10.0.0.2", MAC_A)], url, 1.0)
+        sim._tick(now=101.0)
+        first = _attempt_rows(store)[0]
+        assert first["status"] == "success" and first["exit_code"] == 0
+        assert first["started_at"] == 100.0 and first["finished_at"] == 101.0
+        assert first["rx_bytes_delta"] == 6000 and first["mount_id"] == "mount-a"
+        assert first["target_host"] == "example.com" and first["mac"] == MAC_A
+
+        fake.poll_output = poll_output({"phy1-sta0": 1000}, {})
+        sim.start([DownloadTarget(0, "phy1-sta0", "10.0.0.2", MAC_A)], url, 1.0)
+        sim.stop()
+        rows = _attempt_rows(store)
+        assert len(rows) == 2
+        assert next(row for row in rows if row["attempt_id"] == first["attempt_id"]) == first
+
+        # A cold replacement instance must not rewrite another instance's live attempt.
+        restart_path = tmp_path / "restart.sqlite"
+        old_store = MonitorStore(restart_path)
+        old_sim, _ = _custom_session(
+            fake,
+            client_type="wireless",
+            device_id="dev-a",
+            report_sink=_sink(old_store),
+            resolve_mount=lambda index, client_type, at: "mount-a",
+        )
+        old_sim._wall_clock = lambda: 200.0
+        fake.poll_output = ""
+        fake.poll_script = [
+            poll_output({"phy1-sta0": 0}, {}),
+            poll_output({"phy1-sta0": 5000}, {}),
+        ]
+        old_sim.start([DownloadTarget(0, "phy1-sta0", "10.0.0.2", MAC_A)], url, 1.0)
+        old_sim._tick(now=202.0)
+        live = _attempt_rows(old_store)[0]
+        assert live["status"] == "running" and live["rx_bytes_delta"] == 5000
+        old_sim._running = False
+        old_sim._wake.set()
+
+        new_store = MonitorStore(restart_path)
+        new_sim, _ = _custom_session(
+            fake,
+            client_type="wireless",
+            device_id="dev-a",
+            report_sink=_sink(new_store),
+            resolve_mount=lambda index, client_type, at: "mount-b",
+        )
+        new_sim._wall_clock = lambda: 210.0
+        try:
+            new_sim.start(
+                [DownloadTarget(1, "phy1-sta1", "10.0.0.3", "02:00:00:00:00:0b")], url, 1.0
+            )
+            new_sim.stop()
+            preserved = next(
+                row for row in _attempt_rows(new_store) if row["attempt_id"] == live["attempt_id"]
+            )
+            assert preserved["status"] == "running" and preserved["exit_code"] is None
+            assert preserved["finished_at"] is None and preserved["rx_bytes_delta"] == 5000
+            assert preserved["observed_at"] == 202.0
+        finally:
+            new_store.close()
+            old_store.close()
+    finally:
+        sim.stop()
+        store.close()
+
+
+def test_download_history_records_failure_stop_and_hostname_only(fake, tmp_path, monkeypatch):
+    store = MonitorStore(tmp_path / "monitor.sqlite")
+    url = "https://demo:token@example.com/file?secret=x"
+    try:
+        sim, _ = _custom_session(fake, device_id="dev-a", report_sink=_sink(store))
+        fake.poll_script = [
+            poll_output({"wcl0": 0}, {}),
+            poll_output({"wcl0": 3}, {0: 28}),
+        ]
+        sim.start([DownloadTarget(0, "wcl0", "10.0.0.2", MAC_A)], url, 1.0)
+        sim._tick(now=102.0)
+        failed = next(row for row in _attempt_rows(store) if row["index"] == 0)
+        assert failed["status"] == "failed" and failed["exit_code"] == 28
+        assert failed["rx_bytes_delta"] == 3 and failed["finished_at"] == 102.0
+
+        monkeypatch.setattr(simulation_module, "MAX_CONCURRENT", 1)
+        queued_sim, _ = _custom_session(fake, device_id="dev-a", report_sink=_sink(store))
+        fake.poll_script = []
+        fake.poll_output = ""
+        queued_sim.start(
+            [
+                DownloadTarget(0, "wcl0", "10.0.0.2", MAC_A),
+                DownloadTarget(1, "wcl1", "10.0.0.3", "02:00:00:00:00:0b"),
+            ],
+            url,
+            1.0,
+        )
+        queued_sim.stop()
+        stopped = [row for row in _attempt_rows(store) if row["run_id"] == queued_sim._run_id]
+        assert {row["index"] for row in stopped} == {0, 1}
+        assert all(row["status"] == "stopped" and row["exit_code"] is None for row in stopped)
+
+        launch_sim, _ = _custom_session(fake, device_id="dev-a", report_sink=_sink(store))
+        fake.fail_launch = True
+        with pytest.raises(RuntimeError):
+            launch_sim.start([DownloadTarget(2, "wcl2", "10.0.0.4", MAC_A)], url, 1.0)
+        launch_error = next(
+            row for row in _attempt_rows(store) if row["run_id"] == launch_sim._run_id
+        )
+        assert launch_error["status"] == "failed" and launch_error["started_at"] is None
+        assert launch_error["exit_code"] is None and launch_error["finished_at"] is not None
+
+        fake.fail_launch = False
+        skipped_sim, _ = _custom_session(fake, device_id="dev-a", report_sink=_sink(store))
+        result = skipped_sim.start(
+            [
+                DownloadTarget(3, "wcl3", "10.0.0.5", MAC_A),
+                DownloadTarget(4, "wcl4", "", "02:00:00:00:00:0b"),
+            ],
+            url,
+            1.0,
+        )
+        skipped_sim.stop()
+        assert result["skipped"] == 1
+        skipped_rows = [row for row in _attempt_rows(store) if row["run_id"] == skipped_sim._run_id]
+        assert [row["index"] for row in skipped_rows] == [3]
+        assert {row["target_host"] for row in _attempt_rows(store)} == {"example.com"}
+        raw = sqlite_dump(store)
+        assert b"token" not in raw and b"secret=x" not in raw
+    finally:
+        store.close()
+
+
+def sqlite_dump(store: MonitorStore) -> bytes:
+    with store.report_snapshot() as conn:
+        rows = [dict(row) for row in conn.execute("SELECT * FROM business_attempts")]
+    return repr(rows).encode("utf-8")
+
+
+def test_report_sink_failure_keeps_start_result_and_sse(fake):
+    logs: list[tuple] = []
+
+    def broken_sink(attempts):
+        raise RuntimeError("database unavailable")
+
+    def log(level, key, **params):
+        logs.append((level, key, params))
+
+    sim, events = _custom_session(fake, report_sink=broken_sink, log=log, device_id="dev-a")
+    result = sim.start([DownloadTarget(0, "wcl0", "10.0.0.2", MAC_A)], "http://x/f", 1.0)
+    assert result == {"started": 1, "queued": 0, "skipped": 0}
+    assert events.progress()[-1]["device_id"] == "dev-a"
+    assert events.progress()[-1]["rows"][0]["state"] == "running"
+    assert any(key == "report_store_failed" for _, key, _ in logs)
+    sim.stop()
+    assert events.progress()[-1]["rows"][0]["state"] == "stopped"

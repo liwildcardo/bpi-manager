@@ -10,9 +10,13 @@ slots on later ticks.
 
 from __future__ import annotations
 
+import logging
+import math
 import threading
 import time
+from collections.abc import Callable, Sequence
 from typing import Any
+from uuid import uuid4
 
 from bpi_vif_manager.simulation import (
     POLL_SEP,
@@ -26,6 +30,12 @@ from bpi_vif_manager.simulation import (
 )
 from bpi_vif_manager.ssh_utils import ssh_exec
 from bpi_vif_manager.webapp.events import EventBus
+from bpi_vif_manager.webapp.report_model import (
+    BusinessAttempt,
+    normalize_target_host,
+)
+
+logger = logging.getLogger(__name__)
 
 MAX_CONCURRENT = 200
 _STATUS_PATH = "/tmp/bpi-sim-status"
@@ -34,6 +44,7 @@ _POLL_INTERVAL_S = 2.0
 _STALL_WARN_S = 300.0
 
 _TERMINAL = ("success", "failed", "stopped")
+_UNSET = object()
 
 
 class SimulationBusyError(Exception):
@@ -60,6 +71,8 @@ class SimulationSession:
         pid_path: str = _PID_PATH,
         client_type: str = "wired",
         device_id: str = "",
+        report_sink: Callable[[Sequence[BusinessAttempt]], None] | None = None,
+        resolve_mount: Callable[[int, str, float], str | None] | None = None,
     ) -> None:
         self.host = host
         self.username = username
@@ -70,6 +83,8 @@ class SimulationSession:
         self._status_path = status_path
         self._pid_path = pid_path
         self._client_type = client_type
+        self._report_sink = report_sink
+        self._resolve_mount = resolve_mount
         self._lock = threading.RLock()
         self._rows: dict[int, dict[str, Any]] = {}
         self._queue: list[DownloadTarget] = []
@@ -83,6 +98,11 @@ class SimulationSession:
         self._running = False
         self._thread: threading.Thread | None = None
         self._wake = threading.Event()
+        self._wall_clock: Callable[[], float] = time.time
+        self._run_id = ""
+        self._attempts: dict[int, dict[str, Any]] = {}
+        self._rate_mbps: float | None = None
+        self._target_host = ""
 
     @property
     def running(self) -> bool:
@@ -106,8 +126,51 @@ class SimulationSession:
             self._baseline.pop(index, None)
             self._last_progress.pop(index, None)
             self._stalled.discard(index)
+            self._attempts.pop(index, None)
             self._publish()
             return True
+
+    def _update_attempt(
+        self,
+        index: int,
+        *,
+        observed_at: float,
+        status: Any = _UNSET,
+        started_at: Any = _UNSET,
+        finished_at: Any = _UNSET,
+        exit_code: Any = _UNSET,
+        rx_bytes_delta: Any = _UNSET,
+    ) -> None:
+        state = self._attempts.get(index)
+        if state is None:
+            return
+        state["observed_at"] = observed_at
+        for name, value in (
+            ("status", status),
+            ("started_at", started_at),
+            ("finished_at", finished_at),
+            ("exit_code", exit_code),
+            ("rx_bytes_delta", rx_bytes_delta),
+        ):
+            if value is not _UNSET:
+                state[name] = value
+
+    def _persist_attempts(self, indices: Sequence[int] | None = None) -> None:
+        if self._report_sink is None:
+            return
+        selected = list(self._attempts) if indices is None else list(indices)
+        attempts = [
+            BusinessAttempt(**self._attempts[index])
+            for index in selected
+            if index in self._attempts
+        ]
+        if not attempts:
+            return
+        try:
+            self._report_sink(attempts)
+        except Exception as error:  # noqa: BLE001 - history cannot change live download semantics
+            logger.warning("could not persist simulation history: %s", error)
+            self._emit("WARN", "report_store_failed", error=error)
 
     def start(self, targets: list[DownloadTarget], url: str, rate_mbps: float) -> dict[str, Any]:
         with self._lock:
@@ -117,6 +180,7 @@ class SimulationSession:
             queue = [t for t in targets if t.ip]
             if not queue:
                 self._rows = {}
+                self._attempts = {}
                 self._publish()
                 return {"started": 0, "queued": 0, "skipped": skipped}
             probe = ssh_exec(self.host, self.username, "command -v curl", timeout=10)
@@ -127,6 +191,16 @@ class SimulationSession:
                 raise SimulationToolError("curl not found on device")
             self._url = url
             self._rate_arg = rate_limit_arg(rate_mbps)
+            queued_at = float(self._wall_clock())
+            try:
+                rate_value = float(rate_mbps)
+                if not math.isfinite(rate_value):
+                    rate_value = None
+            except (TypeError, ValueError):
+                rate_value = None
+            self._rate_mbps = rate_value
+            self._target_host = normalize_target_host(url)
+            self._run_id = uuid4().hex
             self._rows = {
                 t.index: {
                     "index": t.index,
@@ -139,20 +213,65 @@ class SimulationSession:
                 }
                 for t in queue
             }
+            self._attempts = {}
+            for target in queue:
+                mount_id = None
+                if self._resolve_mount is not None:
+                    try:
+                        mount_id = self._resolve_mount(target.index, self._client_type, queued_at)
+                    except Exception as error:  # noqa: BLE001 - unresolved history is still usable
+                        self._emit("WARN", "report_store_failed", error=error)
+                self._attempts[target.index] = {
+                    "attempt_id": uuid4().hex,
+                    "run_id": self._run_id,
+                    "device_id": self.device_id,
+                    "client_type": self._client_type,
+                    "index": target.index,
+                    "mac": target.mac,
+                    "mount_id": mount_id,
+                    "business_type": "download",
+                    "target_host": self._target_host,
+                    "rate_mbps": self._rate_mbps,
+                    "queued_at": queued_at,
+                    "started_at": None,
+                    "finished_at": None,
+                    "observed_at": queued_at,
+                    "status": "queued",
+                    "exit_code": None,
+                    "rx_bytes_delta": None,
+                }
+            self._persist_attempts([target.index for target in queue])
             self._queue = list(queue)
             self._prev_raw = {}
             self._baseline = self._take_counters()  # per-run byte baseline
             self._last_progress = {}
             self._stalled = set()
             self._prev_t = None
-            first = self._take_next(MAX_CONCURRENT)
+            first = self._take_next(MAX_CONCURRENT, observed_at=queued_at)
             try:
                 self._launch(first, reset=True)
             except Exception:
+                failed_at = float(self._wall_clock())
                 for t in first:
                     self._rows[t.index]["state"] = "failed"
+                    self._update_attempt(
+                        t.index,
+                        observed_at=failed_at,
+                        status="failed",
+                        finished_at=failed_at,
+                    )
+                self._persist_attempts([t.index for t in first])
                 self._publish()
                 raise
+            launched_at = float(self._wall_clock())
+            for t in first:
+                self._update_attempt(
+                    t.index,
+                    observed_at=launched_at,
+                    status="running",
+                    started_at=launched_at,
+                )
+            self._persist_attempts([t.index for t in first])
             self._running = True
             self._thread = threading.Thread(target=self._loop, daemon=True)
             self._thread.start()
@@ -168,10 +287,19 @@ class SimulationSession:
             except Exception:  # noqa: BLE001 - marking stopped matters more than kill errors
                 pass
             stopped = 0
+            stopped_at = float(self._wall_clock())
             for row in self._rows.values():
                 if row["state"] in ("queued", "running"):
                     row["state"] = "stopped"
+                    self._update_attempt(
+                        row["index"],
+                        observed_at=stopped_at,
+                        status="stopped",
+                        finished_at=stopped_at,
+                        rx_bytes_delta=int(row["bytes"]),
+                    )
                     stopped += 1
+            self._persist_attempts()
             self._queue = []
             self._running = False
             self._wake.set()
@@ -182,11 +310,14 @@ class SimulationSession:
     # internals
     # ------------------------------------------------------------------
 
-    def _take_next(self, n: int) -> list[DownloadTarget]:
+    def _take_next(self, n: int, observed_at: float | None = None) -> list[DownloadTarget]:
         chunk = self._queue[:n]
         self._queue = self._queue[n:]
+        at = float(self._wall_clock()) if observed_at is None else float(observed_at)
         for t in chunk:
             self._rows[t.index]["state"] = "running"
+            self._update_attempt(t.index, observed_at=at, status="running")
+        self._persist_attempts([t.index for t in chunk])
         return chunk
 
     def _launch(self, chunk: list[DownloadTarget], reset: bool) -> None:
@@ -195,7 +326,7 @@ class SimulationSession:
         cmd = build_start_command(
             chunk, self._url, self._rate_arg, self._status_path, self._pid_path, reset=reset
         )
-        ssh_exec(self.host, self.username, cmd, timeout=15)
+        return ssh_exec(self.host, self.username, cmd, timeout=15)
 
     def _take_counters(self) -> dict[int, int]:
         """Per-run rx counter baseline keyed by client index ({} on failure)."""
@@ -225,7 +356,11 @@ class SimulationSession:
                 pass
 
     def _tick(self, now: float | None = None) -> None:
-        now = time.monotonic() if now is None else now
+        supplied_now = now
+        now = time.monotonic() if supplied_now is None else supplied_now
+        observed_at = (
+            float(self._wall_clock()) if supplied_now is None else float(supplied_now)
+        )
         with self._lock:
             if not self._running:
                 return
@@ -271,16 +406,50 @@ class SimulationSession:
                     self._stalled.add(row["index"])
                     self._emit("WARN", "sim_stall", index=row["index"])
                 if row["index"] in codes:
-                    row["state"] = "success" if codes[row["index"]] == 0 else "failed"
+                    exit_code = int(codes[row["index"]])
+                    row["state"] = "success" if exit_code == 0 else "failed"
+                    self._update_attempt(
+                        row["index"],
+                        observed_at=observed_at,
+                        status=row["state"],
+                        finished_at=observed_at,
+                        exit_code=exit_code,
+                        rx_bytes_delta=int(row["bytes"]),
+                    )
+                else:
+                    self._update_attempt(
+                        row["index"],
+                        observed_at=observed_at,
+                        status="running",
+                        rx_bytes_delta=int(row["bytes"]),
+                    )
             free = MAX_CONCURRENT - sum(1 for r in self._rows.values() if r["state"] == "running")
             if self._queue and free > 0:
-                chunk = self._take_next(free)
+                chunk = self._take_next(free, observed_at=observed_at)
                 try:
                     self._launch(chunk, reset=False)
                 except Exception as e:  # noqa: BLE001 - keep the poll thread alive
                     for t in chunk:
                         self._rows[t.index]["state"] = "failed"
+                        self._update_attempt(
+                            t.index,
+                            observed_at=observed_at,
+                            status="failed",
+                            finished_at=observed_at,
+                        )
                     self._emit("ERROR", "sim_launch_failed", error=e)
+                else:
+                    launched_at = (
+                        observed_at if supplied_now is not None else float(self._wall_clock())
+                    )
+                    for t in chunk:
+                        self._update_attempt(
+                            t.index,
+                            observed_at=launched_at,
+                            status="running",
+                            started_at=launched_at,
+                        )
+                self._persist_attempts([t.index for t in chunk])
             self._prev_t = now
             if self._rows and all(r["state"] in _TERMINAL for r in self._rows.values()):
                 self._running = False
@@ -288,6 +457,7 @@ class SimulationSession:
                 ok = sum(1 for r in self._rows.values() if r["state"] == "success")
                 fail = sum(1 for r in self._rows.values() if r["state"] == "failed")
                 self._emit("INFO", "sim_finished", ok=ok, fail=fail)
+            self._persist_attempts()
             self._publish()
 
     def _loop(self) -> None:

@@ -26,9 +26,9 @@ write_readme = mod.write_readme
 
 
 def _fake_project(root: Path) -> Path:
-    """Minimal distributable tree: 启动.bat + runtime + src + firmware."""
+    """Minimal distributable tree: start.bat + runtime + src + firmware."""
     root.mkdir(parents=True, exist_ok=True)
-    (root / "启动.bat").write_text("@echo off\r\n", encoding="utf-8")
+    (root / "start.bat").write_text("@echo off\r\n", encoding="utf-8")
     pydir = root / "runtime" / "python"
     pydir.mkdir(parents=True)
     (pydir / "python.exe").write_bytes(b"MZ fake")
@@ -76,7 +76,7 @@ def test_zip_name_embeds_version():
 
 
 def test_readme_template_sections():
-    needles = ("启动.bat", "runtime", "setup.sh", "curl", "SSH", "退出", "缺少依赖包", "全选上传")
+    needles = ("start.bat", "runtime", "setup.sh", "curl", "SSH", "退出", "缺少依赖包", "全选上传")
     for needle in needles:
         assert needle in README_TEMPLATE, f"使用说明缺少关键点: {needle}"
     # The retired exe flow must not leak back in.
@@ -88,7 +88,7 @@ def test_check_prereqs_ok_when_folder_is_complete(tmp_path):
 
 
 def test_check_prereqs_names_missing_runtime(tmp_path):
-    (tmp_path / "启动.bat").write_text("@echo off\r\n", encoding="utf-8")
+    (tmp_path / "start.bat").write_text("@echo off\r\n", encoding="utf-8")
     reason = check_prereqs(tmp_path)
     assert reason is not None
     assert "runtime" in reason
@@ -117,12 +117,12 @@ def test_stage_package_layout_without_pycache(tmp_path):
     root = stage_package(project, None, stage_root, version="2026-12-20")
 
     assert root.name == "bpi-vif-manager"
-    assert (root / "启动.bat").is_file()
+    assert (root / "start.bat").is_file()
     assert (root / "runtime" / "python" / "python.exe").is_file()
     assert (root / "src" / "bpi_vif_manager" / "__init__.py").is_file()
     assert not (root / "src" / "bpi_vif_manager" / "__pycache__").exists()
     assert (root / "firmware" / "setup.sh").is_file()
-    assert (root / "firmware" / "vifleet-sta.sh").is_file()
+    assert not (root / "firmware" / "vifleet-sta.sh").exists()
     assert not (root / "firmware" / "scratch.sh").exists()
     assert (root / "firmware" / "curl-8.23.0-r1.apk").is_file()
     assert not (root / "firmware" / "backup-local").exists()
@@ -133,7 +133,7 @@ def test_stage_package_layout_without_pycache(tmp_path):
 def test_smoke_test_reports_missing_runtime_python(tmp_path):
     staged = tmp_path / "bpi-vif-manager"
     staged.mkdir()
-    (staged / "启动.bat").write_text("@echo off\r\n", encoding="utf-8")
+    (staged / "start.bat").write_text("@echo off\r\n", encoding="utf-8")
     reason = smoke_test(staged)
     assert reason is not None
     assert "python" in reason

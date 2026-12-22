@@ -80,15 +80,15 @@ def test_install_wheels_extracts_into_site_packages(tmp_path):
 
 
 def test_launch_bat_checks_runtime_and_pauses():
-    raw = (ROOT / "启动.bat").read_bytes()
+    raw = (ROOT / "start.bat").read_bytes()
     # cmd parses batch files with the OEM/ANSI codepage: a UTF-8 file plus
     # `chcp 65001` desyncs cmd's byte offsets (observed live: cmd executed
     # 'f'/'ho'/'/b' fragments as commands). GBK (CP936) is the proven
     # encoding for Chinese batch files on zh-CN Windows; no chcp allowed.
-    assert not raw.startswith(b"\xef\xbb\xbf"), "启动.bat must be GBK without BOM"
+    assert not raw.startswith(b"\xef\xbb\xbf"), "start.bat must be GBK without BOM"
     # cmd requires CRLF: an LF-only batch file fails with
     # "The syntax of the command is incorrect" before any line runs.
-    assert b"\r\n" in raw, "启动.bat must use CRLF line endings"
+    assert b"\r\n" in raw, "start.bat must use CRLF line endings"
     assert b"\n" not in raw.replace(b"\r\n", b""), "no bare LF allowed in a .bat"
     bat = raw.decode("gbk")  # must be valid GBK...
     assert "缺少 runtime" in bat, "...and the Chinese error must survive GBK decoding"

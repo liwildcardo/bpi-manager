@@ -1,4 +1,4 @@
-"""Run the BPI script with a simulated supplicant and IPv4 interface."""
+"""Exercise the command sent over SSH on a router with no installed hook."""
 
 import shutil
 import subprocess
@@ -6,50 +6,48 @@ from pathlib import Path
 
 import pytest
 
-SCRIPT = Path(__file__).resolve().parents[1] / "firmware" / "vifleet-sta.sh"
+from bpi_vif_manager.models import VifConfig
+from bpi_vif_manager.sta_compat import sta_profile_command
+
 SH = shutil.which("sh") or "C:/Program Files/Git/bin/sh.exe"
 pytestmark = pytest.mark.skipif(not Path(SH).exists(), reason="POSIX shell unavailable")
 
 
-def run_profile(
-    mode="5220", *, section="vif_3", old="0", bssid="02:aa:bb:cc:dd:ee",
-    hotplug=False, configured_frequency="", ready=True,
-):
-    # jsonfilter receives the mock ubus result already unwrapped.
+def run_profile(*, actual_mac="02:00:00:11:22:33", old="0", width=20, reassociate="OK"):
+    config = VifConfig(3, "radio0", "Test", "02:aa:bb:cc:dd:ee", "none", "",
+                       "02:00:00:11:22:33", 5220)
     stubs = r"""
-    jsonfilter() { cat; }
-    flock() { echo waiting-for-slot >&2; }
-    uci() {
-        case "$*" in
-            *"get wireless.vif_3.vifleet_scan_freq")
-                [ -n "$configured_frequency" ] && echo "$configured_frequency";;
-            *"get wireless.vif_3.bssid") echo "$configured_bssid";;
+    exec 3>&2
+    jsonfilter() { command cat; }
+    cat() {
+        case "$1" in
+            /sys/class/net/wlan-test/address) echo "$actual_mac";;
             *) return 1;;
         esac
     }
     ubus() {
         case "$*" in
-            *"network.wireless status"*) echo "$section";;
-            *"LIST_NETWORKS"*) printf 'network id\n17\tTest\t%s\t[CURRENT]\n' "$ap";;
+            *"network.interface.vif3_net status"*) echo wlan-test;;
+            *"wpa_supplicant.wlan-test"*"LIST_NETWORKS"*)
+                printf 'network id\n17\tTest\t02:aa:bb:cc:dd:ee\t[CURRENT]\n';;
             *"GET_NETWORK 17 scan_freq"*) echo FAIL;;
             *"STATUS"*) echo 'wpa_state=COMPLETED';;
             *"GET_NETWORK 17 disable_ht40"*) echo "$old";;
-            *"GET_NETWORK 17 bssid"*) echo "$ap";;
-            *"SET_NETWORK"*|*"REASSOCIATE"*|*"RECONNECT"*|*"DISCONNECT"*)
-                echo "$*" >&2; echo OK;;
-            *) exit 1;;
+            *"GET_NETWORK 17 bssid"*) echo '02:aa:bb:cc:dd:ee';;
+            *"SET_NETWORK"*) echo "$*" >&3; echo OK;;
+            *"REASSOCIATE"*) echo "$*" >&3; echo "$reassociate";;
+            *) return 1;;
         esac
     }
-    ip() { [ "$ready" = 1 ] && echo '    inet 192.168.1.2/24 scope global phy1-sta0'; }
+    iw() { echo "width: $width MHz"; }
     sleep() { :; }
     """
     return subprocess.run(
-        [SH, "-s", "--", "phy1-sta0", *(["hotplug"] if hotplug else [bssid, mode])],
+        [SH, "-s"],
         input=(
-            f"section={section}\nold={old}\nap=02:aa:bb:cc:dd:ee\n"
-            f"configured_frequency={configured_frequency}\nconfigured_bssid={bssid}\n"
-            f"ready={int(ready)}\n"
-            + stubs + SCRIPT.read_text(encoding="utf-8")
+            f"actual_mac={actual_mac}\nold={old}\nwidth={width}\nreassociate={reassociate}\n"
+            + stubs
+            + sta_profile_command(config)
         ),
         capture_output=True,
         text=True,
@@ -57,48 +55,35 @@ def run_profile(
     )
 
 
-def test_profile_uses_actual_network_id_and_releases_scan_limit():
+def test_profile_resolves_device_and_network_id_dynamically():
     result = run_profile()
     assert result.returncode == 0, result.stderr
+    assert "wpa_supplicant.wlan-test" in result.stderr
     assert "SET_NETWORK 17 disable_ht40 1" in result.stderr
     assert "SET_NETWORK 17 scan_freq 5220" in result.stderr
     assert "SET_NETWORK 17 scan_freq 0" in result.stderr
 
 
-def test_profile_does_not_disturb_other_networks_or_reconnect_twice():
-    for result in (
-        run_profile(section="other"),
-        run_profile(bssid="02:aa:bb:cc:dd:ff"),
-        run_profile(old="1"),
-        run_profile(mode="2412"),
-    ):
-        assert "SET_NETWORK" not in result.stderr
-        assert "DISCONNECT" not in result.stderr
-        assert "REASSOCIATE" not in result.stderr
+def test_profile_skips_reassociation_if_already_applied():
+    result = run_profile(old="1")
+    assert result.returncode == 0
+    assert "SET_NETWORK" not in result.stderr
+    assert "REASSOCIATE" not in result.stderr
 
 
-def test_profile_can_restore_automatic_width():
-    result = run_profile("auto", old="1")
-    assert result.returncode == 0, result.stderr
-    assert "SET_NETWORK 17 disable_ht40 0" in result.stderr
+@pytest.mark.parametrize("kwargs", [
+    {"actual_mac": "02:00:00:11:22:44"},
+    {"old": "FAIL"},
+])
+def test_profile_refuses_to_change_wrong_or_unsupported_station(kwargs):
+    result = run_profile(**kwargs)
+    assert result.returncode != 0
+    assert "SET_NETWORK" not in result.stderr
 
 
-def test_hotplug_connects_only_opted_in_clients():
-    result = run_profile(hotplug=True, configured_frequency="5220")
-    assert result.returncode == 0, result.stderr
-    assert "DISCONNECT" in result.stderr
-    assert result.stderr.index("DISCONNECT") < result.stderr.index("waiting-for-slot")
-    assert result.stderr.index("waiting-for-slot") < result.stderr.index("RECONNECT")
-    assert "SET_NETWORK 17 disable_ht40 1" in result.stderr
-    for other in (
-        run_profile(hotplug=True),
-        run_profile(hotplug=True, configured_frequency="5220", bssid="02:aa:bb:cc:dd:ff"),
-    ):
-        assert "DISCONNECT" not in other.stderr
-        assert "SET_NETWORK" not in other.stderr
-
-
-def test_scan_limit_is_released_even_if_dhcp_times_out():
-    result = run_profile(ready=False)
+@pytest.mark.parametrize("kwargs", [{"reassociate": "FAIL"}, {"width": 160}])
+def test_profile_restores_runtime_settings_on_failure(kwargs):
+    result = run_profile(**kwargs)
     assert result.returncode != 0
     assert "SET_NETWORK 17 scan_freq 0" in result.stderr
+    assert "SET_NETWORK 17 disable_ht40 0" in result.stderr

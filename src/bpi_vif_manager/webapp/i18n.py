@@ -84,15 +84,16 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
     "vif_created": {"en": "VIF-{index} created successfully.", "zh": "VIF-{index} 创建成功。"},
     "create_vif_failed": {"en": "Create VIF failed: {error}", "zh": "创建 VIF 失败: {error}"},
     "vif_compat_invalid_target": {
-        "en": "20 MHz compatibility requires a pinned BSSID on the 5 GHz radio1.",
-        "zh": "20 MHz 兼容模式需要在 5 GHz radio1 上选择指定 BSSID。",
+        "en": "Choose a specific BSSID on a 5 GHz radio to use 20 MHz compatibility.",
+        "zh": "请在 5 GHz 射频上选中具体的 BSSID，再使用 20 MHz 兼容模式。",
     },
-    "vif_compat_not_installed": {
-        "en": (
-            "Cannot verify 20 MHz support over SSH. "
-            "Check SSH access and install vifleet-sta.sh on the BPI."
-        ),
-        "zh": "无法通过 SSH 确认 20 MHz 支持。请检查 SSH 连接，并在 BPI 上安装 vifleet-sta.sh。",
+    "vif_compat_unsupported": {
+        "en": "20 MHz compatibility requires SSH and supplicant control on the router.",
+        "zh": "20 MHz 兼容模式需要 SSH 可用，且设备固件提供 wpa_supplicant 控制。",
+    },
+    "vif_compat_failed": {
+        "en": "Could not apply 20 MHz compatibility on the router ({error}).",
+        "zh": "设备未能应用 20 MHz 兼容模式（{error}）。",
     },
     "deleting_vif": {"en": "Deleting VIF-{index}...", "zh": "正在删除 VIF-{index}..."},
     "vif_deleted": {"en": "VIF-{index} deleted.", "zh": "VIF-{index} 已删除。"},

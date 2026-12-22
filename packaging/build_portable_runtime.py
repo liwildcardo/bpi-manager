@@ -1,6 +1,6 @@
 r"""Build ``runtime/``: embeddable Python with runtime deps pre-installed.
 
-Recipient flow: double-click ``启动.bat`` ->
+Recipient flow: double-click ``start.bat`` ->
 ``runtime\python\python.exe -m bpi_vif_manager.webapp.launcher`` — no
 network, no installer, no admin rights, no pip at runtime.
 

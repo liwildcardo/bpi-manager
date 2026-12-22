@@ -1,5 +1,6 @@
 import json
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from subprocess import CompletedProcess
 from threading import Thread
 from unittest.mock import MagicMock
 
@@ -223,9 +224,14 @@ def test_delete_vifs_removes_every_index_and_restarts_once():
 
 def test_restart_interface_bounces_interface_via_ssh(monkeypatch):
     calls: list[tuple[str, str, str]] = []
+
+    def ssh(host, username, cmd, timeout=0):
+        calls.append((host, username, cmd))
+        return CompletedProcess([], 0)
+
     monkeypatch.setattr(
         "bpi_vif_manager.wireless_manager.ssh_exec",
-        lambda host, username, cmd, timeout=0: calls.append((host, username, cmd)),
+        ssh,
     )
     client = MagicMock()
     client.host = "192.168.1.1"
@@ -493,15 +499,19 @@ def test_create_vif_stages_metric():
     assert "vifleet_scan_freq" not in wireless
 
 
-def test_create_vif_persists_selected_compatibility_profile():
+def test_create_vif_applies_profile_without_a_persistent_wireless_option(monkeypatch):
     client = _policy_client()
     config = _vif3_config()
     config.radio_name = "radio1"
     config.compat_frequency = 5220
-    WirelessManager(client, "root").create_vif(config)
+    manager = WirelessManager(client, "root")
+    applied = []
+    monkeypatch.setattr(manager, "_apply_sta_profile", applied.append, raising=False)
+    manager.create_vif(config)
 
     wireless = client.uci_add.call_args_list[0].args[3]
-    assert wireless["vifleet_scan_freq"] == "5220"
+    assert "vifleet_scan_freq" not in wireless
+    assert applied == [config]
     client.uci_add.assert_any_call(
         "network", "interface", "vif3_net", {"proto": "dhcp", "metric": "2003", "broadcast": "1"}
     )

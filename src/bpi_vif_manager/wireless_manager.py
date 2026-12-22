@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import re
 from subprocess import TimeoutExpired
 from typing import Any
@@ -10,9 +11,11 @@ from bpi_vif_manager.lan_ip import format_lan_ipaddr
 from bpi_vif_manager.models import ApInfo, RadioInfo, VifConfig, VifStatus
 from bpi_vif_manager.policy_routing import commit_and_reload, stage_metric, stage_policy_route
 from bpi_vif_manager.ssh_utils import ssh_exec
+from bpi_vif_manager.sta_compat import StaProfileError, sta_profile_command
 from bpi_vif_manager.ubus_client import UbusClient
 
 _DEFAULT_MAX_STAS = 19
+_logger = logging.getLogger(__name__)
 
 _VIF_NET_RE = re.compile(r"^vif(\d+)_net$")
 
@@ -52,6 +55,7 @@ class WirelessManager:
         self._client = client
         self._ssh_username = username
         self._cached_max_stas: int | None = None
+        self._sta_profiles: dict[int, VifConfig] = {}
 
     @property
     def client(self) -> UbusClient:
@@ -126,19 +130,38 @@ class WirelessManager:
         except Exception:
             pass
 
-    def has_sta_profile(self) -> bool:
-        """Check that the BPI has the hook that honors per-client opt-in."""
+    def supports_runtime_sta_profile(self) -> bool:
+        """Check for the existing firmware tools before creating a VIF."""
         try:
             result = ssh_exec(
                 self._client.host,
                 self._ssh_username,
-                "test -r /etc/vifleet-sta.sh && "
-                "grep -Fxq '# vifleet-sta per-client v1' /etc/hotplug.d/net/95-vifleet-sta",
+                "command -v iw >/dev/null && command -v jsonfilter >/dev/null && "
+                "ubus -t 2 list wpa_supplicant | grep -qx wpa_supplicant",
                 timeout=8,
             )
             return result.returncode == 0
         except (OSError, TimeoutExpired):
             return False
+
+    def _apply_sta_profile(self, config: VifConfig) -> None:
+        try:
+            result = ssh_exec(
+                self._client.host, self._ssh_username, sta_profile_command(config), timeout=45
+            )
+        except (OSError, TimeoutExpired):
+            detail = f"SSH unavailable or timed out for {config.network_name}"
+            raise StaProfileError(detail) from None
+        if result.returncode != 0:
+            detail = result.stderr.strip() or f"No supplicant control for {config.network_name}"
+            raise StaProfileError(detail)
+
+    def _restore_sta_profiles(self) -> None:
+        for config in self._sta_profiles.values():
+            try:
+                self._apply_sta_profile(config)
+            except StaProfileError as exc:
+                _logger.warning("Could not restore 20 MHz on %s: %s", config.network_name, exc)
 
     def _configure_vif(self, config: VifConfig) -> None:
         """Add UCI configs for a single VIF (no commit/restart)."""
@@ -157,11 +180,6 @@ class WirelessManager:
                 "key": config.key,
                 "macaddr": config.macaddr,
                 "disabled": "0",
-                **(
-                    {"vifleet_scan_freq": str(config.compat_frequency)}
-                    if config.compat_frequency is not None
-                    else {}
-                ),
             },
         )
 
@@ -201,54 +219,29 @@ class WirelessManager:
         )
 
     def create_vif(self, config: VifConfig) -> None:
-        """Create a single VIF: configure + commit + restart."""
-        self._configure_vif(config)
-        self._client.uci_commit("wireless")
-        self._client.uci_commit("network")
-        self._client.uci_commit("firewall")
-        self._restart_wireless()
+        """Create one VIF and apply its requested runtime mode."""
+        self.create_vifs([config])
 
     def create_vifs(self, configs: list[VifConfig]) -> None:
         """Create multiple VIFs: configure all, then commit + restart once."""
         for cfg in configs:
             self._configure_vif(cfg)
-        self._client.uci_commit("wireless")
-        self._client.uci_commit("network")
-        self._client.uci_commit("firewall")
-        self._restart_wireless()
+        self._commit_and_restart()
+        try:
+            for cfg in configs:
+                if cfg.compat_frequency is not None:
+                    self._apply_sta_profile(cfg)
+                    self._sta_profiles[cfg.index] = cfg
+        except StaProfileError:
+            self.delete_vifs([cfg.index for cfg in configs])
+            raise
 
     def cleanup_all_vifs(self) -> None:
         """Remove all VIF configs and restart wireless. Used on exit."""
-        config = self._get_wireless_config()
-        for key, entry in config.items():
-            if entry.get(".type") != "wifi-iface":
-                continue
-            if not entry.get(".name", "").startswith("vif_"):
-                continue
-            section = entry[".name"]
-            index_str = section.replace("vif_", "")
-            network = f"vif{index_str}_net"
-            zone_cfg = f"vif{index_str}_zone_cfg"
-            zone_fwd = f"vif{index_str}_zone_fwd"
-            for cfg_name, sec in [
-                ("firewall", zone_fwd),
-                ("firewall", zone_cfg),
-                ("network", f"vif{index_str}_rt"),
-                ("network", f"vif{index_str}_rule"),
-                ("network", network),
-                ("wireless", section),
-            ]:
-                try:
-                    self._client.uci_delete(cfg_name, sec)
-                except Exception:
-                    pass
-        try:
-            self._client.uci_commit("wireless")
-            self._client.uci_commit("network")
-            self._client.uci_commit("firewall")
-            self._restart_wireless()
-        except Exception:
-            pass
+        indices = [index for group in self.discover_existing_vifs().values() for index in group]
+        if indices:
+            self.delete_vifs(indices)
+        self._sta_profiles.clear()
 
     def discover_existing_vifs(self) -> dict[str, list[int]]:
         """Scan UCI for residual VIF configs from previous sessions.
@@ -562,15 +555,20 @@ class WirelessManager:
         and runs DHCP again on the way up.
         """
         try:
-            ssh_exec(
+            result = ssh_exec(
                 self._client.host,
                 self._ssh_username,
                 f"ifdown {network_name} && ifup {network_name}",
                 timeout=30,
             )
-            return True
+            if result.returncode != 0:
+                return False
         except Exception:
             return False
+        match = _VIF_NET_RE.fullmatch(network_name)
+        if match and (config := self._sta_profiles.get(int(match.group(1)))):
+            self._apply_sta_profile(config)
+        return True
 
     def set_lan_ip(self, ip: str) -> None:
         """Set the LAN IPv4 address, preserving the current prefix (CIDR).
@@ -619,16 +617,17 @@ class WirelessManager:
         self._client.uci_commit("network")
         self._client.uci_commit("firewall")
         self._restart_wireless()
+        self._restore_sta_profiles()
 
     def delete_vif(self, index: int) -> None:
         """Delete a VIF by index, removing all related UCI configs."""
-        self._remove_vif_sections(index)
-        self._commit_and_restart()
+        self.delete_vifs([index])
 
     def delete_vifs(self, indices: list[int]) -> None:
         """Delete VIFs in one batch: one commit + one wireless restart."""
         for index in indices:
             self._remove_vif_sections(index)
+            self._sta_profiles.pop(index, None)
         self._commit_and_restart()
 
     def get_vif_status(self, index: int) -> VifStatus | None:

@@ -1,19 +1,19 @@
-r"""Build the distribute-able zip: 启动.bat + runtime/ + src/ + firmware/.
+r"""Build the distribute-able zip: start.bat + runtime/ + src/ + firmware/.
 
 Folder distribution is the ONLY packaging mode (the PyInstaller exe flow was
 retired 2026-12-20): recipients unzip the folder and double-click
-``启动.bat``, which runs ``runtime\python\python.exe -m
+``start.bat``, which runs ``runtime\python\python.exe -m
 bpi_vif_manager.webapp.launcher`` (``python*._pth`` points at ``..\..\src``).
 
 Flow:
 
 1. verify webapp/static matches webui/dist (stale frontend check)
-2. verify the project folder is distributable: 启动.bat, runtime/ (build it
+2. verify the project folder is distributable: start.bat, runtime/ (build it
    with ``packaging/build_portable_runtime.py``), src/, firmware/
-3. assemble ``bpi-vif-manager/`` (启动.bat + runtime/ + src/ + firmware/ +
+3. assemble ``bpi-vif-manager/`` (start.bat + runtime/ + src/ + firmware/ +
    generated 使用说明.txt), dropping ``__pycache__`` junk from src
 4. smoke-test the staged tree with its own runtime python (imports the
-   launcher exactly like 启动.bat does)
+   launcher exactly like start.bat does)
 5. zip to ``dist/bpi-vif-manager-v<version>.zip``
 
 Run: ``python packaging/build_dist_package.py [--version X] [--out PATH]``
@@ -31,14 +31,14 @@ from datetime import date
 from pathlib import Path
 
 PROJECT = Path(__file__).resolve().parent.parent
-LAUNCHER_NAME = "启动.bat"
+LAUNCHER_NAME = "start.bat"
 STAGE_COPY_IGNORE = shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo")
 SMOKE = "import bpi_vif_manager.webapp.launcher"
 
 def _force_utf8_stdio() -> None:
     """Print Chinese path names on any locale.
 
-    US CI runners default stdout to cp1252, where printing 启动.bat raises
+    US CI runners default stdout to cp1252, where printing 使用说明.txt raises
     UnicodeEncodeError and kills the build one line in (reproduced with
     PYTHONIOENCODING=cp1252). UTF-8 encodes everything, and `replace` keeps a
     broken stream from ever aborting a release again.
@@ -57,7 +57,7 @@ README_TEMPLATE = """VIFLEET（Web 版）使用说明
 一、运行（无需安装任何环境）
 --------------------------------
 1. 解压本压缩包到任意普通文件夹（如桌面），保持文件夹完整。
-2. 双击 启动.bat。
+2. 双击 start.bat。
 3. 浏览器会自动打开工具界面（若未自动打开，手动访问
    http://127.0.0.1:8765 ，端口被占用时自动顺延，以启动后日志为准）。
 4. 打开左侧「设备」页 → 点「＋ 添加路由器」，填写地址（如 192.168.1.1）、
@@ -95,11 +95,11 @@ curl（业务仿真下载所需），无需联网。
 
 五、常见问题
 --------------------------------
-- 双击启动.bat 提示「缺少 runtime 目录」：解压不完整，请把整个
+- 双击start.bat 提示「缺少 runtime 目录」：解压不完整，请把整个
   压缩包完整解压后再运行（不要只拷出单个文件）。
 - 没开浏览器/打不开：稍等几秒重试，或手动访问
   http://127.0.0.1:8765 ；仍不行请查看运行日志
-  工具目录\\logs\\app.log（与 启动.bat 同级）
+  工具目录\\logs\\app.log（与 start.bat 同级）
 - 提示「无法通过 SSH 连接设备」：在 BPi 上开启 SSH 服务
   （LuCI「系统→启动项」启用 dropbear，或串口执行
   /etc/init.d/dropbear enable && /etc/init.d/dropbear start）。
@@ -146,7 +146,7 @@ def write_readme(dest: Path, version: str) -> None:
 
 
 def stage_firmware(firmware_dir: Path, dest: Path) -> int:
-    """Copy only the distributable payload: top-level APKs and approved scripts.
+    """Copy the distributable firmware payload: top-level APKs and setup.sh.
 
     The working ``firmware/`` folder may also hold local artifacts (device
     flash backups, full firmware images) that must never ship. Returns the
@@ -155,9 +155,7 @@ def stage_firmware(firmware_dir: Path, dest: Path) -> int:
     dest.mkdir(parents=True)
     count = 0
     for path in sorted(firmware_dir.iterdir()):
-        if path.is_file() and (
-            path.suffix == ".apk" or path.name in {"setup.sh", "vifleet-sta.sh"}
-        ):
+        if path.is_file() and (path.suffix == ".apk" or path.name == "setup.sh"):
             shutil.copy2(path, dest / path.name)
             count += 1
     return count
@@ -169,7 +167,7 @@ def stage_package(
     stage_root: Path,
     version: str | None = None,
 ) -> Path:
-    """Assemble stage_root/bpi-vif-manager/{启动.bat, runtime/, src/, ...}."""
+    """Assemble stage_root/bpi-vif-manager/{start.bat, runtime/, src/, ...}."""
     if stage_root.exists():
         shutil.rmtree(stage_root)
     root = stage_root / "bpi-vif-manager"
@@ -188,7 +186,7 @@ def stage_package(
 def smoke_test(staged_root: Path) -> str | None:
     """Import the launcher with the staged runtime; None when it works.
 
-    This is exactly what 启动.bat does, so a green smoke means the extracted
+    This is exactly what start.bat does, so a green smoke means the extracted
     folder runs on a machine with no Python installed.
     """
     python = staged_root / "runtime" / "python" / "python.exe"
@@ -270,7 +268,7 @@ def main(argv: list[str] | None = None) -> int:
     if reason:
         print(f"[FAIL] {reason}")
         return 1
-    print("[2/5] prerequisites present (启动.bat / runtime / src / firmware)")
+    print("[2/5] prerequisites present (start.bat / runtime / src / firmware)")
 
     # 3. assemble bpi-vif-manager/ inside dist/ (stays in the workspace)
     stage_root = PROJECT / "dist" / "_stage"

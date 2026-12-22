@@ -19,6 +19,7 @@ from bpi_vif_manager.capture.capture_manager import CaptureManager
 from bpi_vif_manager.lan_ip import validate_lan_ip
 from bpi_vif_manager.models import VifConfig, VifStatus
 from bpi_vif_manager.simulation import DownloadTarget
+from bpi_vif_manager.sta_compat import StaProfileError
 from bpi_vif_manager.ubus_client import UbusClient
 from bpi_vif_manager.webapp import i18n, localfs, ops
 from bpi_vif_manager.webapp.events import EventBus
@@ -151,6 +152,8 @@ class DeviceSession:
         self.last_host = i18n.load_last_host()
 
         self.manager: WirelessManager | None = None
+        self._last_wireless_manager: WirelessManager | None = None
+        self._vif_create_lock = threading.Lock()
         self.wired_manager: WiredManager | None = None
         self.host = ""
         self.username = ""
@@ -368,7 +371,11 @@ class DeviceSession:
         # for a slow device write. Ownership is rechecked before local commits.
         with self._policy_route_lock:
             with self._lock:
-                if manager is not self.manager or generation != self._disconnect_generation:
+                if (
+                    self._shutdown_done
+                    or manager is not self.manager
+                    or generation != self._disconnect_generation
+                ):
                     return
             try:
                 bindings = {
@@ -558,7 +565,8 @@ class DeviceSession:
         def stale() -> bool:
             with self._lock:
                 return (
-                    (generation is not None and self._disconnect_generation != generation)
+                    self._shutdown_done
+                    or (generation is not None and self._disconnect_generation != generation)
                     or (
                         attached
                         and (
@@ -587,6 +595,7 @@ class DeviceSession:
             if stale():
                 return
             self.manager = manager
+            self._last_wireless_manager = manager
             attached = True
             self._policy_binding_snapshot = None
             self._ever_connected = True
@@ -807,15 +816,17 @@ class DeviceSession:
         if not manager:
             raise SessionError(self.tr("not_connected"))
         if compat_frequency is not None:
-            is_5ghz_radio1 = radio_name == "radio1" and any(
+            is_5ghz_radio = any(
                 radio.name == radio_name and radio.band == "5g" for radio in self.radios
             )
             valid_bssid = re.fullmatch(r"(?:[0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}", bssid)
-            if not is_5ghz_radio1 or not valid_bssid:
+            if not is_5ghz_radio or not valid_bssid:
                 raise SessionError(self.tr("vif_compat_invalid_target"))
-            if not manager.has_sta_profile():
-                raise SessionError(self.tr("vif_compat_not_installed"))
+            if not manager.supports_runtime_sta_profile():
+                raise SessionError(self.tr("vif_compat_unsupported"))
         with self._lock:
+            if self._shutdown_done or manager is not self.manager:
+                raise JobCancelledError()
             if self.vif_op_in_progress:
                 self.log("WARN", "vif_op_in_progress")
                 raise SessionError(self.tr("vif_op_in_progress"))
@@ -862,18 +873,32 @@ class DeviceSession:
         self._restart_polling()
         self.publish_state()
         try:
-            ops.run_create_vifs(
-                manager,
-                configs,
-                self.log,
-                self._on_vif_result,
-                cancelled=lambda: job.cancelled,
-            )
+            with self._vif_create_lock:
+                if self._shutdown_done:
+                    raise JobCancelledError()
+                try:
+                    ops.run_create_vifs(
+                        manager,
+                        configs,
+                        self.log,
+                        self._on_vif_result,
+                        cancelled=lambda: job.cancelled or self._shutdown_done,
+                    )
+                except StaProfileError as exc:
+                    try:
+                        remaining = manager.discover_existing_vifs()
+                    except Exception:
+                        remaining = None
+                    with self._lock:
+                        if remaining is not None and self.manager is manager:
+                            self.vif_indices = remaining
+                    raise SessionError(self.tr("vif_compat_failed", error=exc)) from exc
         finally:
             self.log("INFO", "batch_completed")
             self.vif_op_in_progress = False
-            self._restart_polling()
-            self.publish_state()
+            if not self._shutdown_done:
+                self._restart_polling()
+                self.publish_state()
         return {"indices": new_indices}
 
     def _on_vif_result(self, index: int, state: str, ip: str) -> None:
@@ -981,6 +1006,8 @@ class DeviceSession:
         try:
             ops.run_reconnect_vifs(manager, indices, self.log, cancelled=lambda: job.cancelled)
             self.log("INFO", "vifs_reconnect_done")
+        except StaProfileError as exc:
+            raise SessionError(self.tr("vif_compat_failed", error=exc)) from exc
         finally:
             self.vif_op_in_progress = False
             self._restart_polling()
@@ -1504,6 +1531,10 @@ class DeviceSession:
             if self._shutdown_done:
                 return
             self._shutdown_done = True
+        # A creation already committing UCI must finish its current client
+        # before cleanup. The shutdown flag stops it before the next client.
+        with self._vif_create_lock:
+            pass
         self._cleanup(for_removal=False)
 
     def cleanup_for_removal(self) -> None:
@@ -1538,6 +1569,7 @@ class DeviceSession:
             manager = self.manager
             wired_manager = self.wired_manager
             vif_indices = {k: list(v) for k, v in self.vif_indices.items()}
+            wireless_cleanup = manager or (self._last_wireless_manager if not for_removal else None)
         lan_change_in_flight = self._lan_ip_active
         if lan_change_in_flight and self._lan_ip_job is not None:
             self._lan_ip_job.cancel()
@@ -1564,15 +1596,23 @@ class DeviceSession:
         except Exception:  # noqa: BLE001
             wired_residuals = False
             marker_present = False
-        needs_cleanup = bool(manager and vif_indices) or wired_residuals or marker_present
+        wireless_residuals = bool(manager and vif_indices)
+        if wireless_cleanup is not None and not wireless_residuals and not lan_change_in_flight:
+            try:
+                wireless_residuals = bool(wireless_cleanup.discover_existing_vifs())
+            except Exception as exc:
+                self.log("WARN", "cleanup_failed", error=exc)
+        needs_cleanup = wireless_residuals or wired_residuals or marker_present
         if needs_cleanup and not lan_change_in_flight:
             self.log("INFO", "cleanup_vifs")
-            if manager:
+            if wireless_cleanup and wireless_residuals:
                 try:
-                    manager.cleanup_all_vifs()
+                    with self._policy_route_lock:
+                        wireless_cleanup.cleanup_all_vifs()
                 except Exception as e:  # noqa: BLE001 - exit swallows, removal reports
                     if for_removal:
                         raise SessionError(self.tr("cleanup_failed", error=e)) from e
+                    self.log("WARN", "cleanup_failed", error=e)
             if wired_manager is not None:
                 try:
                     wired_manager.cleanup_all()

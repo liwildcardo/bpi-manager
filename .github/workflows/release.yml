@@ -2,7 +2,7 @@ name: Release
 
 # Fully automatic releases: push a `v*` tag (or run manually with a version)
 # and this workflow builds the frontend, tests, packages the distribution
-# zip (启动.bat + runtime/ + src/ + firmware/ + 使用说明) and publishes a
+# zip (start.bat + runtime/ + src/ + firmware/ + 使用说明) and publishes a
 # GitHub Release with it. Folder distribution is the only packaging mode.
 
 on:
@@ -19,7 +19,7 @@ permissions:
 
 env:
   VERSION: ${{ inputs.version || github.ref_name }}
-  # Build scripts print Chinese path names (启动.bat); cp1252 stdout on the
+  # Build scripts print Chinese path names (such as 使用说明.txt); cp1252 stdout on the
   # runner would raise UnicodeEncodeError. UTF-8 mode covers every step.
   PYTHONUTF8: '1'
 
@@ -69,7 +69,7 @@ jobs:
         run: |
           $v = "$env:VERSION"
           $zip = "dist\bpi-vif-manager-$v.zip"
-          gh release create $v $zip --title $v --notes "免安装使用：下载 zip 完整解压后双击 启动.bat（包内自带运行时，无需安装 Python/Node、无需联网），浏览器自动打开 http://127.0.0.1:8765。BPi 首次配置见包内 使用说明.txt。"
+          gh release create $v $zip --title $v --notes "免安装使用：下载 zip 完整解压后双击 start.bat（包内自带运行时，无需安装 Python/Node、无需联网），浏览器自动打开 http://127.0.0.1:8765。BPi 首次配置见包内 使用说明.txt。"
           if ($LASTEXITCODE -ne 0) {
             gh release upload $v $zip --clobber
           }

@@ -536,6 +536,19 @@ def test_shutdown_cleans_up_residuals(monkeypatch):
     assert manager.cleanup_calls == 1
 
 
+def test_shutdown_cleans_wireless_after_session_disconnect(monkeypatch):
+    s = make_session(monkeypatch)
+    manager = FakeWirelessManager()
+    manager.residuals = {"radio1": [0]}
+    s._on_connected(manager, manager.get_radios(), "h", "root", "pw")
+    s.disconnect()
+    assert manager.cleanup_calls == 0
+
+    s.shutdown()
+
+    assert manager.cleanup_calls == 1
+
+
 def test_shutdown_skips_cleanup_during_lan_change(monkeypatch):
     s = make_session(monkeypatch)
     manager = FakeWirelessManager()

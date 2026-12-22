@@ -2,45 +2,33 @@
 
 （原名 BPi VIF Manager）
 
-跨平台的多路由器虚拟客户端控制台：管理运行 ImmortalWrt 的路由器（已适配 Banana Pi BPI-R3 Mini、CMCC RAX3000Me 等型号），在每台设备上批量创建无线/有线虚拟客户端（VIF），组成分布式虚拟客户端群，并提供全群业务仿真、抓包、实时监控与统一日志导出。
+VIFLEET 是一款多路由器虚拟客户端控制台。它可管理运行 ImmortalWrt 的路由器（如 Banana Pi BPI-R3 Mini 和 CMCC RAX3000Me），批量创建无线和有线虚拟客户端，并提供业务仿真、抓包、实时监控和日志导出。
 
 本工具是纯 Web 应用（中英双语）：本机启动服务并自动打开浏览器，界面为顶栏 + 左侧导航栏（集群总览 / 设备 / 虚拟无线 / 虚拟有线 / 业务仿真 / 监控 / 抓包 / 日志导出 八个页面）+ 设备通道条 + 页面主体 + 底部日志面板。
 
-## 下载与安装（免安装，裸机可用）
+## 下载与运行（Windows 10/11 x64）
 
-前往 [Releases](https://github.com/liwildcardo/vifleet/releases) 下载最新的 `bpi-vif-manager-v*.zip`：
+1. 在 [GitHub Releases](https://github.com/liwildcardo/vifleet/releases/latest) 的 Assets 中下载 `bpi-vif-manager-v*.zip` 发行包。
+2. **完整解压**后双击 `start.bat`。包内已包含运行时，电脑无需安装 Python、Node 或其他应用依赖。
+3. 浏览器自动打开管理界面，默认地址为 `http://127.0.0.1:8765`。如果端口被占用，请以启动日志中的地址为准。
 
-1. 下载 zip，解压到任意普通文件夹
-2. **完整解压**后双击 `启动.bat`（包内 `runtime/` 自带全部运行时，无需安装 Python/Node、无需联网）
-3. 浏览器自动打开 `http://127.0.0.1:8765`，开始使用
+路由器首次接入请参照包内的 `使用说明.txt`。用完后点击左下角的「退出」，管理器会先清理本次创建的临时客户端和相关配置。
 
-BPi 首次使用请按包内 `使用说明.txt`（或下文「BPi 首次配置」）执行一次设备端配置。
-
-> 发版全自动：推送 `v*` 标签（如 `git tag v0.2.1 && git push --tags`）后，GitHub Actions 自动构建测试并把免安装包发布到 Releases。
-
-## 使用
-
-1. 双击 `启动.bat`（完整解压后的文件夹内；内置运行时，无需安装 Python/Node）
-2. 默认浏览器自动打开 `http://127.0.0.1:8765`（端口被占自动 +1）
-3. 点击左侧导航栏底部的 **退出**：自动清理 BPi 上残留的 VIF / 虚拟有线客户端 / WAN 抑制标记后关闭
-
-命令行参数：`--port <n>` 指定端口、`--no-browser` 不自动开浏览器（服务端部署/调试用）。
-`启动.bat` 支持参数透传：`启动.bat --no-browser --port 9000`。
 运行日志写入 `<工具目录>/logs/app.log`；语言偏好保存在 `<工具目录>/data/config.json`。
 设备清单（`data/devices.json`）、监控数据库（`data/monitor.sqlite`）和导出日志（`data/exports/`）
-同样保存在工具目录下（从源码运行时即项目根目录）；不会写入用户主目录等系统目录。
+同样保存在工具目录下。
 
 ### 常见问题
 
-**双击 `启动.bat` 提示「缺少 runtime 目录」？**
+**双击 `start.bat` 提示「缺少 runtime 目录」？**
 
-解压不完整：请把整个 zip 完整解压后再运行（`启动.bat`、`runtime/`、`src/` 须在同一文件夹下），
+解压不完整：请把整个 zip 完整解压后再运行（`start.bat`、`runtime/`、`src/` 须在同一文件夹下），
 不要只拷出单个文件。
 
 **浏览器没自动打开？**
 
 稍等几秒重试，或手动访问 `http://127.0.0.1:8765`；仍不行请查看运行日志
-`<工具目录>/logs/app.log`（与 `启动.bat` 同级的 `logs/` 目录）。
+`<工具目录>/logs/app.log`（与 `start.bat` 同级的 `logs/` 目录）。
 
 另外两点说明：
 - APK 安装为**多选 .apk 文件上传**（依赖须一并选中，详见「功能说明 → 软件包安装」），流程为 SSH 上传 /tmp → 一次 `apk add --no-network`
@@ -49,26 +37,12 @@ BPi 首次使用请按包内 `使用说明.txt`（或下文「BPi 首次配置�
 ## 硬件要求
 
 - **BPi 设备**: Banana Pi BPI-R3 Mini（MT7986A + MT7976C, WiFi6）、CMCC RAX3000Me 等 ImmortalWrt aarch64 设备
-- **主控 PC**: 分发 zip 仅需 Windows 10/11 x64（自带运行时，免安装）；源码运行支持 Windows / Linux / macOS，需 Python 3.10+
+- **主控 PC**为 Windows 10/11 x64，分发包自带运行时。
 - **连接方式**: PC 通过网线连接 BPi 的 LAN 口
 
 ## 快速开始
 
-### 1. 主控 PC 部署
-
-```bash
-# 克隆项目
-git clone git@github.com:liwildcardo/vifleet.git
-cd vifleet
-
-# 安装依赖
-uv sync --all-extras
-
-# 启动 Web 服务
-uv run bpi-vif-manager-web
-```
-
-### 2. BPi 首次配置（一次性）
+### 1. BPi 首次配置（一次性）
 
 将 `firmware/` 目录下的文件传输到 BPi 并执行：
 
@@ -83,7 +57,7 @@ ssh root@192.168.1.1 "sh /tmp/setup.sh"
 - 离线安装 tcpdump 与 curl（业务仿真下载所需，均从 bundled .apk，无需网络）
 - 不修改无线/网络配置
 
-### 3. 连接 BPi
+### 2. 连接 BPi
 
 1. 启动应用后，打开左侧 **设备** 页，点击 **＋ 添加路由器**
 2. 填写主机 / IP（默认 `192.168.1.1`）、用户名（默认 `root`）和密码（可留空），保存
@@ -108,17 +82,15 @@ ssh root@192.168.1.1 "sh /tmp/setup.sh"
 - 硬件限制自动检测（每个 Radio 最多 19 个 STA）
 - 一键删除所有 VIF
 
-#### 可选的 BPi-R3 Mini 5 GHz 兼容模式
+#### 可选的 5 GHz 兼容模式
 
 创建 5 GHz 客户端时，连接模式默认为「自动协商」。如果客户端在宽信道下出现严重延迟或获取地址失败，可为这批客户端选用「20 MHz 兼容模式（Wi‑Fi 4）」。兼容模式会降低峰值吞吐量，并为这些客户端启用广播 DHCP。
 
-兼容模式要求 BPi 的 `radio1` 为 5 GHz，固件提供 `wpa_supplicant` 的 ubus control，并允许管理器通过 SSH 检查安装。将 `firmware/vifleet-sta.sh` 以 LF 换行复制到 BPi 的 `/tmp`，并在设备上执行以下命令。
+管理器在创建时通过 SSH 调用固件提供的 `wpa_supplicant` 控制接口。设置只作用于选中的虚拟客户端，无需为每台路由器安装脚本或热插拔钩子。换设备时由管理器按实际射频和接口识别客户端。设备需要支持 SSH、标准 netifd 接口及对应的 supplicant 参数，应用失败会在创建任务中提示。
 
-```sh
-sh /tmp/vifleet-sta.sh install
-```
+正常退出时，管理器删除临时无线客户端及其 DHCP、路由和防火墙配置，接口销毁后，运行时的无线设置也随之消失。设备不可达或程序被强制终止时，退出清理可能无法执行，重新连接后可在「虚拟无线」页清除残留客户端。
 
-安装会替换旧版按 BSSID 自动启用的钩子。每台客户端的模式随创建配置保存。选择兼容模式的客户端在接口重建时会依次接入，获得 IPv4 或等待超时后解除初始扫描频率限制。可通过 `logread | grep vifleet-sta`、`iw dev` 和 `ip -4 route` 核对。要切换已有客户端的模式，可在管理器中删除并重新创建。
+曾手动安装过旧版兼容模式的设备可移除 `/etc/hotplug.d/net/95-vifleet-sta` 和 `/etc/vifleet-sta.sh`。已有客户端随退出清理或重新创建完成迁移。
 
 
 ### 虚拟有线客户端（虚拟有线页）
@@ -271,7 +243,7 @@ bpi-vif-manager/
 │   ├── setup.sh                # BPi 首次配置脚本
 │   └── *.apk                   # tcpdump/curl 等离线安装包（aarch64）
 ├── tests/                      # 测试用例（pytest）
-├── 启动.bat                    # Windows 双击启动（调用 runtime/python）
+├── start.bat                    # Windows 双击启动（调用 runtime/python）
 ├── pyproject.toml
 └── README.md
 ```
@@ -286,8 +258,8 @@ uv run ruff format --check src/ tests/
 
 ## 打包分发 zip
 
-分发物 = 文件夹 zip（`启动.bat` + `runtime/` + `src/` + `firmware/` + `使用说明.txt`），
-收件人解压后双击 `启动.bat` 即可，无需安装任何环境。构建流程（开发机 / CI）：
+分发物 = 文件夹 zip（`start.bat` + `runtime/` + `src/` + `firmware/` + `使用说明.txt`），
+收件人解压后双击 `start.bat` 即可，无需安装任何环境。构建流程（开发机 / CI）：
 
 ```powershell
 # 1. 构建前端（需 Node/pnpm；产物 webui/dist）并同步到 webapp/static

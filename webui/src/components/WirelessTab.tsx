@@ -116,7 +116,7 @@ function ScanCreatePanel({ device: d, deviceRows, onReload }: ScanCreatePanelPro
   const locked = Boolean(d.locks?.vif || d.locks?.lan_ip) || !d.connected;
   const apFrequency = selectedAp?.frequency ?? 0;
   const supportsCompat =
-    d.vif_compat_selection === true && radioName === 'radio1' &&
+    d.vif_compat_selection === true &&
     radios.some((radio) => radio.name === radioName && radio.band === '5g') &&
     apFrequency >= 5000 && apFrequency <= 5895 && apFrequency % 5 === 0;
 

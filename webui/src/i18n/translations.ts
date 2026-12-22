@@ -74,7 +74,7 @@ export const translations: Translations = {
   password_label: { en: 'Password:', zh: '密码:' },
   vif_link_mode: { en: 'Link mode', zh: '连接模式' },
   vif_link_mode_auto: { en: 'Auto negotiation', zh: '自动协商' },
-  vif_link_mode_compat: { en: '20 MHz compatibility (Wi-Fi 4)', zh: '20 MHz 兼容模式（Wi‑Fi 4）' },
+  vif_link_mode_compat: { en: '20 MHz compatibility', zh: '20 MHz 兼容模式' },
   create_vif_btn: { en: 'Create Wireless Client', zh: '创建无线客户端' },
   count_label: { en: 'Count:', zh: '数量:' },
   empty_scan: {

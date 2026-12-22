@@ -571,11 +571,6 @@ class DeviceSession:
                 for identity in confirmed_identities
                 if isinstance(identity, ClientIdentity) and identity.is_complete
             }
-            if absent_indices is not None and candidate_indices is not None and inventory_complete:
-                confirmed_present = {index for index in identity_by_index if index in opened}
-                absent_indices.update(
-                    index for index in candidate_indices if index not in confirmed_present
-                )
             if inventory_complete:
                 for key in list(self._report_mounts):
                     if key[0] == client_type and (

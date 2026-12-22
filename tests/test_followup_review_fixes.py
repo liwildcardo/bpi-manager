@@ -899,3 +899,49 @@ def test_report_store_failure_does_not_override_confirmed_device_absence(monkeyp
         assert session.vif_indices == {}
     finally:
         store.close()
+
+
+def test_duplicate_present_indices_cannot_be_marked_absent_by_report_reconcile(
+    monkeypatch, tmp_path
+):
+    client = MagicMock()
+    client.uci_get.return_value = {
+        "values": {
+            "first": {
+                ".name": "vif_0",
+                ".type": "wifi-iface",
+                "device": "radio0",
+                "macaddr": MAC_A,
+            },
+            "second": {
+                ".name": "vif_0",
+                ".type": "wifi-iface",
+                "device": "radio0",
+                "macaddr": MAC_B,
+            },
+            "valid": {
+                ".name": "vif_1",
+                ".type": "wifi-iface",
+                "device": "radio0",
+                "macaddr": "02:00:00:00:00:0c",
+            },
+        }
+    }
+    client.uci_delete.side_effect = UbusError(4, "not found")
+    manager = WirelessManager(client)
+
+    for delete_all in (False, True):
+        store = MonitorStore(tmp_path / f"duplicate-{delete_all}.sqlite")
+        try:
+            session = _session(monkeypatch)
+            session.manager = manager
+            session._report_store = store
+            session.vif_indices = {"radio0": [0, 1]}
+            job = session.delete_all_vifs() if delete_all else session.delete_vifs([0, 1])
+            deadline = time.time() + 3
+            while job.state in ("queued", "running") and time.time() < deadline:
+                time.sleep(0.01)
+            assert job.state == "error"
+            assert session.vif_indices == {"radio0": [0, 1]}
+        finally:
+            store.close()

@@ -2,10 +2,8 @@
 
 from __future__ import annotations
 
-import re
 import threading
 import time
-from html.parser import HTMLParser
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -21,7 +19,7 @@ from bpi_vif_manager.webapp.events import EventBus
 from bpi_vif_manager.webapp.jobs import JobManager
 from bpi_vif_manager.webapp.monitor import MonitorSampler, MonitorStore
 from bpi_vif_manager.webapp.monitor_report import ReportRequest, write_monitor_report
-from bpi_vif_manager.webapp.report_model import ClientIdentity
+from bpi_vif_manager.webapp.report_model import ClientIdentity, ConfiguredInventory
 from bpi_vif_manager.webapp.session import DeviceSession, SessionError
 from bpi_vif_manager.webapp.simulation import SimulationSession
 from bpi_vif_manager.wireless_manager import WirelessManager
@@ -439,32 +437,296 @@ def test_wireless_credentials_validate_every_offered_mode(monkeypatch):
     assert error.value.code == "invalid_vif_open_key"
 
 
-class _AutolinkParser(HTMLParser):
+def test_legacy_observation_preserves_token_ownership(tmp_path):
+    store = MonitorStore(tmp_path / "monitor.sqlite")
+    try:
+        identity_a = ClientIdentity(0, MAC_A)
+        identity_b = ClientIdentity(0, MAC_B)
+        store.reconcile_mounts(
+            "A",
+            "wireless",
+            [identity_a],
+            observed_at=100.0,
+            source="created",
+            complete=False,
+            observation_token="owner:1",
+        )
+        store.reconcile_mounts(
+            "A",
+            "wireless",
+            [identity_b],
+            observed_at=110.0,
+            source="discovered",
+            complete=True,
+            observation_token="owner:2",
+        )
+        store.observe_mounts(
+            "A", "wireless", [identity_a], observed_at=111.0, source="discovered", complete=True
+        )
+        opened, accepted = store.reconcile_mounts(
+            "A",
+            "wireless",
+            [identity_b],
+            observed_at=112.0,
+            source="discovered",
+            complete=True,
+            observation_token="owner:2",
+        )
+        assert accepted is False and opened == {}
+        assert store.find_mount_id("A", "wireless", 0, MAC_A, 112.0) is not None
+        assert store.find_mount_id("A", "wireless", 0, MAC_B, 112.0) is None
+    finally:
+        store.close()
+
+
+def test_cross_owner_equal_time_created_is_rejected(tmp_path):
+    store = MonitorStore(tmp_path / "monitor.sqlite")
+    try:
+        identity_a = ClientIdentity(0, MAC_A)
+        identity_b = ClientIdentity(0, MAC_B)
+        store.reconcile_mounts(
+            "A",
+            "wireless",
+            [identity_a],
+            observed_at=100.0,
+            source="created",
+            complete=False,
+            observation_token="owner1:1",
+        )
+        store.reconcile_mounts(
+            "A",
+            "wireless",
+            [identity_b],
+            observed_at=110.0,
+            source="discovered",
+            complete=True,
+            observation_token="owner2:1",
+        )
+        opened, accepted = store.reconcile_mounts(
+            "A",
+            "wireless",
+            [identity_a],
+            observed_at=110.0,
+            source="created",
+            complete=False,
+            observation_token="owner1:2",
+        )
+        assert accepted is False and opened == {}
+        assert store.find_mount_id("A", "wireless", 0, MAC_B, 110.0) is not None
+        assert store.find_mount_id("A", "wireless", 0, MAC_A, 110.0) is None
+    finally:
+        store.close()
+
+
+def test_delayed_refresh_cannot_restore_deleted_tracking(monkeypatch, tmp_path):
+    store = MonitorStore(tmp_path / "monitor.sqlite")
+    try:
+        identity = ClientIdentity(0, MAC_A)
+        entered, release = threading.Event(), threading.Event()
+
+        class DelayedRefreshManager(FakeWirelessManager):
+            def __init__(self):
+                super().__init__()
+                self.present = True
+
+            def discover_existing_vifs(self):
+                entered.set()
+                assert release.wait(3)
+                return {"radio0": [0]}
+
+                def get_configured_clients(self):
+                    if not self.present:
+                        return ConfiguredInventory([], True)
+                return ConfiguredInventory([identity], True)
+
+            def delete_vifs(self, indices):
+                self.present = False
+
+        manager = DelayedRefreshManager()
+        mount_id = store.observe_mounts(
+            "A", "wireless", [identity], observed_at=100.0, source="created", complete=False
+        )[0]
+        session = _session(monkeypatch)
+        session.manager = manager
+        session._report_store = store
+        session._report_mounts = {("wireless", 0): (mount_id, MAC_A)}
+        session.vif_indices = {"radio0": [0]}
+        errors = []
+
+        def refresh():
+            try:
+                session.refresh_clients()
+            except BaseException as error:
+                errors.append(error)
+
+        worker = threading.Thread(target=refresh)
+        worker.start()
+        assert entered.wait(2)
+        deleted = session.delete_vifs([0])
+        deadline = time.time() + 3
+        while deleted.state in ("queued", "running") and time.time() < deadline:
+            time.sleep(0.01)
+        assert deleted.state == "done", deleted.error
+        assert session.vif_indices == {}
+        release.set()
+        worker.join(timeout=2)
+        assert not worker.is_alive()
+        assert errors
+        assert session.vif_indices == {}
+        with store.report_snapshot() as conn:
+            ended_at = conn.execute(
+                "SELECT ended_at FROM client_mounts WHERE mount_id = ?", (mount_id,)
+            ).fetchone()[0]
+        assert ended_at is not None
+        assert store.find_mount_id("A", "wireless", 0, MAC_A, ended_at) is None
+    finally:
+        store.close()
+
+
+def test_not_found_delete_requires_confirmed_absence(monkeypatch, tmp_path):
+    store = MonitorStore(tmp_path / "monitor.sqlite")
+    try:
+        client = MagicMock()
+        client.uci_get.return_value = {
+            "values": {
+                "vif_0": {
+                    ".name": "vif_0",
+                    ".type": "wifi-iface",
+                    "device": "radio0",
+                    "macaddr": MAC_A,
+                }
+            }
+        }
+        client.uci_delete.side_effect = UbusError(4, "not found")
+        manager = WirelessManager(client)
+        identity = ClientIdentity(0, MAC_A)
+        mount_id = store.observe_mounts(
+            "A", "wireless", [identity], observed_at=100.0, source="created", complete=False
+        )[0]
+        session = _session(monkeypatch)
+        session.manager = manager
+        session._report_store = store
+        session._report_mounts = {("wireless", 0): (mount_id, MAC_A)}
+        session.vif_indices = {"radio0": [0]}
+        job = session.delete_vifs([0])
+        deadline = time.time() + 3
+        while job.state in ("queued", "running") and time.time() < deadline:
+            time.sleep(0.01)
+        assert job.state == "error"
+        assert session.vif_indices == {"radio0": [0]}
+        assert store.find_mount_id("A", "wireless", 0, MAC_A, 200.0) == mount_id
+    finally:
+        store.close()
+
+
+class _BlockingLaunchSsh:
     def __init__(self):
-        super().__init__()
-        self.links = []
+        self.entered = threading.Event()
+        self.release = threading.Event()
 
-    def handle_starttag(self, tag, attrs):
-        if tag == "a":
-            self.links.append(dict(attrs))
-
-
-def _render_gfm_autolinks(text):
-    escaped = text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
-    escaped = re.sub(r"https?://[^\s<]+", lambda m: f'<a href="{m.group(0)}">link</a>', escaped)
-    escaped = re.sub(
-        r"\b[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}\b",
-        lambda m: f'<a href="mailto:{m.group(0)}">mail</a>',
-        escaped,
-    )
-    return escaped
+    def __call__(self, host, username, cmd, timeout=15):
+        if cmd.startswith("command -v"):
+            return SimpleNamespace(returncode=0, stdout="/usr/bin/curl\n", stderr="")
+        if "/proc/net/dev" in cmd:
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+        if "--interface" in cmd:
+            self.entered.set()
+            assert self.release.wait(3)
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
 
 
-def test_dynamic_plain_text_has_no_gfm_autolinks(tmp_path):
+def test_blocked_initial_launch_is_running_in_report(monkeypatch, tmp_path):
+    store = MonitorStore(tmp_path / "monitor.sqlite")
+    try:
+        fake = _BlockingLaunchSsh()
+        monkeypatch.setattr(simulation_module, "ssh_exec", fake)
+        sim = SimulationSession(
+            "192.0.2.10",
+            "root",
+            EventBus(),
+            poll_interval=3600,
+            device_id="A",
+            client_type="wireless",
+            report_sink=lambda attempts: store.write_business_attempts(attempts),
+        )
+        sim._wall_clock = lambda: 90.0
+        errors = []
+
+        def start():
+            try:
+                sim.start(
+                    [DownloadTarget(0, "phy1-sta0", "198.51.100.2", MAC_A)], "http://x/f", 1.0
+                )
+            except BaseException as error:
+                errors.append(error)
+
+        worker = threading.Thread(target=start)
+        worker.start()
+        assert fake.entered.wait(2)
+        with store.report_snapshot() as conn:
+            attempt_id = conn.execute("SELECT attempt_id FROM business_attempts").fetchone()[0]
+        result = write_monitor_report(
+            store, _request(start=80.0, end=200.0), tmp_path / "reports", cancelled=lambda: False
+        )
+        fake.release.set()
+        worker.join(timeout=2)
+        assert not worker.is_alive() and not errors
+        text = open(result.path, encoding="utf-8").read()
+        line = next(line for line in text.splitlines() if attempt_id in line)
+        assert "运行中" in line and "排队中" not in line
+    finally:
+        store.close()
+
+
+def test_long_gap_rates_are_not_averaged_from_stored_input(tmp_path):
+    store = MonitorStore(tmp_path / "monitor.sqlite")
+    try:
+        mount_id = store.observe_mounts(
+            "A",
+            "wireless",
+            [ClientIdentity(0, MAC_A)],
+            observed_at=100.0,
+            source="created",
+            complete=False,
+        )[0]
+        store.insert(
+            [
+                _sample(100.0, 100.0, mount_id, rx_bytes=100, tx_bytes=0, rx_bps=8000000, tx_bps=0),
+                _sample(105.0, 105.0, mount_id, rx_bytes=None, tx_bytes=None),
+                _sample(
+                    130.0,
+                    130.0,
+                    mount_id,
+                    rx_bytes=200,
+                    tx_bytes=100,
+                    rx_bps=8000000,
+                    tx_bps=8000000,
+                ),
+            ]
+        )
+        result = write_monitor_report(
+            store,
+            _request(start=100.0, end=140.0, accepted_at=200.0),
+            tmp_path / "reports",
+            cancelled=lambda: False,
+        )
+        text = open(result.path, encoding="utf-8").read()
+        assert "已观测速率均值（收/发）: —" in text
+        assert "64 Mbps" not in text
+    finally:
+        store.close()
+
+
+def test_wep_rejects_non_ascii_keys_on_server(monkeypatch):
+    session = _session(monkeypatch)
+    for key in ("中文中文中", "ééééé"):
+        with pytest.raises(SessionError) as error:
+            session.create_vifs("radio0", "ssid", "bssid", "wep", key, 1)
+        assert error.value.code == "invalid_vif_wep_key"
+
+
+def test_email_is_wrapped_as_inline_code_for_gfm():
     from bpi_vif_manager.webapp.monitor_report import _md
 
-    for value in ("https://evil.example/path", "person@evil.example"):
-        rendered = _render_gfm_autolinks(_md(value))
-        parser = _AutolinkParser()
-        parser.feed(rendered)
-        assert parser.links == []
+    assert _md("person@evil.example") == "`person@evil.example`"

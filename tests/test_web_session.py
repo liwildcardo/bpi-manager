@@ -323,7 +323,7 @@ def test_delete_vifs_removes_indices(monkeypatch):
     s._on_connected(manager, manager.get_radios(), "h", "root", "pw")
     s.delete_vifs([1, 2])
     job = wait_job(_last(s))
-    assert job.state == "done"
+    assert job.state == "done", job.error
     assert manager.deleted == [[1, 2]]
     assert s.vif_indices == {"radio0": [0]}
 

@@ -16,7 +16,7 @@ def validate_wireless_credentials(encryption: str, key: str) -> str | None:
     if mode == "none":
         return None if key == "" else "invalid_vif_open_key"
     if mode == "wep":
-        simple_ascii = len(key) in (5, 13) and not re.search(
+        simple_ascii = len(key) in (5, 13) and key.isascii() and not re.search(
             r"[\x00-\x1f\x7f\ud800-\udfff]", key
         )
         hexadecimal = bool(re.fullmatch(r"(?:[0-9a-fA-F]{10}|[0-9a-fA-F]{26})", key))

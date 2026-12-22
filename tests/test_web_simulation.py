@@ -446,7 +446,7 @@ def test_download_history_records_failure_stop_and_hostname_only(fake, tmp_path,
         launch_error = next(
             row for row in _attempt_rows(store) if row["run_id"] == launch_sim._run_id
         )
-        assert launch_error["status"] == "failed" and launch_error["started_at"] is None
+        assert launch_error["status"] == "failed" and launch_error["started_at"] is not None
         assert launch_error["exit_code"] is None and launch_error["finished_at"] is not None
 
         fake.fail_launch = False

@@ -125,8 +125,10 @@ def _iso(value: float | None) -> str:
     )
 
 
-def _md(value: Any) -> str:
-    text = str(value if value is not None else "—")
+_EMAIL_PATTERN = re.compile(r"(\b[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}\b)")
+
+
+def _md_plain(text: str) -> str:
     text = text.replace("\\", "\\\\")
     text = text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
     text = re.sub(r"[\r\n]+", " ", text)
@@ -136,9 +138,17 @@ def _md(value: Any) -> str:
         lambda match: match.group(1) + "\\:\\/\\/",
         text,
     )
-    text = text.replace("@", "\\@")
     text = re.sub(r"\bwww\.", lambda _match: "www\\.", text)
     return re.sub(r"([`*_{}\[\]()#+!~|>])", r"\\\1", text)
+
+
+def _md(value: Any) -> str:
+    text = str(value if value is not None else "—")
+    parts = _EMAIL_PATTERN.split(text)
+    return "".join(
+        "`" + part + "`" if _EMAIL_PATTERN.fullmatch(part) else _md_plain(part)
+        for part in parts
+    )
 
 
 def _source_label(value: Any) -> str:
@@ -287,6 +297,29 @@ class SampleStats:
         self.tx_mbps.add(None if tx_bps is None else tx_bps * 8 / 1_000_000)
 
 
+def _rates_are_valid(
+    previous_at: float | None,
+    previous_counter: tuple[float, int, int] | None,
+    observed_at: float,
+    rx_bytes: int | None,
+    tx_bytes: int | None,
+    interval: float,
+) -> bool:
+    if (
+        previous_at is None
+        or previous_counter is None
+        or rx_bytes is None
+        or tx_bytes is None
+    ):
+        return False
+    previous_at, previous_rx, previous_tx = previous_counter
+    return (
+        0 < observed_at - previous_at <= 2 * interval
+        and rx_bytes >= previous_rx
+        and tx_bytes >= previous_tx
+    )
+
+
 @dataclass
 class MountStats:
     mount: dict
@@ -312,6 +345,7 @@ class MountStats:
         self, row: dict, observed_at: float, bucket_start: float, interval: float
     ) -> None:
         self.raw_count += 1
+        previous_sample_at = self.last_sample
         if self.last_sample is not None and observed_at - self.last_sample > 2 * interval:
             self.sample_gaps += 1
         self.first_sample = (
@@ -320,8 +354,6 @@ class MountStats:
         self.last_sample = (
             observed_at if self.last_sample is None else max(self.last_sample, observed_at)
         )
-        self.stats.add_raw(row)
-        self.buckets.setdefault(bucket_start, SampleStats()).add_raw(row)
         state = str(row.get("state") or "").strip().lower()
         valid_state = state if state in _STATE_NAMES else None
         if valid_state is None:
@@ -342,13 +374,24 @@ class MountStats:
         iface = str(row.get("iface") or "").strip()
         rx_bytes = _int_or_none(row.get("rx_bytes"))
         tx_bytes = _int_or_none(row.get("tx_bytes"))
+        previous_counter = self.counter_previous.get(iface) if iface else None
         if iface and self.last_counter_iface is not None and iface != self.last_counter_iface:
             if self.counter_previous:
                 self.counter_gaps += 1
             self.counter_previous.clear()
+            previous_counter = None
         if iface:
             self.last_counter_iface = iface
         previous = self.counter_previous.get(iface) if iface else None
+        rates_valid = _rates_are_valid(
+            previous_sample_at, previous_counter, observed_at, rx_bytes, tx_bytes, interval
+        )
+        row_for_stats = dict(row)
+        if not rates_valid:
+            row_for_stats["rx_bps"] = None
+            row_for_stats["tx_bps"] = None
+        self.stats.add_raw(row_for_stats)
+        self.buckets.setdefault(bucket_start, SampleStats()).add_raw(row_for_stats)
         if iface and rx_bytes is not None and tx_bytes is not None:
             if previous is not None:
                 previous_at, previous_rx, previous_tx = previous
@@ -382,8 +425,13 @@ class ObservationGroup:
     stats: SampleStats = field(default_factory=SampleStats)
     buckets: dict[float, SampleStats] = field(default_factory=dict)
     markers: Counter[str] = field(default_factory=Counter)
+    counter_previous: dict[str, tuple[float, int, int]] = field(default_factory=dict)
+    last_counter_iface: str | None = None
 
-    def add_sample(self, row: dict, observed_at: float, bucket_start: float) -> None:
+    def add_sample(
+        self, row: dict, observed_at: float, bucket_start: float, interval: float = 5.0
+    ) -> None:
+        previous_sample_at = self.last_observed
         self.sample_count += 1
         self.first_observed = (
             observed_at if self.first_observed is None else min(self.first_observed, observed_at)
@@ -393,8 +441,30 @@ class ObservationGroup:
         )
         if not self.device_name:
             self.device_name = str(row.get("device_name") or "")
-        self.stats.add_raw(row)
-        self.buckets.setdefault(bucket_start, SampleStats()).add_raw(row)
+        iface = str(row.get("iface") or "").strip()
+        rx_bytes = _int_or_none(row.get("rx_bytes"))
+        tx_bytes = _int_or_none(row.get("tx_bytes"))
+        previous_counter = self.counter_previous.get(iface) if iface else None
+        if iface and self.last_counter_iface is not None and iface != self.last_counter_iface:
+            self.counter_previous.clear()
+            previous_counter = None
+        if iface:
+            self.last_counter_iface = iface
+        rates_valid = _rates_are_valid(
+            previous_sample_at, previous_counter, observed_at, rx_bytes, tx_bytes, interval
+        )
+        row_for_stats = dict(row)
+        if not rates_valid:
+            row_for_stats["rx_bps"] = None
+            row_for_stats["tx_bps"] = None
+        self.stats.add_raw(row_for_stats)
+        self.buckets.setdefault(bucket_start, SampleStats()).add_raw(row_for_stats)
+        if iface and rx_bytes is not None and tx_bytes is not None:
+            self.counter_previous[iface] = (observed_at, rx_bytes, tx_bytes)
+        elif iface:
+            self.counter_previous.pop(iface, None)
+        else:
+            self.counter_previous.clear()
         self.markers[str(row.get("report_mount_id") or "无标记")] += 1
 
 
@@ -662,7 +732,9 @@ def _build_report(
                         )
                         groups = legacy_groups if is_legacy else unassigned_groups
                         group = groups.setdefault(key, ObservationGroup(*key))
-                        group.add_sample(row, observed_at, bucket_start)
+                        group.add_sample(
+                            row, observed_at, bucket_start, request.expected_interval_s
+                        )
                         if is_legacy:
                             legacy_count += 1
                         else:

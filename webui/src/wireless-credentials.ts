@@ -18,6 +18,7 @@ export function validateWirelessCredentials(
   if (mode === 'wep') {
     const simpleAscii =
       (key.length === 5 || key.length === 13) &&
+      /^[\x00-\x7f]*$/.test(key) &&
       !/[\x00-\x1f\x7f\uD800-\uDFFF]/u.test(key);
     const hexadecimal = /^(?:[0-9a-fA-F]{10}|[0-9a-fA-F]{26})$/.test(key);
     return simpleAscii || hexadecimal ? null : 'invalid_vif_wep_key';

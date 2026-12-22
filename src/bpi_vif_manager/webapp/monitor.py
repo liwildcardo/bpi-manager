@@ -699,6 +699,7 @@ class MonitorStore:
             ).fetchone()
             last_token = state[2] if state is not None else None
             last_fingerprint = state[3] if state is not None else None
+            stored_token = observation_token if observation_token is not None else last_token
             token_order = self._compare_observation_tokens(observation_token, last_token)
             ordered_observation = token_order is not None and token_order > 0
             exact_replay = (
@@ -754,7 +755,11 @@ class MonitorStore:
                 state is not None
                 and at == float(state[0])
                 and not ordered_observation
-                and observation_source != "created"
+                and not (
+                    observation_source == "created"
+                    and observation_token is None
+                    and last_token is None
+                )
             ):
                 # Without an explicit newer observation, conflicting equal-time
                 # replays are ambiguous and must not change mount boundaries.
@@ -853,7 +858,7 @@ class MonitorStore:
                         kind,
                         at,
                         at if inventory_complete else None,
-                        observation_token,
+                        stored_token,
                         fingerprint,
                     ),
                 )
@@ -865,7 +870,7 @@ class MonitorStore:
                     "UPDATE mount_inventory_state SET last_observed_at = ?, last_complete_at = ?, "
                     "last_observation_token = ?, last_observation_fingerprint = ? "
                     "WHERE device_id = ? AND client_type = ?",
-                    (at, last_complete_at, observation_token, fingerprint, device, kind),
+                    (at, last_complete_at, stored_token, fingerprint, device, kind),
                 )
         return opened, True
 

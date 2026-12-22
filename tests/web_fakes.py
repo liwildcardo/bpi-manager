@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 
 from bpi_vif_manager.models import ApInfo, RadioInfo, VifStatus, WiredClientStatus
+from bpi_vif_manager.webapp.report_model import ClientIdentity, ConfiguredInventory
 
 
 @dataclass
@@ -37,6 +38,7 @@ class FakeWirelessManager:
         self.policy_route_calls = 0
         self.policy_route_error: Exception | None = None
         self._policy_bindings = None
+        self.configured_clients: dict[int, ClientIdentity] = {}
 
     def ensure_policy_routes(self, *, bindings=None, force_commit=False) -> bool:
         self.policy_route_calls += 1
@@ -75,12 +77,41 @@ class FakeWirelessManager:
     # --- VIF ops ---
     def create_vif(self, cfg) -> None:
         self.created.append(cfg)
+        self.configured_clients[cfg.index] = ClientIdentity(
+            cfg.index,
+            cfg.macaddr,
+            radio=cfg.radio_name,
+            ssid=cfg.ssid,
+            bssid=cfg.bssid,
+        )
+        indices = self.residuals.setdefault(cfg.radio_name, [])
+        if cfg.index not in indices:
+            indices.append(cfg.index)
 
     def delete_vifs(self, indices) -> None:
         self.deleted.append(list(indices))
+        for index in indices:
+            self.configured_clients.pop(index, None)
+            for radio, radio_indices in list(self.residuals.items()):
+                if index in radio_indices:
+                    radio_indices.remove(index)
+                if not radio_indices:
+                    del self.residuals[radio]
 
     def cleanup_all_vifs(self) -> None:
         self.cleanup_calls += 1
+        self.configured_clients.clear()
+        self.residuals.clear()
+
+    def get_configured_clients(self) -> ConfiguredInventory:
+        identities = dict(self.configured_clients)
+        for radio, indices in self.residuals.items():
+            for index in indices:
+                identities.setdefault(
+                    index,
+                    ClientIdentity(index, "02:00:00:00:00:01", radio=radio, ssid="test"),
+                )
+        return ConfiguredInventory(list(identities.values()), True)
 
     def get_vif_network_name(self, index: int) -> str:
         return f"vif{index}_net"
@@ -146,6 +177,7 @@ class FakeWiredManager:
         self.fail_probe = False
         self.policy_route_calls = 0
         self.policy_route_error: Exception | None = None
+        self.configured_clients: dict[int, ClientIdentity] = {}
 
     def ensure_policy_routes(self) -> bool:
         self.policy_route_calls += 1
@@ -168,9 +200,14 @@ class FakeWiredManager:
 
     def create_client(self, index: int, vlan_id, macaddr: str) -> None:
         self.created.append((index, vlan_id, macaddr))
+        self.configured_clients[index] = ClientIdentity(index, macaddr, vlan_id=vlan_id)
 
     def delete_client(self, index: int) -> None:
         self.deleted.append(index)
+        self.created = [entry for entry in self.created if entry[0] != index]
+        self.configured_clients.pop(index, None)
+        self.residuals.pop(index, None)
+        self.statuses = [status for status in self.statuses if status.index != index]
 
     def apply(self) -> None:
         self.apply_calls += 1
@@ -184,6 +221,24 @@ class FakeWiredManager:
 
     def cleanup_all(self) -> None:
         self.cleanup_calls += 1
+        self.configured_clients.clear()
+        self.residuals.clear()
+        self.statuses.clear()
+
+    def get_configured_clients(self) -> ConfiguredInventory:
+        identities = dict(self.configured_clients)
+        for index, _vlan_id, macaddr in self.created:
+            identities.setdefault(index, ClientIdentity(index, macaddr))
+        for index, info in self.residuals.items():
+            identities.setdefault(
+                index,
+                ClientIdentity(
+                    index,
+                    info.get("macaddr", "02:00:00:00:00:02"),
+                    vlan_id=info.get("vlan_id"),
+                ),
+            )
+        return ConfiguredInventory(list(identities.values()), True)
 
 
 @dataclass

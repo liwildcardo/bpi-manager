@@ -1356,11 +1356,6 @@ class DeviceSession:
             operation_ok = ops.run_delete_vifs(manager, indices, self.log)
             if operation_ok:
                 self.log("INFO", "vifs_deleted", indices=", ".join(str(i) for i in indices))
-                for index in indices:
-                    for radio_indices in self.vif_indices.values():
-                        if index in radio_indices:
-                            radio_indices.remove(index)
-                            break
         finally:
             self.vif_op_in_progress = False
             with self._lock:
@@ -1375,21 +1370,22 @@ class DeviceSession:
                     absent_indices=confirmed_absent,
                     candidate_indices=indices,
                 )
-                if not operation_ok:
-                    for index in confirmed_absent:
-                        for radio_indices in self.vif_indices.values():
-                            if index in radio_indices:
-                                radio_indices.remove(index)
-                                break
+                if self._report_store is None and operation_ok:
+                    confirmed_absent.update(indices)
+                for index in confirmed_absent:
+                    for radio_name, radio_indices in list(self.vif_indices.items()):
+                        if index in radio_indices:
+                            radio_indices.remove(index)
+                            if not radio_indices and self._report_store is not None:
+                                del self.vif_indices[radio_name]
+                            break
                 self._restart_polling()
                 self._reconcile_vif_statuses()
                 self.publish_state()
-        if not operation_ok and set(indices) != confirmed_absent:
+        if set(indices) != confirmed_absent:
             raise SessionError(
                 self.tr("delete_vif_failed", error="device did not confirm deletion")
             )
-        if not operation_ok:
-            self.log("INFO", "vifs_deleted", indices=", ".join(str(i) for i in indices))
         return {"deleted": indices}
 
     def delete_all_vifs(self) -> Job:
@@ -1481,10 +1477,15 @@ class DeviceSession:
             raise SessionError(self.tr("lan_change_busy_op"))
         with self._lock:
             connection_generation = self._disconnect_generation
+            report_generation = self._report_generation
             observed_at = float(self._report_clock())
         existing = manager.discover_existing_vifs()
         with self._lock:
-            if manager is not self.manager or connection_generation != self._disconnect_generation:
+            if (
+                manager is not self.manager
+                or connection_generation != self._disconnect_generation
+                or report_generation != self._report_generation
+            ):
                 raise SessionError(self.tr("not_connected"))
         self.vif_indices = existing
         if existing:
@@ -1613,21 +1614,19 @@ class DeviceSession:
                 absent_indices=confirmed_absent,
                 candidate_indices=indices,
             )
+            if self._report_store is None and operation_ok:
+                confirmed_absent.update(indices)
         try:
             if self.wired_manager is not None and not self.wired_manager.discover_existing():
                 self.wired_manager.restore_wan_if_ours()
         except Exception:  # noqa: BLE001
             self.log("WARN", "wired_probe_failed")
         self._refresh_wired_locked()
-        if not operation_ok and set(indices) != confirmed_absent:
+        if set(indices) != confirmed_absent:
             raise SessionError(
                 self.tr("wired_delete_failed", error="device did not confirm deletion")
             )
-        return {
-            "deleted": indices
-            if operation_ok
-            else [index for index in indices if index in confirmed_absent]
-        }
+        return {"deleted": [index for index in indices if index in confirmed_absent]}
 
     def delete_all_wired(self) -> Job:
         return self.jobs.submit(

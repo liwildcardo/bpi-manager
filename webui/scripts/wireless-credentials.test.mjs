@@ -18,6 +18,8 @@ assert.equal(validateWirelessCredentials('none', 'x'), 'invalid_vif_open_key');
 assert.equal(validateWirelessCredentials('wep', 'x'), 'invalid_vif_wep_key');
 assert.equal(validateWirelessCredentials('wep', '12345'), null);
 assert.equal(validateWirelessCredentials('wep', '0123456789'), null);
+assert.equal(validateWirelessCredentials('wep', '中文中文中'), 'invalid_vif_wep_key');
+assert.equal(validateWirelessCredentials('wep', 'ééééé'), 'invalid_vif_wep_key');
 for (const mode of ['psk', 'psk2', 'psk-mixed', 'sae', 'sae-mixed']) {
   assert.equal(validateWirelessCredentials(mode, 'x'), 'invalid_vif_psk');
   assert.equal(validateWirelessCredentials(mode, 'password123'), null);

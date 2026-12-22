@@ -269,7 +269,6 @@ class SimulationSession:
                     t.index,
                     observed_at=launched_at,
                     status="running",
-                    started_at=launched_at,
                 )
             self._persist_attempts([t.index for t in first])
             self._running = True
@@ -316,7 +315,7 @@ class SimulationSession:
         at = float(self._wall_clock()) if observed_at is None else float(observed_at)
         for t in chunk:
             self._rows[t.index]["state"] = "running"
-            self._update_attempt(t.index, observed_at=at, status="running")
+            self._update_attempt(t.index, observed_at=at, status="running", started_at=at)
         self._persist_attempts([t.index for t in chunk])
         return chunk
 
@@ -451,7 +450,6 @@ class SimulationSession:
                             t.index,
                             observed_at=launched_at,
                             status="running",
-                            started_at=launched_at,
                         )
                 self._persist_attempts([t.index for t in chunk])
             self._prev_t = now

@@ -598,8 +598,8 @@ def test_business_rows_include_generation_specific_mount_ids(tmp_path):
         )
         lines = open(result.path, encoding="utf-8").read().splitlines()
         assert "| 挂载ID |" in "\n".join(lines)
-        assert first in next(line for line in lines if "first-attempt" in line)
-        assert second in next(line for line in lines if "second-attempt" in line)
+        assert any(first in line and "first-attempt" in line for line in lines)
+        assert any(second in line and "second-attempt" in line for line in lines)
     finally:
         store.close()
 

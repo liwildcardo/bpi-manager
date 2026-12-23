@@ -50,6 +50,7 @@ def _business(**overrides) -> BusinessEvidence:
         confirmed=True,
         clipped=False,
         late_observation=False,
+        late_confirmation=False,
     )
     return replace(value, **overrides)
 
@@ -144,3 +145,75 @@ def test_insufficient_count_reasons_are_typed_as_counts():
     assert {"association_dhcp_samples", "dut_gateway_samples"} <= set(count_reasons)
     assert all(reason.value_kind == "count" for reason in count_reasons.values())
     assert all(reason.threshold == 5 for reason in count_reasons.values())
+
+
+def test_zero_valid_state_observations_are_inconclusive_not_failed():
+    empty = evaluate_client(
+        _evidence(
+            sample_count=0,
+            online_samples=0,
+            valid_state_samples=0,
+            dut=ProbeEvidence(0, 0, None),
+            wan=ProbeEvidence(0, 0, None),
+            dns_success=0,
+            dns_valid=0,
+            http_reachable=0,
+            http_valid=0,
+        )
+    )
+    all_unknown = evaluate_client(
+        _evidence(
+            sample_count=4,
+            online_samples=0,
+            valid_state_samples=0,
+            dut=ProbeEvidence(4, 4, 0.0),
+            wan=ProbeEvidence(4, 4, 0.0),
+            dns_success=4,
+            dns_valid=4,
+            http_reachable=4,
+            http_valid=4,
+        )
+    )
+    assert empty.status == "inconclusive"
+    assert all_unknown.status == "inconclusive"
+
+
+def test_late_failed_download_and_late_confirmation_are_inconclusive():
+    late_failed = _business(
+        status="failed",
+        exit_code=1,
+        rx_bytes_delta=0,
+        confirmed=False,
+        clipped=True,
+        late_observation=True,
+    )
+    late_confirmation = _business(
+        confirmed=False,
+        clipped=True,
+        late_confirmation=True,
+    )
+    assert evaluate_client(_evidence(business_attempts=(late_failed,))).status == "inconclusive"
+    verdict = evaluate_client(_evidence(business_attempts=(late_confirmation,)))
+    assert verdict.status == "inconclusive"
+    assert "business_late_confirmation" in {reason.code for reason in verdict.reasons}
+
+
+def test_dut_reason_preserves_count_type_and_unit():
+    from bpi_vif_manager.webapp.report_verdict import DutClientResult, evaluate_dut
+
+    client = evaluate_client(
+        _evidence(
+            sample_count=1,
+            online_samples=1,
+            valid_state_samples=1,
+            dut=ProbeEvidence(1, 1, 0.0),
+            wan=ProbeEvidence(1, 1, 0.0),
+            dns_success=1,
+            dns_valid=1,
+            http_reachable=1,
+            http_valid=1,
+        )
+    )
+    dut = evaluate_dut("dut-1", "DUT-1", [DutClientResult("client-1", client)])
+    reason = next(item for item in dut.reasons if item.code == "dut_gateway_samples")
+    assert reason.value_kind == "count" and reason.unit == "个"

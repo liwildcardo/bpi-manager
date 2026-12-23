@@ -25,6 +25,7 @@ class VerdictReason:
     threshold: float | int | str | None = None
     client_label: str | None = None
     value_kind: ValueKind = "ratio"
+    unit: str = "个"
 
 
 @dataclass(frozen=True)
@@ -35,6 +36,7 @@ class CheckResult:
     actual: float | int | str | None = None
     threshold: float | int | str | None = None
     value_kind: ValueKind = "ratio"
+    unit: str = "个"
 
 
 @dataclass(frozen=True)
@@ -55,6 +57,7 @@ class BusinessEvidence:
     confirmed: bool
     clipped: bool
     late_observation: bool = False
+    late_confirmation: bool = False
 
 
 @dataclass(frozen=True)
@@ -147,18 +150,32 @@ def _association_checks(evidence: ClientEvidence) -> list[CheckResult]:
             evidence.valid_state_samples,
             MIN_VALID_SAMPLES,
             "count",
+            "个",
         )
     )
     online_rate = evidence.online_samples / max(evidence.sample_count, 1)
-    checks.append(
-        CheckResult(
-            "association_dhcp",
-            "fail" if online_rate < MIN_SUCCESS_RATE else "pass",
-            f"有 IPv4 在线比例 {online_rate:.1%}",
-            online_rate,
-            MIN_SUCCESS_RATE,
+    if evidence.valid_state_samples == 0:
+        checks.append(
+            CheckResult(
+                "association_dhcp",
+                "inconclusive",
+                "无有效关联/DHCP观测",
+                0,
+                MIN_VALID_SAMPLES,
+                "count",
+                "个",
+            )
         )
-    )
+    else:
+        checks.append(
+            CheckResult(
+                "association_dhcp",
+                "fail" if online_rate < MIN_SUCCESS_RATE else "pass",
+                f"有 IPv4 在线比例 {online_rate:.1%}",
+                online_rate,
+                MIN_SUCCESS_RATE,
+            )
+        )
     checks.append(
         CheckResult(
             "disconnects",
@@ -167,6 +184,7 @@ def _association_checks(evidence: ClientEvidence) -> list[CheckResult]:
             evidence.disconnect_count,
             0,
             "count",
+            "次",
         )
     )
     return checks
@@ -267,23 +285,36 @@ def _business_checks(attempts: tuple[BusinessEvidence, ...]) -> list[CheckResult
     explicit_failed = [
         attempt
         for attempt in attempts
-        if attempt.status in ("failed", "stopped")
-        or (attempt.exit_code is not None and attempt.exit_code != 0)
-        or (attempt.rx_bytes_delta is not None and attempt.rx_bytes_delta <= 0)
+        if not attempt.late_observation
+        and not attempt.late_confirmation
+        and (
+            attempt.status in ("failed", "stopped")
+            or (attempt.exit_code is not None and attempt.exit_code != 0)
+            or (attempt.rx_bytes_delta is not None and attempt.rx_bytes_delta <= 0)
+        )
     ]
     missing_evidence = [
         attempt
         for attempt in attempts
         if attempt.status == "success"
         and not attempt.late_observation
+        and not attempt.late_confirmation
         and (attempt.exit_code is None or attempt.rx_bytes_delta is None)
     ]
     late = [attempt for attempt in attempts if attempt.late_observation]
-    clipped = [attempt for attempt in attempts if attempt.clipped and not attempt.late_observation]
+    late_confirmation = [attempt for attempt in attempts if attempt.late_confirmation]
+    clipped = [
+        attempt
+        for attempt in attempts
+        if attempt.clipped and not attempt.late_observation and not attempt.late_confirmation
+    ]
     unconfirmed = [
         attempt
         for attempt in attempts
-        if not attempt.confirmed and not attempt.late_observation and not attempt.clipped
+        if not attempt.confirmed
+        and not attempt.late_observation
+        and not attempt.late_confirmation
+        and not attempt.clipped
     ]
     checks: list[CheckResult] = []
     if explicit_failed:
@@ -296,6 +327,7 @@ def _business_checks(attempts: tuple[BusinessEvidence, ...]) -> list[CheckResult
                 len(explicit_failed),
                 0,
                 "count",
+                "次",
             )
         )
     else:
@@ -313,6 +345,7 @@ def _business_checks(attempts: tuple[BusinessEvidence, ...]) -> list[CheckResult
             "缺少退出码或已观测 RX 增量",
         ),
         ("business_late", late, "截止后才观测到结果，RX 未纳入"),
+        ("business_late_confirmation", late_confirmation, "结果在截止后才确认"),
         ("business_clipped", clipped, "业务尝试被窗口裁切"),
         ("business_unconfirmed", unconfirmed, "下载结果未确认"),
     ):
@@ -326,6 +359,7 @@ def _business_checks(attempts: tuple[BusinessEvidence, ...]) -> list[CheckResult
                     len(values),
                     0,
                     "count",
+                    "次",
                 )
             )
     return checks
@@ -354,6 +388,7 @@ def evaluate_client(evidence: ClientEvidence) -> ClientVerdict:
             actual=check.actual,
             threshold=check.threshold,
             value_kind=check.value_kind,
+            unit=check.unit,
         )
         for check in checks
         if check.status in ("fail", "inconclusive")
@@ -380,6 +415,8 @@ def evaluate_dut(
                     actual=reason.actual,
                     threshold=reason.threshold,
                     client_label=client.label,
+                    value_kind=reason.value_kind,
+                    unit=reason.unit,
                 )
                 for reason in client.verdict.reasons
             )
@@ -393,7 +430,15 @@ def evaluate_dut(
             )
     if not clients:
         status: Verdict = "inconclusive"
-        reasons.append(VerdictReason("no_test_clients", "没有纳入判定的客户端", 0, 1))
+        reasons.append(
+            VerdictReason(
+                "no_test_clients",
+                "没有纳入判定的客户端",
+                0,
+                1,
+                value_kind="count",
+            )
+        )
     elif failed:
         status = "fail"
     elif inconclusive:

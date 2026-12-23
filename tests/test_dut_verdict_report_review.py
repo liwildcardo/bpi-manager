@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import sqlite3
+
 from bpi_vif_manager.webapp.monitor import MonitorStore
 from bpi_vif_manager.webapp.monitor_report import write_monitor_report
 from bpi_vif_manager.webapp.report_model import BusinessAttempt
@@ -131,3 +133,60 @@ def test_unknown_state_before_disconnect_is_not_lost(tmp_path):
         assert "断开次数: 1" in text
     finally:
         store.close()
+
+
+def test_report_summaries_include_insufficient_loss_and_count_units(tmp_path):
+    insufficient_store = MonitorStore(tmp_path / "insufficient.sqlite")
+    try:
+        mount_id = _mount(insufficient_store, started=50.0, ended=81.0)
+        _samples(insufficient_store, mount_id, start=50.0, count=1)
+        result = write_monitor_report(
+            insufficient_store,
+            _request(start=0.0, end=100.0, accepted_at=2000.0),
+            tmp_path / "insufficient-reports",
+            cancelled=lambda: False,
+        )
+        text = open(result.path, encoding="utf-8").read()
+        assert "- 关联/DHCP | 待确认" in text
+        assert "- DUT | 待确认" in text
+        assert "- WAN | 待确认" in text
+        assert "- DNS | 待确认" in text
+        assert "实际 1 个，要求至少 5 个" in text
+        assert "500.0%" not in text
+    finally:
+        insufficient_store.close()
+
+    loss_store = MonitorStore(tmp_path / "loss.sqlite")
+    try:
+        mount_id = _mount(loss_store, started=50.0, ended=81.0)
+        _samples(loss_store, mount_id, start=50.0)
+        conn = sqlite3.connect(loss_store.path)
+        try:
+            conn.execute(
+                "UPDATE samples SET ping_dut_loss = 0.1 WHERE report_mount_id = ?", (mount_id,)
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        result = write_monitor_report(
+            loss_store,
+            _request(start=0.0, end=100.0, accepted_at=2000.0),
+            tmp_path / "loss-reports",
+            cancelled=lambda: False,
+        )
+        text = open(result.path, encoding="utf-8").read()
+        assert "- DUT | 失败" in text
+        assert "实际 10.0%，阈值 5.0%" in text
+    finally:
+        loss_store.close()
+
+
+def test_on_time_observation_with_late_confirmation_has_distinct_explanation(tmp_path):
+    result, text = _download_result(
+        tmp_path / "late-confirmation",
+        rx_bytes_delta=123,
+        observed_at=80.0,
+        finished_at=120.0,
+    )
+    assert result.verdict == "inconclusive"
+    assert "截止后确认" in text

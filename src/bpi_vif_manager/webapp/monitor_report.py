@@ -693,11 +693,8 @@ def _business_view(row: dict, window_start: float, window_end: float) -> dict | 
     if record_end <= window_start or queued_at >= window_end:
         return None
     late_observation = observed_at > window_end
-    clipped = (
-        queued_at < window_start
-        or (finished_at is not None and finished_at > window_end)
-        or late_observation
-    )
+    late_confirmation = finished_at is not None and finished_at > window_end
+    clipped = queued_at < window_start or late_confirmation or late_observation
     status = str(row["status"])
     confirmed = (
         status in _TERMINAL
@@ -723,6 +720,7 @@ def _business_view(row: dict, window_start: float, window_end: float) -> dict | 
         "clipped": clipped,
         "confirmed": confirmed,
         "late_observation": late_observation,
+        "late_confirmation": late_confirmation,
         "status": visible_status,
         "exit_code": exit_code,
         "observed_at": visible_observed,
@@ -742,20 +740,14 @@ def _format_reason(reason) -> str:
     threshold = reason.threshold
     if actual is None or threshold is None:
         return reason.message
-    if reason.code in {
-        "dut_gateway",
-        "wan",
-        "dns",
-        "http",
-        "association_dhcp",
-        "sample_coverage",
-    }:
+    if reason.value_kind == "ratio":
         actual_text = f"{float(actual):.1%}"
         threshold_text = f"{float(threshold):.1%}"
-    else:
-        actual_text = _number(actual)
-        threshold_text = _number(threshold)
-    return f"{reason.message}；实际 {actual_text}，阈值 {threshold_text}"
+        return f"{reason.message}；实际 {actual_text}，阈值 {threshold_text}"
+    actual_text = f"{_number(actual)} {reason.unit}"
+    threshold_text = f"{_number(threshold)} {reason.unit}"
+    requirement = "要求" if float(threshold) == 0 else "要求至少"
+    return f"{reason.message}；实际 {actual_text}，{requirement} {threshold_text}"
 
 
 def _check_summary(verdict: ClientVerdict, *names: str) -> str:
@@ -770,6 +762,30 @@ def _check_summary(verdict: ClientVerdict, *names: str) -> str:
         status = "pass"
     message = "；".join(check.message for check in checks if check.message)
     return f"{_verdict_label(status)}：{message}"
+
+
+def _association_summary(verdict: ClientVerdict) -> str:
+    return _check_summary(verdict, "association_dhcp_samples", "association_dhcp", "disconnects")
+
+
+def _probe_summary(verdict: ClientVerdict, name: str) -> str:
+    return _check_summary(verdict, name, f"{name}_samples", f"{name}_loss")
+
+
+def _availability_summary(verdict: ClientVerdict, name: str) -> str:
+    return _check_summary(verdict, name, f"{name}_samples")
+
+
+def _business_summary(verdict: ClientVerdict) -> str:
+    return _check_summary(
+        verdict,
+        "business_downloads",
+        "business_missing",
+        "business_late",
+        "business_late_confirmation",
+        "business_clipped",
+        "business_unconfirmed",
+    )
 
 
 def _probe_metric_text(name: str, probe: ProbeStats) -> str:
@@ -896,12 +912,12 @@ def _render_verdict_report(
                 _md(row.evidence.mount_id),
                 _md(observation),
                 _verdict_label(row.verdict.status),
-                _md(_check_summary(row.verdict, "association_dhcp", "disconnects")),
-                _md(_check_summary(row.verdict, "dut_gateway")),
-                _md(_check_summary(row.verdict, "wan")),
-                _md(_check_summary(row.verdict, "dns")),
-                _md(_check_summary(row.verdict, "http")),
-                _md(_check_summary(row.verdict, "business_downloads")),
+                _md(_association_summary(row.verdict)),
+                _md(_probe_summary(row.verdict, "dut_gateway")),
+                _md(_probe_summary(row.verdict, "wan")),
+                _md(_availability_summary(row.verdict, "dns")),
+                _md(_availability_summary(row.verdict, "http")),
+                _md(_business_summary(row.verdict)),
                 coverage_text,
                 _md(_client_reason_text(row.verdict)),
             ]
@@ -929,8 +945,8 @@ def _render_verdict_report(
     )
     lines.append("")
     for row in client_rows:
-        association_text = _check_summary(row.verdict, "association_dhcp", "disconnects")
-        http_text = _check_summary(row.verdict, "http")
+        association_text = _association_summary(row.verdict)
+        http_text = _availability_summary(row.verdict, "http")
         rx_text = _bytes(row.stats.rx_delta) if row.stats.has_counter_pair else "—"
         observed_rate_text = (
             "—"
@@ -945,11 +961,11 @@ def _render_verdict_report(
                 f"- 客户端结论 | {_verdict_label(row.verdict.status)}",
                 f"  - 挂载ID | {_md(row.evidence.mount_id)}",
                 f"  - 关联/DHCP | {_md(association_text)}",
-                f"  - DUT | {_md(_check_summary(row.verdict, 'dut_gateway'))}",
-                f"  - WAN | {_md(_check_summary(row.verdict, 'wan'))}",
-                f"  - DNS | {_md(_check_summary(row.verdict, 'dns'))}",
+                f"  - DUT | {_md(_probe_summary(row.verdict, 'dut_gateway'))}",
+                f"  - WAN | {_md(_probe_summary(row.verdict, 'wan'))}",
+                f"  - DNS | {_md(_availability_summary(row.verdict, 'dns'))}",
                 f"  - HTTP | {_md(http_text)}",
-                f"  - 下载 | {_md(_check_summary(row.verdict, 'business_downloads'))}",
+                f"  - 下载 | {_md(_business_summary(row.verdict))}",
                 (
                     f"  - 关键指标 | {_md(_probe_metric_text('DUT', row.stats.stats.dut))}；"
                     f"{_md(_probe_metric_text('WAN', row.stats.stats.wan))}；"
@@ -1061,6 +1077,8 @@ def _render_verdict_report(
             else:
                 status += "（截止后才观测到结果）"
             status += "；RX 截止后观测未纳入"
+        elif attempt["late_confirmation"] and finished_at is not None:
+            status += f"（截止后确认：{_iso(finished_at)}）"
         elif not attempt["confirmed"]:
             status += "（未确认结果）"
         elif finished_at is not None:
@@ -1301,6 +1319,7 @@ def _build_report(
                 confirmed=bool(attempt["confirmed"]),
                 clipped=bool(attempt["clipped"]),
                 late_observation=bool(attempt["late_observation"]),
+                late_confirmation=bool(attempt["late_confirmation"]),
             )
         )
     clients_by_device: dict[str, list[DutClientResult]] = {device_id: [] for device_id in ids}

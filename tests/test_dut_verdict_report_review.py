@@ -190,3 +190,54 @@ def test_on_time_observation_with_late_confirmation_has_distinct_explanation(tmp
     )
     assert result.verdict == "inconclusive"
     assert "截止后确认" in text
+
+
+def test_excluded_mount_preserves_historical_failure_metrics(tmp_path):
+    store = MonitorStore(tmp_path / "monitor.sqlite")
+    try:
+        old = _mount(store, started=50.0, ended=81.0)
+        _samples(store, old, start=50.0, bad=True)
+        latest = _mount(store, started=100.0, ended=131.0)
+        _samples(store, latest, start=100.0)
+        result = write_monitor_report(
+            store,
+            _request(start=0.0, end=200.0, range_mode="lifetime"),
+            tmp_path / "reports",
+            cancelled=lambda: False,
+        )
+        text = open(result.path, encoding="utf-8").read()
+        assert result.verdict == "pass"
+        assert old in text and "不参与判定" in text
+        assert "未关联 7" in text
+        assert "DUT 成功 0 / 有效 7" in text
+        assert "平均丢包率 100%" in text
+    finally:
+        store.close()
+
+
+def test_unknown_mount_sources_are_markdown_escaped(tmp_path):
+    store = MonitorStore(tmp_path / "monitor.sqlite")
+    try:
+        mount_id = _mount(store, started=50.0, ended=81.0)
+        _samples(store, mount_id, start=50.0)
+        conn = sqlite3.connect(store.path)
+        try:
+            conn.execute(
+                "UPDATE client_mounts SET end_source = ? WHERE mount_id = ?",
+                ("[provenance](https://evil.example) **bold**", mount_id),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        result = write_monitor_report(
+            store,
+            _request(start=0.0, end=100.0, accepted_at=2000.0),
+            tmp_path / "reports",
+            cancelled=lambda: False,
+        )
+        text = open(result.path, encoding="utf-8").read()
+        assert "](https://evil.example)" not in text
+        assert "**bold**" not in text
+        assert r"\[provenance\]" in text
+    finally:
+        store.close()

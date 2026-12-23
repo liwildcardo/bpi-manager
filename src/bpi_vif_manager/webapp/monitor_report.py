@@ -218,7 +218,7 @@ def _mount_boundary(mount: dict, window_end: float) -> tuple[str, str, str]:
         return "—（截止后确认）", "—", "截止时尚未确认结束"
     return (
         _iso(ended_at),
-        _source_label(mount.get("end_source")),
+        _md(_source_label(mount.get("end_source"))),
         "已结束（观察边界）",
     )
 
@@ -1033,25 +1033,82 @@ def _render_verdict_report(
     )
     lines.extend(["", "### 未纳入判定的挂载", ""])
     historical_mount_rows = []
+    historical_business: dict[str, list[BusinessEvidence]] = {}
+    for attempt in attempts:
+        row = attempt["row"]
+        mount_id = str(row.get("mount_id") or "")
+        if not mount_id:
+            continue
+        historical_business.setdefault(mount_id, []).append(
+            BusinessEvidence(
+                attempt_id=str(row["attempt_id"]),
+                status=str(row["status"]),
+                exit_code=_int_or_none(row.get("exit_code")),
+                observed_at=float(row["observed_at"]),
+                finished_at=_float_or_none(row.get("finished_at")),
+                rx_bytes_delta=_int_or_none(attempt.get("rx_value")),
+                confirmed=bool(attempt["confirmed"]),
+                clipped=bool(attempt["clipped"]),
+                late_observation=bool(attempt["late_observation"]),
+                late_confirmation=bool(attempt["late_confirmation"]),
+            )
+        )
     for mount, stats in historical_mounts:
         device_name = request.device_names.get(str(mount["device_id"]), str(mount["device_id"]))
         observation = (
             f"{_iso(float(mount['started_at']))} 至 {_iso(_float_or_none(mount.get('ended_at')))}"
         )
+        mount_id = str(mount["mount_id"])
+        evidence = build_client_evidence(
+            mount,
+            stats,
+            historical_business.get(mount_id, ()),
+            request,
+            stats.observable_start,
+            stats.observable_end,
+        )
+        verdict = evaluate_client(evidence)
+        association = (
+            f"在线 {stats.stats.online_with_ip}/{stats.raw_count}；"
+            f"未关联 {stats.stats.states['disconnect']}；断开次数 {stats.disconnects}"
+        )
+        dns_http = (
+            f"DNS 成功 {stats.stats.dns_ok}/{stats.stats.dns_valid}；"
+            f"HTTP 可达 {stats.stats.http_reachable}/{stats.stats.http_valid}"
+        )
+        historical_conclusion = f"不参与判定；历史{_verdict_label(verdict.status)}"
+        if verdict.reasons:
+            historical_conclusion += "；" + _client_reason_text(verdict)
         historical_mount_rows.append(
             [
-                _md(mount["mount_id"]),
+                _md(mount_id),
                 _md(device_name),
                 f"{_md(mount['client_type'])} #{mount['index']} {_md(mount['mac'])}",
                 observation,
                 _md(_source_label(mount.get("start_source"))),
                 str(stats.raw_count),
-                "不参与判定",
+                _md(association),
+                _md(_probe_metric_text("DUT", stats.stats.dut)),
+                _md(_probe_metric_text("WAN", stats.stats.wan)),
+                _md(dns_http),
+                _md(historical_conclusion),
             ]
         )
     lines.extend(
         _table(
-            ["挂载ID", "设备", "客户端", "观察时段", "开始来源", "样本数", "说明"],
+            [
+                "挂载ID",
+                "设备",
+                "客户端",
+                "观察时段",
+                "开始来源",
+                "样本数",
+                "关联/DHCP",
+                "DUT",
+                "WAN",
+                "DNS/HTTP",
+                "历史结论",
+            ],
             historical_mount_rows,
         )
     )
@@ -1108,8 +1165,8 @@ def _render_verdict_report(
         lines.append(
             f"- {_md(row.evidence.label)}（挂载 {_md(row.evidence.mount_id)}）："
             f"{_iso(row.evidence.observable_start)} 至 {ended_text}（{end_status}）；"
-            f"{ssid_or_vlan}；开始来源 {_source_label(row.mount.get('start_source'))}；"
-            f"结束来源 {_source_label(row.mount.get('end_source'))}；主要 IP {_md(major_ip)}；"
+            f"{ssid_or_vlan}；开始来源 {_md(_source_label(row.mount.get('start_source')))}；"
+            f"结束来源 {_md(_source_label(row.mount.get('end_source')))}；主要 IP {_md(major_ip)}；"
             f"样本 {row.evidence.sample_count}；采样空档 {row.stats.sample_gaps}；"
             f"计数器空档 {row.stats.counter_gaps}"
         )

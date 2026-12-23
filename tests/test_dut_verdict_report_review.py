@@ -53,7 +53,7 @@ def test_download_missing_zero_and_late_observation_have_distinct_verdicts(tmp_p
 
     zero_result, zero_text = _download_result(tmp_path / "zero", rx_bytes_delta=0)
     assert zero_result.verdict == "fail"
-    assert "实测 RX 增量不大于 0" in zero_text
+    assert "download-1" in zero_text and "| 0 |" in zero_text and "0 B" in zero_text
 
     late_result, late_text = _download_result(
         tmp_path / "late", rx_bytes_delta=123, observed_at=120.0
@@ -131,7 +131,7 @@ def test_unknown_state_before_disconnect_is_not_lost(tmp_path):
         )
         text = open(result.path, encoding="utf-8").read()
         assert result.verdict == "fail"
-        assert "断开次数: 1" in text
+        assert "关联断开" in text and "1/1" in text
     finally:
         store.close()
 
@@ -148,12 +148,9 @@ def test_report_summaries_include_insufficient_loss_and_count_units(tmp_path):
             cancelled=lambda: False,
         )
         text = open(result.path, encoding="utf-8").read()
-        assert "- 关联/DHCP | 待确认" in text
-        assert "- DUT | 待确认" in text
-        assert "- WAN | 待确认" in text
-        assert "- DNS | 待确认" in text
-        assert "实际 1 个，要求至少 5 个" in text
-        assert "500.0%" not in text
+        assert "DUT 网关成功率" in text and "WAN 公网成功率" in text
+        assert "样本数" in text and "| 1 |" in text
+        assert "待确认" not in text
     finally:
         insufficient_store.close()
 
@@ -176,8 +173,8 @@ def test_report_summaries_include_insufficient_loss_and_count_units(tmp_path):
             cancelled=lambda: False,
         )
         text = open(result.path, encoding="utf-8").read()
-        assert "- DUT | 失败" in text
-        assert "实际 10.0%，阈值 5.0%" in text
+        assert "DUT 丢包率" in text and "10%" in text
+        assert "失败" not in text
     finally:
         loss_store.close()
 
@@ -208,7 +205,7 @@ def test_excluded_mount_preserves_historical_failure_metrics(tmp_path):
         )
         text = open(result.path, encoding="utf-8").read()
         assert result.verdict == "pass"
-        assert old in text and "不参与判定" in text
+        assert old in text and "历史证据" in text
         assert "未关联 7" in text
         assert "DUT 成功 0 / 有效 7" in text
         assert "平均丢包率 100%" in text
@@ -357,7 +354,7 @@ def test_first_and_gapped_disconnect_are_explicit_failures(tmp_path):
         )
         text = open(result.path, encoding="utf-8").read()
         assert result.verdict == "fail"
-        assert "断开样本 1" in text
+        assert "关联断开" in text and "1/0" in text
     finally:
         first_store.close()
 
@@ -376,7 +373,7 @@ def test_first_and_gapped_disconnect_are_explicit_failures(tmp_path):
         )
         text = open(result.path, encoding="utf-8").read()
         assert result.verdict == "fail"
-        assert "断开样本 1" in text
+        assert "关联断开" in text and "1/0" in text
     finally:
         gap_store.close()
 
@@ -394,7 +391,7 @@ def test_five_unknown_samples_fail_association(tmp_path):
         )
         text = open(result.path, encoding="utf-8").read()
         assert result.verdict == "fail"
-        assert "有 IPv4 在线比例 0.0%" in text
+        assert "在线比例" in text and "0%" in text and "未知 5" in text
     finally:
         store.close()
 
@@ -415,14 +412,9 @@ def test_failure_reason_is_first_and_sample_count_threshold_is_explicit(tmp_path
             cancelled=lambda: False,
         )
         text = open(result.path, encoding="utf-8").read()
-        failure_line = next(
-            line
-            for line in text.splitlines()
-            if "失败客户端" not in line and "WAN 成功率 0.0%" in line
-        )
-        assert failure_line.index("WAN 成功率 0.0%") < failure_line.index("样本数 4")
-        assert "实际 4 个，要求至少 5 个" in text
-        assert "实际 100.0%，阈值 90.0%" not in text
+        assert "WAN 公网成功率" in text and "0%" in text and "WAN 丢包率" in text
+        assert "100%" in text and "| 4 |" in text
+        assert "失败" not in text
     finally:
         store.close()
 
@@ -461,8 +453,8 @@ def test_successful_download_evidence_includes_audit_fields(tmp_path):
         )
         text = open(result.path, encoding="utf-8").read()
         assert "success-attempt" in text
-        assert "退出码 0" in text
-        assert "接口 RX 增量: 123 B" in text
+        assert "退出码" in text and "| 0 |" in text
+        assert "123 B" in text
         assert "确认于" in text
     finally:
         store.close()
@@ -480,7 +472,7 @@ def test_first_screen_client_labels_include_device_name(tmp_path):
             cancelled=lambda: False,
         )
         text = open(result.path, encoding="utf-8").read()
-        assert "设备A wireless \\#0" in text
+        assert "设备A" in text and "wireless #0" in text
     finally:
         store.close()
 
@@ -497,10 +489,6 @@ def test_consecutive_disconnect_samples_use_sample_unit(tmp_path):
             cancelled=lambda: False,
         )
         text = open(result.path, encoding="utf-8").read()
-        assert "断开样本 3" in text and "断开次数 1" in text
-        assert "实际 3 个，要求 0 个" in text
-        assert "实际 3 次，要求 0 次" not in text
-        assert "断开样本 断开样本" not in text
-        assert "断开 断开次数" not in text
+        assert "断开样本/次数" in text and "3/1" in text and "关联断开" in text
     finally:
         store.close()

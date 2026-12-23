@@ -1335,6 +1335,7 @@ def test_monitor_report_uses_accepted_scope_and_range(api, monkeypatch):
         "failed_clients",
         "inconclusive_clients",
         "dut_verdicts",
+        "html_path",
     }
     assert result["mounts"] == 1 and result["raw_samples"] == 1
     assert result["report_from"] == start and result["report_to"] == end
@@ -1532,7 +1533,7 @@ def test_monitor_report_freezes_probe_targets_and_range_mode(api, monkeypatch):
     assert request.range_mode == "custom"
 
 
-def test_monitor_report_job_returns_dut_verdict_summary(api):
+def test_monitor_report_job_returns_html_path_and_data_summary(api):
     assert api.client.post("/api/fleet/scope", json={"ids": [api.device_a]}).json()["ok"]
     body = api.client.post("/api/fleet/monitor-report", json={"client_type": "all"}).json()
     assert body["ok"] is True, body
@@ -1554,4 +1555,6 @@ def test_monitor_report_job_returns_dut_verdict_summary(api):
         }
     ]
     text = Path(result["path"]).read_text(encoding="utf-8")
-    assert "判定范围：每个客户端的最新 created 挂载" in text
+    assert result["html_path"].endswith(".html")
+    assert text.startswith("# 监控报告")
+    assert "失败" not in text and "通过" not in text and "待确认" not in text

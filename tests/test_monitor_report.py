@@ -104,8 +104,12 @@ def test_report_splits_mounts_and_labels_legacy_samples(tmp_path):
         assert "历史 1，未归属 2" in text
         assert "历史原始样本观察时段" in text
         assert "未归属原始样本观察时段" in text
-        assert "样本 1" in _mount_section(text, first)
-        assert "样本 1" in _mount_section(text, second)
+        assert f"| {first} |" in _mount_section(text, first) and "| 1 |" in _mount_section(
+            text, first
+        )
+        assert f"| {second} |" in _mount_section(text, second) and "| 1 |" in _mount_section(
+            text, second
+        )
     finally:
         store.close()
 
@@ -195,12 +199,11 @@ def test_report_preserves_missing_zero_and_counter_reset(tmp_path):
             cancelled=lambda: False,
         )
         text = open(result.path, encoding="utf-8").read()
-        assert "DUT 成功 3 / 有效 4；平均丢包率 37.5%；成功 RTT 20 ms" in text
-        assert "WAN 成功 1 / 有效 4；平均丢包率 75%；成功 RTT 20 ms" in text
-        assert "HTTP 可达 1 / 有效 3" in text
-        assert "在线 3；已关联无地址 0；未关联 2；未知 0" in text
-        assert "断开次数: 1" in text
-        assert "已观测接口接收增量: 80 B" in text
+        assert "37.5%" in text and "20 ms" in text
+        assert "75%" in text and "HTTP 可达率" in text
+        assert "在线 3；无地址 0；未关联 2；未知 0" in text
+        assert "2/1" in text
+        assert "接口 RX 增量" in text and "80 B" in text
     finally:
         store.close()
 
@@ -369,7 +372,7 @@ def test_report_atomic_output_and_markdown_escaping(tmp_path, monkeypatch):
         assert "<script>" not in text and "<b>" not in text
         assert "LOG_BODY_SECRET" not in text and "QUERY_SECRET" not in text
         assert "https://user:password" not in text
-        assert "已观测接口接收增量: —" in text
+        assert "接口 RX 增量" in text and "| — |" in text
 
         monkeypatch.setattr(monitor_report, "_open_text", lambda path: _FailingWriter(path))
         with pytest.raises(OSError, match="disk full"):

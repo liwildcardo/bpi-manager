@@ -141,7 +141,7 @@ def test_wired_sampler_keeps_confirmed_mount_in_markdown(monkeypatch, tmp_path):
         )
         text = open(result.path, encoding="utf-8").read()
         assert result.raw_samples == 1 and "历史 0，未归属 0" in text
-        assert "样本 1" in _mount_section(text, mount_id)
+        assert "样本数" in text and "| 1 |" in _mount_section(text, mount_id)
     finally:
         store.close()
 
@@ -479,7 +479,7 @@ def test_business_window_cutoff_and_rx_visibility(tmp_path):
         clipped_line = next(line for line in text.splitlines() if "clipped-queued" in line)
         assert "窗口裁切" in clipped_line
         assert "boundary-finished" not in text
-        assert "已观测接口接收增量: —" in text
+        assert "接口 RX 增量" in text
     finally:
         store.close()
 

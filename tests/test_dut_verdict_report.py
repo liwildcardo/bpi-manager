@@ -225,7 +225,7 @@ def test_same_mac_generations_are_separate_client_runs(tmp_path):
         store.close()
 
 
-def test_verdict_report_starts_with_dut_and_client_conclusions(tmp_path):
+def test_data_report_starts_with_scope_metrics_and_clients(tmp_path):
     store = MonitorStore(tmp_path / "monitor.sqlite")
     try:
         mount_id = _mount(store, started=1000.0, ended=1031.0)
@@ -237,9 +237,9 @@ def test_verdict_report_starts_with_dut_and_client_conclusions(tmp_path):
             cancelled=lambda: False,
         )
         text = open(result.path, encoding="utf-8").read()
-        assert text.startswith("# DUT 测试报告")
-        assert "## 测试结论" in text and "设备A" in text and "通过" in text
-        assert "## 客户端结果" in text
+        assert text.startswith("# 监控报告")
+        assert "## 关键指标" in text and "设备A" in text and "成功率" in text
+        assert "## 客户端指标" in text
     finally:
         store.close()
 
@@ -262,7 +262,7 @@ def test_report_has_no_raw_sample_or_minute_bucket_sections(tmp_path):
         store.close()
 
 
-def test_failure_reasons_show_actual_values_and_thresholds(tmp_path):
+def test_probe_metrics_show_actual_values_without_verdicts(tmp_path):
     store = MonitorStore(tmp_path / "monitor.sqlite")
     try:
         mount_id = _mount(store, started=1000.0, ended=1031.0)
@@ -274,14 +274,14 @@ def test_failure_reasons_show_actual_values_and_thresholds(tmp_path):
             cancelled=lambda: False,
         )
         text = open(result.path, encoding="utf-8").read()
-        assert result.verdict == "fail"
-        assert "## 异常与待确认详情" in text
-        assert "WAN" in text and "0.0%" in text and "95.0%" in text
+        assert "WAN 公网成功率" in text and "0%" in text
+        assert "WAN 丢包率" in text and "100%" in text
+        assert "失败" not in text and "通过" not in text and "待确认" not in text
     finally:
         store.close()
 
 
-def test_legacy_data_cannot_create_pass_and_does_not_expand_report(tmp_path):
+def test_legacy_data_is_evidence_only_and_does_not_expand_report(tmp_path):
     store = MonitorStore(tmp_path / "monitor.sqlite")
     try:
         _samples(store, None, start=800.0, count=1000, legacy=True, step=0.1)
@@ -293,14 +293,15 @@ def test_legacy_data_cannot_create_pass_and_does_not_expand_report(tmp_path):
         )
         text = open(result.path, encoding="utf-8").read()
         assert result.raw_samples == 1000
-        assert result.verdict != "pass"
+        assert result.verdict == "inconclusive"
         assert len(text.splitlines()) < 100
-        assert text.startswith("# DUT 测试报告")
+        assert text.startswith("# 监控报告")
+        assert "历史证据" in text
     finally:
         store.close()
 
 
-def test_open_mount_at_cutoff_is_a_note_not_automatic_inconclusive(tmp_path):
+def test_open_mount_at_cutoff_keeps_observation_note(tmp_path):
     store = MonitorStore(tmp_path / "monitor.sqlite")
     try:
         mount_id = _mount(store, started=1000.0, ended=None)
@@ -313,7 +314,7 @@ def test_open_mount_at_cutoff_is_a_note_not_automatic_inconclusive(tmp_path):
         )
         text = open(result.path, encoding="utf-8").read()
         assert "尚未确认结束" in text
-        assert "客户端结论 | 通过" in text
+        assert "客户端结论" not in text
     finally:
         store.close()
 
@@ -335,7 +336,7 @@ def test_lifetime_and_custom_reports_have_correct_scope_and_no_raw_dump(tmp_path
         lifetime_text = open(lifetime.path, encoding="utf-8").read()
         assert lifetime.verdict == "pass"
         assert latest in lifetime_text
-        assert old in lifetime_text and "不参与判定" in lifetime_text
+        assert old in lifetime_text and "历史证据" in lifetime_text
         assert "原始采样明细" not in lifetime_text and "#### 时间分段" not in lifetime_text
 
         custom = write_monitor_report(
@@ -352,7 +353,7 @@ def test_lifetime_and_custom_reports_have_correct_scope_and_no_raw_dump(tmp_path
         store.close()
 
 
-def test_failure_and_inconclusive_clients_appear_in_correct_sections(tmp_path):
+def test_multiple_clients_are_listed_without_verdict_sections(tmp_path):
     store = MonitorStore(tmp_path / "monitor.sqlite")
     try:
         failed = _mount(store, started=1000.0, ended=1031.0, index=0, mac=MAC)
@@ -367,16 +368,14 @@ def test_failure_and_inconclusive_clients_appear_in_correct_sections(tmp_path):
             cancelled=lambda: False,
         )
         text = open(result.path, encoding="utf-8").read()
-        failure_section = text.split("### 失败客户端", 1)[1].split("### 待确认客户端", 1)[0]
-        inconclusive_section = text.split("### 待确认客户端", 1)[1].split("## 客户端结果", 1)[0]
-        assert failed in failure_section and failed not in inconclusive_section
-        assert inconclusive in inconclusive_section and inconclusive not in failure_section
+        assert failed in text and inconclusive in text
         assert result.failed_clients == 1 and result.inconclusive_clients == 1
+        assert "失败客户端" not in text and "待确认客户端" not in text
     finally:
         store.close()
 
 
-def test_dut_without_clients_explains_inconclusive_reason(tmp_path):
+def test_dut_without_clients_shows_no_sample_metrics(tmp_path):
     store = MonitorStore(tmp_path / "monitor.sqlite")
     try:
         result = write_monitor_report(
@@ -386,8 +385,7 @@ def test_dut_without_clients_explains_inconclusive_reason(tmp_path):
             cancelled=lambda: False,
         )
         text = open(result.path, encoding="utf-8").read()
-        assert "### DUT 待确认原因" in text
-        assert "设备A：没有纳入判定的客户端" in text
-        assert "设备B：没有纳入判定的客户端" in text
+        assert "暂无可用监控数据" in text
+        assert "失败" not in text and "通过" not in text and "待确认" not in text
     finally:
         store.close()

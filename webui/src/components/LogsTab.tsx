@@ -1,16 +1,16 @@
 /**
- * Monitoring Report page (internal `logs` key) — scope-aware Markdown reports.
+ * Monitoring Report page (internal `logs` key) — scope-aware HTML and Markdown reports.
  *
  * The backend snapshots scope, display names and the effective range when it
  * accepts the request. The last successful report stays visible when a later
  * attempt fails, and the live diagnostic tape remains in FleetLogPanel.
  */
 
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Button, Input, Radio } from 'antd';
-import { CheckOutlined, CopyOutlined } from '@ant-design/icons';
 import {
   apiMonitorReport,
+  apiOpenMonitorReport,
   type JobInfo,
   type MonitorReportClientType,
   type MonitorReportPayload,
@@ -29,12 +29,12 @@ import { useI18n } from '../i18n';
 import type { PageKey } from './NavRail';
 import DeviceTag from './DeviceTag';
 import Panel from './Panel';
+import { ReportResultCard } from './ReportResultCard';
 
 export interface LogsTabProps {
   onNavigate: (page: PageKey) => void;
 }
 
-type CopyStatus = 'idle' | 'copied' | 'failed';
 type RangeMode = 'lifetime' | 'custom';
 
 interface ReportOutcome {
@@ -71,53 +71,6 @@ async function copyToClipboard(text: string): Promise<boolean> {
   }
 }
 
-/** Copy-to-clipboard button with inline feedback. */
-function CopyButton({ text, copyKey }: { text: string; copyKey: string }): JSX.Element {
-  const { t } = useI18n();
-  const [status, setStatus] = useState<CopyStatus>('idle');
-  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-
-  useEffect(
-    () => () => {
-      if (timerRef.current !== null) clearTimeout(timerRef.current);
-    },
-    []
-  );
-
-  const onCopy = async () => {
-    const ok = await copyToClipboard(text);
-    setStatus(ok ? 'copied' : 'failed');
-    if (timerRef.current !== null) clearTimeout(timerRef.current);
-    timerRef.current = setTimeout(() => {
-      timerRef.current = null;
-      setStatus('idle');
-    }, 2000);
-  };
-
-  const label =
-    status === 'copied' ? t('logs_copied') : status === 'failed' ? t('logs_copy_failed') : t('logs_copy');
-  const className =
-    status === 'copied'
-      ? 'logs__copy logs__copy--ok'
-      : status === 'failed'
-        ? 'logs__copy logs__copy--bad'
-        : 'logs__copy';
-
-  return (
-    <Button
-      size="small"
-      className={className}
-      icon={status === 'copied' ? <CheckOutlined /> : <CopyOutlined />}
-      onClick={() => void onCopy()}
-      data-log-copy={copyKey}
-      data-copied={status === 'copied' ? '1' : '0'}
-      aria-live="polite"
-    >
-      {label}
-    </Button>
-  );
-}
-
 export default function LogsTab({ onNavigate }: LogsTabProps): JSX.Element {
   const { t } = useI18n();
   const { fleet, scoped, toggle, loading, error: loadError, refresh } = useFleet();
@@ -152,6 +105,17 @@ export default function LogsTab({ onNavigate }: LogsTabProps): JSX.Element {
       : value === 'wired'
         ? t('logs_client_wired')
         : t('logs_client_wireless');
+  const openHtml = async () => {
+    if (!outcome) return;
+    try {
+      await apiOpenMonitorReport(outcome.result.html_path);
+    } catch (e: unknown) {
+      setError(t('logs_open_failed', { error: runErrorText(e) }));
+    }
+  };
+  const copyPath = async (path: string) => {
+    if (!(await copyToClipboard(path))) setError(t('logs_copy_failed'));
+  };
 
   const applyPreset = (minutes: number) => {
     setRange(initialCustomRange(Date.now(), minutes));
@@ -382,67 +346,27 @@ export default function LogsTab({ onNavigate }: LogsTabProps): JSX.Element {
           }
         >
           {outcome ? (
-            <div
-              className="logs__result"
-              data-logs-result="1"
-              data-logs-result-kind={outcome.payload.from === undefined ? 'lifetime' : 'custom'}
-            >
-              <div className="logs__result-about" data-logs-result-meta="1">
-                {t('logs_result_meta', {
-                  mode: rangeModeLabel(outcome.payload.from === undefined ? 'lifetime' : 'custom'),
-                  clients: clientLabel(outcome.payload.client_type),
-                  devices: outcome.devices,
-                  range: `${formatDateTime(outcome.result.report_from)} – ${formatDateTime(
-                    outcome.result.report_to
-                  )}`,
-                })}
-              </div>
-              <div className="logs__stats">
-                <div className="logs__stat">
-                  <span className="logs__stat-label">{t('logs_result_mounts')}</span>
-                  <span className="logs__stat-value mono" data-logs-mounts={outcome.result.mounts}>
-                    {outcome.result.mounts}
-                  </span>
-                </div>
-                <div className="logs__stat">
-                  <span className="logs__stat-label">{t('logs_result_raw')}</span>
-                  <span
-                    className="logs__stat-value mono"
-                    data-logs-rows={outcome.result.raw_samples}
-                  >
-                    {outcome.result.raw_samples}
-                  </span>
-                </div>
-                <div className="logs__stat">
-                  <span className="logs__stat-label">{t('logs_result_rollups')}</span>
-                  <span
-                    className="logs__stat-value mono"
-                    data-logs-rollups={outcome.result.rollup_rows}
-                  >
-                    {outcome.result.rollup_rows}
-                  </span>
-                </div>
-                <div className="logs__stat">
-                  <span className="logs__stat-label">{t('logs_result_attempts')}</span>
-                  <span className="logs__stat-value mono" data-logs-attempts={outcome.result.attempts}>
-                    {outcome.result.attempts}
-                  </span>
-                </div>
-              </div>
+            <>
+              <ReportResultCard
+                result={outcome.result}
+                modeLabel={rangeModeLabel(outcome.payload.from === undefined ? 'lifetime' : 'custom')}
+                rangeKind={outcome.payload.from === undefined ? 'lifetime' : 'custom'}
+                clientLabel={clientLabel(outcome.payload.client_type)}
+                devices={outcome.devices}
+                rangeText={`${formatDateTime(outcome.result.report_from)} – ${formatDateTime(
+                  outcome.result.report_to
+                )}`}
+                onOpenHtml={() => void openHtml()}
+                onCopyHtml={() => void copyPath(outcome.result.html_path)}
+                onCopyMarkdown={() => void copyPath(outcome.result.path)}
+              />
               {!hasReportData(outcome.result) ? (
                 <p className="logs__note" data-logs-no-data="1">
                   {t('logs_result_no_data')}
                 </p>
               ) : null}
-              <div className="logs__file" data-logs-file="path">
-                <span className="logs__file-label">{t('logs_result_file')}</span>
-                <code className="logs__path mono" data-logs-path={outcome.result.path}>
-                  {outcome.result.path}
-                </code>
-                <CopyButton text={outcome.result.path} copyKey="path" />
-              </div>
               <p className="logs__note">{t('logs_result_saved_hint')}</p>
-            </div>
+            </>
           ) : (
             <p className="logs__result-empty" data-logs-result-empty="1">
               {t('logs_result_empty')}

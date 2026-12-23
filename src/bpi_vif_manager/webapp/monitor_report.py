@@ -1,4 +1,4 @@
-"""Read-only lifetime monitoring reports rendered as UTF-8 Markdown."""
+"""Read-only monitoring reports rendered as white-theme HTML and UTF-8 Markdown."""
 
 from __future__ import annotations
 
@@ -8,12 +8,13 @@ import re
 import sqlite3
 import tempfile
 from collections import Counter
-from collections.abc import Callable, Mapping
-from dataclasses import dataclass, field
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
+from html import escape, unescape
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any
+from typing import Any, Literal
 from uuid import uuid4
 
 from bpi_vif_manager.webapp.jobs import JobCancelledError
@@ -23,7 +24,20 @@ from bpi_vif_manager.webapp.monitor import (
     SAMPLE_COLUMNS,
     MonitorStore,
 )
-from bpi_vif_manager.webapp.report_model import normalize_mac, normalize_target_host
+from bpi_vif_manager.webapp.probes import ProbeTargets
+from bpi_vif_manager.webapp.report_charts import ChartEvent, TrendReportData, build_trend_report
+from bpi_vif_manager.webapp.report_html import render_html_report
+from bpi_vif_manager.webapp.report_model import normalize_mac
+from bpi_vif_manager.webapp.report_verdict import (
+    BusinessEvidence,
+    ClientEvidence,
+    ClientVerdict,
+    DutClientResult,
+    DutVerdict,
+    ProbeEvidence,
+    evaluate_client,
+    evaluate_dut,
+)
 
 _TERMINAL = frozenset({"success", "failed", "stopped"})
 _STATE_NAMES = {
@@ -44,6 +58,8 @@ class ReportRequest:
     end: float
     accepted_at: float
     expected_interval_s: float
+    range_mode: Literal["lifetime", "custom"] = "custom"
+    probe_targets: ProbeTargets = field(default_factory=ProbeTargets)
 
     def __post_init__(self) -> None:
         device_ids = tuple(dict.fromkeys(str(value) for value in self.device_ids))
@@ -59,6 +75,10 @@ class ReportRequest:
             raise ValueError("invalid report range")
         if interval <= 0:
             raise ValueError("expected_interval_s must be positive")
+        if self.range_mode not in ("lifetime", "custom"):
+            raise ValueError("invalid report range mode")
+        if not isinstance(self.probe_targets, ProbeTargets):
+            raise ValueError("invalid report probe targets")
         object.__setattr__(self, "device_ids", device_ids)
         object.__setattr__(self, "device_names", MappingProxyType(names))
         object.__setattr__(self, "client_type", client_type)
@@ -66,6 +86,7 @@ class ReportRequest:
         object.__setattr__(self, "end", end)
         object.__setattr__(self, "accepted_at", accepted_at)
         object.__setattr__(self, "expected_interval_s", interval)
+        object.__setattr__(self, "range_mode", self.range_mode)
 
 
 @dataclass(frozen=True, slots=True)
@@ -77,6 +98,40 @@ class ReportResult:
     attempts: int
     report_from: float
     report_to: float
+    verdict: Literal["pass", "fail", "inconclusive"] = "inconclusive"
+    passed_clients: int = 0
+    failed_clients: int = 0
+    inconclusive_clients: int = 0
+    dut_verdicts: tuple[dict[str, Any], ...] = ()
+    html_path: str = ""
+    readouts: tuple[dict[str, str], ...] = ()
+
+
+@dataclass(frozen=True)
+class ReportBuild:
+    markdown: str
+    html: str
+    trend_data: TrendReportData
+    readouts: tuple[dict[str, str], ...]
+    dut_verdicts: tuple[DutVerdict, ...]
+    mounts: int
+    raw_samples: int
+    rollup_rows: int
+    attempts: int
+    report_from: float
+    report_to: float
+    verdict: Literal["pass", "fail", "inconclusive"]
+    passed_clients: int
+    failed_clients: int
+    inconclusive_clients: int
+
+
+@dataclass(frozen=True)
+class ClientReportRow:
+    mount: dict[str, Any]
+    stats: MountStats
+    evidence: ClientEvidence
+    verdict: ClientVerdict
 
 
 def _finite(value: Any, name: str) -> float:
@@ -126,6 +181,11 @@ def _iso(value: float | None) -> str:
 
 
 _EMAIL_PATTERN = re.compile(r"(\b[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}\b)")
+_VERDICT_WORDS = re.compile(r"失败|通过|待确认|PASS|FAIL")
+
+
+def _neutralize_text(value: Any) -> str:
+    return _VERDICT_WORDS.sub("", str(value if value is not None else "—"))
 
 
 def _md_plain(text: str) -> str:
@@ -143,11 +203,10 @@ def _md_plain(text: str) -> str:
 
 
 def _md(value: Any) -> str:
-    text = str(value if value is not None else "—")
+    text = _neutralize_text(value)
     parts = _EMAIL_PATTERN.split(text)
     return "".join(
-        "`" + part + "`" if _EMAIL_PATTERN.fullmatch(part) else _md_plain(part)
-        for part in parts
+        "`" + part + "`" if _EMAIL_PATTERN.fullmatch(part) else _md_plain(part) for part in parts
     )
 
 
@@ -172,7 +231,7 @@ def _mount_boundary(mount: dict, window_end: float) -> tuple[str, str, str]:
         return "—（截止后确认）", "—", "截止时尚未确认结束"
     return (
         _iso(ended_at),
-        _source_label(mount.get("end_source")),
+        _md(_source_label(mount.get("end_source"))),
         "已结束（观察边界）",
     )
 
@@ -248,6 +307,7 @@ class ProbeStats:
 @dataclass
 class SampleStats:
     samples: int = 0
+    online_with_ip: int = 0
     states: Counter[str] = field(default_factory=Counter)
     ips: Counter[str] = field(default_factory=Counter)
     dut: ProbeStats = field(default_factory=ProbeStats)
@@ -272,6 +332,8 @@ class SampleStats:
         ip = str(row.get("ip") or "").strip()
         if ip:
             self.ips[ip] += 1
+            if state == "online":
+                self.online_with_ip += 1
         self.dut.add(row.get("ping_dut_loss"), row.get("ping_dut_rtt"))
         self.wan.add(row.get("ping_wan_loss"), row.get("ping_wan_rtt"))
         dns_ok = row.get("dns_ok")
@@ -305,12 +367,7 @@ def _rates_are_valid(
     tx_bytes: int | None,
     interval: float,
 ) -> bool:
-    if (
-        previous_at is None
-        or previous_counter is None
-        or rx_bytes is None
-        or tx_bytes is None
-    ):
+    if previous_at is None or previous_counter is None or rx_bytes is None or tx_bytes is None:
         return False
     previous_at, previous_rx, previous_tx = previous_counter
     return (
@@ -334,12 +391,14 @@ class MountStats:
     last_state_at: float | None = None
     disconnects: int = 0
     counter_previous: dict[str, tuple[float, int, int]] = field(default_factory=dict)
+    rate_validity: dict[tuple[str, float], bool] = field(default_factory=dict)
     last_counter_iface: str | None = None
     rx_delta: int = 0
     tx_delta: int = 0
     has_counter_pair: bool = False
     counter_gaps: int = 0
     sample_gaps: int = 0
+    gap_intervals: list[tuple[float, float]] = field(default_factory=list)
 
     def add_sample(
         self, row: dict, observed_at: float, bucket_start: float, interval: float
@@ -348,6 +407,7 @@ class MountStats:
         previous_sample_at = self.last_sample
         if self.last_sample is not None and observed_at - self.last_sample > 2 * interval:
             self.sample_gaps += 1
+            self.gap_intervals.append((self.last_sample, observed_at))
         self.first_sample = (
             observed_at if self.first_sample is None else min(self.first_sample, observed_at)
         )
@@ -356,10 +416,7 @@ class MountStats:
         )
         state = str(row.get("state") or "").strip().lower()
         valid_state = state if state in _STATE_NAMES else None
-        if valid_state is None:
-            self.last_state = None
-            self.last_state_at = None
-        else:
+        if valid_state is not None:
             if (
                 self.last_state is not None
                 and self.last_state_at is not None
@@ -386,6 +443,7 @@ class MountStats:
         rates_valid = _rates_are_valid(
             previous_sample_at, previous_counter, observed_at, rx_bytes, tx_bytes, interval
         )
+        self.rate_validity[(str(row.get("iface") or ""), observed_at)] = rates_valid
         row_for_stats = dict(row)
         if not rates_valid:
             row_for_stats["rx_bps"] = None
@@ -466,6 +524,108 @@ class ObservationGroup:
         else:
             self.counter_previous.clear()
         self.markers[str(row.get("report_mount_id") or "无标记")] += 1
+
+
+def select_verdict_mounts(
+    mounts: Sequence[Mapping[str, Any]],
+    *,
+    range_mode: Literal["lifetime", "custom"],
+    start: float,
+    end: float,
+) -> list[dict[str, Any]]:
+    eligible: list[dict[str, Any]] = []
+    for mount in mounts:
+        if str(mount.get("start_source") or "") != "created":
+            continue
+        started_at = _float_or_none(mount.get("started_at"))
+        if started_at is None or not start <= started_at < end:
+            continue
+        eligible.append(dict(mount))
+    if range_mode == "custom":
+        selected = eligible
+    else:
+        latest: dict[tuple[str, str, int], dict[str, Any]] = {}
+        for mount in eligible:
+            key = (
+                str(mount.get("device_id") or ""),
+                str(mount.get("client_type") or ""),
+                _int_or_none(mount.get("index")) or 0,
+            )
+            current = latest.get(key)
+            candidate_order = (
+                float(mount["started_at"]),
+                str(mount.get("mount_id") or ""),
+            )
+            current_order = (
+                (
+                    float(current["started_at"]),
+                    str(current.get("mount_id") or ""),
+                )
+                if current is not None
+                else None
+            )
+            if current_order is None or candidate_order > current_order:
+                latest[key] = mount
+        selected = list(latest.values())
+    return sorted(
+        selected,
+        key=lambda mount: (
+            str(mount.get("device_id") or ""),
+            str(mount.get("client_type") or ""),
+            _int_or_none(mount.get("index")) or 0,
+            float(mount["started_at"]),
+            str(mount.get("mount_id") or ""),
+        ),
+    )
+
+
+def build_client_evidence(
+    mount: Mapping[str, Any],
+    stats: MountStats,
+    business: Sequence[BusinessEvidence],
+    request: ReportRequest,
+    observable_start: float,
+    observable_end: float,
+) -> ClientEvidence:
+    mount_id = str(mount["mount_id"])
+    device_id = str(mount["device_id"])
+    device_name = request.device_names.get(device_id, device_id)
+    label = f"{device_name} {mount['client_type']} #{mount['index']} {mount['mac']}"
+    states = stats.stats.states
+    return ClientEvidence(
+        mount_id=mount_id,
+        label=label,
+        device_id=device_id,
+        client_type=str(mount["client_type"]),
+        index=int(mount["index"]),
+        mac=str(mount["mac"]),
+        observable_start=observable_start,
+        observable_end=observable_end,
+        sample_count=stats.raw_count,
+        expected_interval_s=request.expected_interval_s,
+        online_samples=stats.stats.online_with_ip,
+        valid_state_samples=sum(states[state] for state in ("online", "offline", "disconnect")),
+        disconnect_count=stats.disconnects,
+        disconnect_samples=stats.stats.states["disconnect"],
+        dut=ProbeEvidence(
+            stats.stats.dut.success,
+            stats.stats.dut.valid,
+            stats.stats.dut.loss.average,
+        ),
+        wan=ProbeEvidence(
+            stats.stats.wan.success,
+            stats.stats.wan.valid,
+            stats.stats.wan.loss.average,
+        ),
+        wan_required=bool(request.probe_targets.wan),
+        dns_success=stats.stats.dns_ok,
+        dns_valid=stats.stats.dns_valid,
+        dns_required=bool(request.probe_targets.dns),
+        http_reachable=stats.stats.http_reachable,
+        http_valid=stats.stats.http_valid,
+        http_required=bool(request.probe_targets.http_url),
+        business_attempts=tuple(business),
+    )
 
 
 @dataclass
@@ -552,13 +712,16 @@ def _business_view(row: dict, window_start: float, window_end: float) -> dict | 
     record_end = finished_at if finished_at is not None else observed_at
     if record_end <= window_start or queued_at >= window_end:
         return None
-    clipped = (
-        queued_at < window_start
-        or (finished_at is not None and finished_at > window_end)
-        or (finished_at is None and observed_at > window_end)
-    )
+    late_observation = observed_at > window_end
+    late_confirmation = finished_at is not None and finished_at > window_end
+    clipped = queued_at < window_start or late_confirmation or late_observation
     status = str(row["status"])
-    confirmed = status in _TERMINAL and finished_at is not None and finished_at <= window_end
+    confirmed = (
+        status in _TERMINAL
+        and finished_at is not None
+        and finished_at <= window_end
+        and not late_observation
+    )
     if confirmed:
         visible_status = {"success": "成功", "failed": "失败", "stopped": "已停止"}[status]
         exit_code = _int_or_none(row["exit_code"])
@@ -576,6 +739,8 @@ def _business_view(row: dict, window_start: float, window_end: float) -> dict | 
         "row": row,
         "clipped": clipped,
         "confirmed": confirmed,
+        "late_observation": late_observation,
+        "late_confirmation": late_confirmation,
         "status": visible_status,
         "exit_code": exit_code,
         "observed_at": visible_observed,
@@ -586,11 +751,611 @@ def _business_view(row: dict, window_start: float, window_end: float) -> dict | 
     }
 
 
+def _verdict_label(status: str) -> str:
+    return {"pass": "通过", "fail": "失败", "inconclusive": "待确认"}[status]
+
+
+def _format_reason(reason) -> str:
+    actual = reason.actual
+    threshold = reason.threshold
+    if actual is None or threshold is None:
+        return reason.message
+    labels = {
+        "association_dhcp": "关联/DHCP ",
+        "dut_gateway": "DUT ",
+        "dut_gateway_loss": "DUT ",
+        "wan": "WAN ",
+        "wan_loss": "WAN ",
+        "dns": "DNS ",
+        "http": "HTTP ",
+    }
+    message = labels.get(reason.code, "") + reason.message
+    if reason.value_kind == "ratio":
+        actual_text = f"{float(actual):.1%}"
+        threshold_text = f"{float(threshold):.1%}"
+        return f"{message}；实际 {actual_text}，阈值 {threshold_text}"
+    actual_text = f"{_number(actual)} {reason.unit}"
+    threshold_text = f"{_number(threshold)} {reason.unit}"
+    requirement = "要求" if float(threshold) == 0 else "要求至少"
+    return f"{message}；实际 {actual_text}，{requirement} {threshold_text}"
+
+
+def _check_summary(verdict: ClientVerdict, *names: str) -> str:
+    checks = [check for check in verdict.checks if check.name in names]
+    if not checks or all(check.status == "not_applicable" for check in checks):
+        return "不适用"
+    if any(check.status == "fail" for check in checks):
+        status = "fail"
+    elif any(check.status == "inconclusive" for check in checks):
+        status = "inconclusive"
+    else:
+        status = "pass"
+    message = "；".join(check.message for check in checks if check.message)
+    return f"{_verdict_label(status)}：{message}"
+
+
+def _association_summary(verdict: ClientVerdict) -> str:
+    return _check_summary(
+        verdict,
+        "association_dhcp_samples",
+        "association_dhcp",
+        "disconnect_samples",
+        "disconnects",
+    )
+
+
+def _probe_summary(verdict: ClientVerdict, name: str) -> str:
+    return _check_summary(verdict, name, f"{name}_samples", f"{name}_loss")
+
+
+def _availability_summary(verdict: ClientVerdict, name: str) -> str:
+    return _check_summary(verdict, name, f"{name}_samples")
+
+
+def _business_summary(verdict: ClientVerdict) -> str:
+    return _check_summary(
+        verdict,
+        "business_downloads",
+        "business_missing",
+        "business_late",
+        "business_late_confirmation",
+        "business_clipped",
+        "business_unconfirmed",
+    )
+
+
+def _probe_metric_text(name: str, probe: ProbeStats) -> str:
+    return (
+        f"{name} 成功 {probe.success} / 有效 {probe.valid}；"
+        f"平均丢包率 {_percent(probe.loss.average)}；"
+        f"成功 RTT {_value_unit(probe.success_rtt.average, 'ms')}"
+    )
+
+
+def _client_reason_text(verdict: ClientVerdict) -> str:
+    return "；".join(_format_reason(reason) for reason in verdict.reasons) or "—"
+
+
+def _client_failure_line(row: ClientReportRow) -> str:
+    label = _md(row.evidence.label)
+    mount_id = _md(row.evidence.mount_id)
+    reason = _md(_client_reason_text(row.verdict))
+    return f"- {label}（挂载 {mount_id}）：首要原因：{reason}"
+
+
+def _scope_names(request: ReportRequest, ids: Sequence[str]) -> str:
+    return (
+        ", ".join(_md(request.device_names.get(device_id, device_id)) for device_id in ids) or "—"
+    )
+
+
+def _groups_time_span(groups: Mapping) -> str:
+    starts = []
+    ends = []
+    for group in groups.values():
+        start = getattr(group, "first_observed", getattr(group, "first_minute", None))
+        end = getattr(group, "last_observed", getattr(group, "last_minute", None))
+        if start is not None:
+            starts.append(float(start))
+        if end is not None:
+            ends.append(float(end))
+    if not starts or not ends:
+        return "—"
+    return f"{_iso(min(starts))} 至 {_iso(max(ends))}"
+
+
+def _neutral_status(status: str) -> str:
+    return {
+        "success": "已完成",
+        "failed": "已停止",
+        "stopped": "已停止",
+        "running": "运行中",
+        "queued": "排队中",
+        "成功": "已完成",
+        "失败": "已停止",
+        "已停止": "已停止",
+        "运行中": "运行中",
+        "排队中": "排队中",
+    }.get(status, status)
+
+
+def _html_escape(value: Any) -> str:
+    decoded = unescape(str(value if value is not None else "—"))
+    plain = re.sub(r"\\([\\`*_{}\[\]()#+\-.!|>])", r"\1", decoded)
+    return escape(_neutralize_text(plain), quote=True)
+
+
+def _html_table(headers: Sequence[str], rows: Sequence[Sequence[Any]]) -> str:
+    head = "".join(f"<th>{_html_escape(header)}</th>" for header in headers)
+    body = "".join(
+        "<tr>" + "".join(f"<td>{_html_escape(value)}</td>" for value in row) + "</tr>"
+        for row in rows
+    )
+    return f"<table><thead><tr>{head}</tr></thead><tbody>{body}</tbody></table>"
+
+
+def _percent_value(value: float | None) -> str:
+    return "—" if value is None else _number(value) + "%"
+
+
+def _average_value(metric) -> float | None:
+    return metric.average if metric is not None else None
+
+
+def _aggregate_readouts(rows: Sequence[ClientReportRow]) -> list[tuple[str, str]]:
+    sample_count = sum(row.evidence.sample_count for row in rows)
+    online_samples = sum(row.evidence.online_samples for row in rows)
+
+    def ratio(success: int, valid: int) -> float | None:
+        return success / valid * 100 if valid else None
+
+    def metric_value(stats, path: str):
+        value = stats
+        for part in path.split("."):
+            value = getattr(value, part)
+        return value
+
+    def weighted(metric: str) -> float | None:
+        total = sum(metric_value(row.stats.stats, metric).total for row in rows)
+        count = sum(metric_value(row.stats.stats, metric).count for row in rows)
+        return total / count if count else None
+
+    return [
+        ("关联/DHCP 在线比例", _percent_value(ratio(online_samples, sample_count))),
+        (
+            "DUT 网关成功率",
+            _percent_value(
+                ratio(
+                    sum(row.stats.stats.dut.success for row in rows),
+                    sum(row.stats.stats.dut.valid for row in rows),
+                )
+            ),
+        ),
+        (
+            "WAN 公网成功率",
+            _percent_value(
+                ratio(
+                    sum(row.stats.stats.wan.success for row in rows),
+                    sum(row.stats.stats.wan.valid for row in rows),
+                )
+            ),
+        ),
+        (
+            "DNS 成功率",
+            _percent_value(
+                ratio(
+                    sum(row.stats.stats.dns_ok for row in rows),
+                    sum(row.stats.stats.dns_valid for row in rows),
+                )
+            ),
+        ),
+        (
+            "HTTP 可达率",
+            _percent_value(
+                ratio(
+                    sum(row.stats.stats.http_reachable for row in rows),
+                    sum(row.stats.stats.http_valid for row in rows),
+                )
+            ),
+        ),
+        (
+            "DUT 平均 RTT",
+            _value_unit(weighted("dut.success_rtt"), "ms"),
+        ),
+        (
+            "WAN 平均 RTT",
+            _value_unit(weighted("wan.success_rtt"), "ms"),
+        ),
+        (
+            "DUT 平均丢包率",
+            _percent_value(
+                (weighted("dut.loss") or 0) * 100
+                if sum(row.stats.stats.dut.loss.count for row in rows)
+                else None
+            ),
+        ),
+        (
+            "WAN 平均丢包率",
+            _percent_value(
+                (weighted("wan.loss") or 0) * 100
+                if sum(row.stats.stats.wan.loss.count for row in rows)
+                else None
+            ),
+        ),
+        ("接收平均速率", _value_unit(weighted("rx_mbps"), "Mbps")),
+        ("发送平均速率", _value_unit(weighted("tx_mbps"), "Mbps")),
+    ]
+
+
+def _client_metric_values(row: ClientReportRow, request: ReportRequest) -> list[str]:
+    evidence = row.evidence
+    stats = row.stats.stats
+
+    def rate(success: int, valid: int) -> str:
+        return _percent_value(success / valid * 100 if valid else None)
+
+    return [
+        _md(request.device_names.get(evidence.device_id, evidence.device_id)),
+        _md(evidence.client_type),
+        f"#{evidence.index} {_md(evidence.mac)}",
+        _md(evidence.mount_id),
+        f"{_iso(evidence.observable_start)} 至 {_iso(evidence.observable_end)}",
+        str(evidence.sample_count),
+        _percent_value(evidence.online_samples / evidence.sample_count * 100)
+        if evidence.sample_count
+        else "—",
+        rate(stats.dut.success, stats.dut.valid),
+        rate(stats.wan.success, stats.wan.valid),
+        rate(stats.dns_ok, stats.dns_valid),
+        rate(stats.http_reachable, stats.http_valid),
+        _value_unit(stats.dut.success_rtt.average, "ms"),
+        _value_unit(stats.wan.success_rtt.average, "ms"),
+        _percent_value(
+            stats.dut.loss.average * 100 if stats.dut.loss.average is not None else None
+        ),
+        _percent_value(
+            stats.wan.loss.average * 100 if stats.wan.loss.average is not None else None
+        ),
+        _value_unit(stats.rx_mbps.average, "Mbps"),
+        _value_unit(stats.tx_mbps.average, "Mbps"),
+        (
+            f"在线 {stats.states['online']}；无地址 {stats.states['offline']}；"
+            f"未关联 {stats.states['disconnect']}；未知 {stats.states['unknown']}"
+        ),
+        f"{evidence.disconnect_samples}/{evidence.disconnect_count}",
+        _bytes(row.stats.rx_delta) if row.stats.has_counter_pair else "—",
+    ]
+
+
+def _render_data_report(
+    *,
+    request: ReportRequest,
+    window_start: float,
+    window_end: float,
+    client_rows: Sequence[ClientReportRow],
+    historical_mounts: Sequence[tuple[dict[str, Any], MountStats]],
+    attempts: Sequence[dict],
+    events: Sequence[Any],
+    raw_count: int,
+    assigned_count: int,
+    legacy_count: int,
+    unassigned_count: int,
+    rollup_count: int,
+    legacy_groups: Mapping,
+    unassigned_groups: Mapping,
+    rollup_groups: Mapping,
+    raw_cutoff: float,
+    raw_start: float,
+) -> tuple[str, str]:
+    type_name = {"all": "全部", "wired": "有线", "wireless": "无线"}[request.client_type]
+    scope_names = ", ".join(
+        request.device_names.get(device_id, device_id) for device_id in request.device_ids
+    )
+    markdown = [
+        "# 监控报告",
+        "",
+        "## 范围与覆盖",
+        "",
+        f"- 请求时间：{_iso(request.start)} 至 {_iso(request.end)}（左闭右开）",
+        f"- 实际覆盖窗口：{_iso(window_start)} 至 {_iso(window_end)}（左闭右开）",
+        f"- 作用域设备：{_md(scope_names or '—')}",
+        f"- 客户端类型：{type_name}",
+        (
+            f"- 原始采样: {raw_count}（已归属 {assigned_count}，历史 {legacy_count}，"
+            f"未归属 {unassigned_count}）"
+        ),
+        f"- 挂载数: {len(client_rows) + len(historical_mounts)}",
+        f"- 原始采样自 {_iso(raw_start)} 起",
+        "- 图表版报告：同目录 HTML 文件。",
+        "",
+        "## 关键指标",
+        "",
+    ]
+    details = []
+    readouts = _aggregate_readouts(client_rows)
+    readout_rows = [[label, value] for label, value in readouts]
+    markdown.extend(_table(["指标", "数值"], readout_rows))
+    details.append("<h3>关键指标</h3>" + _html_table(["指标", "数值"], readout_rows))
+    if not client_rows and not raw_count and not rollup_count and not attempts:
+        markdown.extend(["", "暂无可用监控数据。"])
+        details.append("<p>暂无可用监控数据。</p>")
+
+    client_headers = [
+        "设备",
+        "类型",
+        "编号/MAC",
+        "挂载ID",
+        "观察时段",
+        "样本数",
+        "在线比例",
+        "DUT 网关成功率",
+        "WAN 公网成功率",
+        "DNS 成功率",
+        "HTTP 可达率",
+        "DUT RTT",
+        "WAN RTT",
+        "DUT 丢包率",
+        "WAN 丢包率",
+        "接收速率",
+        "发送速率",
+        "状态分布",
+        "断开样本/次数",
+        "接口 RX 增量",
+    ]
+    client_table_rows = [_client_metric_values(row, request) for row in client_rows]
+    markdown.extend(["", "## 客户端指标", ""])
+    markdown.extend(_table(client_headers, client_table_rows))
+    details.append("<h3>客户端指标</h3>" + _html_table(client_headers, client_table_rows))
+
+    event_rows = [[_iso(event.at), _md(event.text)] for event in events]
+    markdown.extend(["", "## 数据事件", ""])
+    markdown.extend(_table(["时间", "事件"], event_rows))
+    details.append("<h3>数据事件</h3>" + _html_table(["时间", "事件"], event_rows))
+
+    mount_headers = [
+        "挂载ID",
+        "设备",
+        "客户端",
+        "SSID/VLAN",
+        "观察时段",
+        "开始来源",
+        "结束来源",
+        "结束状态",
+        "样本数",
+        "主要 IP",
+        "采样空档",
+        "计数器空档",
+    ]
+    mount_table_rows = []
+    for row in client_rows:
+        major_ip = row.stats.stats.ips.most_common(1)[0][0] if row.stats.stats.ips else "—"
+        ended_text, end_source, end_status = _mount_boundary(row.mount, window_end)
+        identity = (
+            f"SSID {_md(row.mount.get('ssid') or '—')}；射频 {_md(row.mount.get('radio') or '—')}"
+            if row.evidence.client_type == "wireless"
+            else f"VLAN {_md(row.mount.get('vlan_id') or '—')}"
+        )
+        mount_table_rows.append(
+            [
+                _md(row.evidence.mount_id),
+                _md(request.device_names.get(row.evidence.device_id, row.evidence.device_id)),
+                f"{_md(row.evidence.client_type)} #{row.evidence.index} {_md(row.evidence.mac)}",
+                identity,
+                f"{_iso(row.evidence.observable_start)} 至 {ended_text}",
+                _md(_source_label(row.mount.get("start_source"))),
+                end_source,
+                end_status,
+                str(row.evidence.sample_count),
+                _md(major_ip),
+                str(row.stats.sample_gaps),
+                str(row.stats.counter_gaps),
+            ]
+        )
+    markdown.extend(["", "## 挂载观察", ""])
+    markdown.extend(_table(mount_headers, mount_table_rows))
+    details.append("<h3>挂载观察</h3>" + _html_table(mount_headers, mount_table_rows))
+
+    history_headers = ["类别", "设备", "客户端", "样本/分钟", "观察时段", "观测IP"]
+    history_rows = []
+    for kind, groups in (
+        ("历史证据", legacy_groups),
+        ("未归属证据", unassigned_groups),
+        ("历史客户端分钟", rollup_groups),
+    ):
+        for key in sorted(groups):
+            group = groups[key]
+            start = getattr(group, "first_observed", getattr(group, "first_minute", None))
+            end = getattr(group, "last_observed", getattr(group, "last_minute", None))
+            count = getattr(group, "sample_count", getattr(group, "minute_count", 0))
+            ips = ", ".join(f"{ip}×{value}" for ip, value in sorted(group.stats.ips.items()))
+            history_rows.append(
+                [
+                    kind,
+                    _md(request.device_names.get(group.device_id, group.device_id)),
+                    f"{_md(group.client_type)} #{group.index} {_md(group.mac or '—')}",
+                    str(count),
+                    f"{_iso(start)} 至 {_iso(end)}",
+                    _md(ips or "—"),
+                ]
+            )
+    markdown.extend(["", "## 历史与未归属证据", ""])
+    markdown.extend(_table(history_headers, history_rows))
+    details.append("<h3>历史与未归属证据</h3>" + _html_table(history_headers, history_rows))
+
+    excluded_headers = [
+        "挂载ID",
+        "设备",
+        "客户端",
+        "观察时段",
+        "来源",
+        "样本数",
+        "主要 IP",
+        "采样空档",
+        "计数器空档",
+        "关联/DHCP",
+        "DUT",
+        "WAN",
+        "DNS/HTTP",
+        "证据类型",
+    ]
+    excluded_rows = []
+    historical_business: dict[str, list[BusinessEvidence]] = {}
+    for attempt in attempts:
+        row = attempt["row"]
+        mount_id = str(row.get("mount_id") or "")
+        if not mount_id:
+            continue
+        historical_business.setdefault(mount_id, []).append(
+            BusinessEvidence(
+                attempt_id=str(row["attempt_id"]),
+                status=str(attempt["status"]),
+                exit_code=_int_or_none(row.get("exit_code")),
+                observed_at=float(row["observed_at"]),
+                finished_at=_float_or_none(row.get("finished_at")),
+                rx_bytes_delta=_int_or_none(attempt.get("rx_value")),
+                confirmed=bool(attempt["confirmed"]),
+                clipped=bool(attempt["clipped"]),
+                late_observation=bool(attempt["late_observation"]),
+                late_confirmation=bool(attempt["late_confirmation"]),
+                rx_suppressed=bool(attempt.get("rx_suppressed")),
+            )
+        )
+    for mount, stats in historical_mounts:
+        mount_id = str(mount["mount_id"])
+        device_name = request.device_names.get(str(mount["device_id"]), str(mount["device_id"]))
+        association = (
+            f"在线 {stats.stats.online_with_ip}/{stats.raw_count}；"
+            f"未关联 {stats.stats.states['disconnect']}；断开次数 {stats.disconnects}"
+        )
+        wan_text = (
+            _probe_metric_text("WAN", stats.stats.wan)
+            if request.probe_targets.wan
+            else f"WAN 不适用；实测 {stats.stats.wan.success}/{stats.stats.wan.valid}"
+        )
+        dns_text = (
+            f"DNS 成功率 {stats.stats.dns_ok}/{stats.stats.dns_valid}"
+            if request.probe_targets.dns
+            else f"DNS 不适用；实测 {stats.stats.dns_ok}/{stats.stats.dns_valid}"
+        )
+        http_text = (
+            f"HTTP 可达率 {stats.stats.http_reachable}/{stats.stats.http_valid}"
+            if request.probe_targets.http_url
+            else f"HTTP 不适用；实测 {stats.stats.http_reachable}/{stats.stats.http_valid}"
+        )
+        excluded_rows.append(
+            [
+                _md(mount_id),
+                _md(device_name),
+                f"{_md(mount['client_type'])} #{mount['index']} {_md(mount['mac'])}",
+                (
+                    f"{_iso(float(mount['started_at']))} 至 "
+                    f"{_iso(_float_or_none(mount.get('ended_at')))}"
+                ),
+                _md(_source_label(mount.get("start_source"))),
+                str(stats.raw_count),
+                _md(stats.stats.ips.most_common(1)[0][0] if stats.stats.ips else "—"),
+                str(stats.sample_gaps),
+                str(stats.counter_gaps),
+                _md(association),
+                _md(_probe_metric_text("DUT", stats.stats.dut)),
+                _md(wan_text),
+                _md(f"{dns_text}；{http_text}"),
+                (
+                    "精确归属（已纳入趋势）"
+                    if mount.get("start_source") in ("created", "discovered")
+                    else "历史证据"
+                ),
+            ]
+        )
+    markdown.extend(["", "## 其他挂载证据", ""])
+    markdown.extend(_table(excluded_headers, excluded_rows))
+    details.append("<h3>其他挂载证据</h3>" + _html_table(excluded_headers, excluded_rows))
+
+    business_headers = [
+        "尝试ID",
+        "挂载ID",
+        "客户端",
+        "状态",
+        "覆盖",
+        "退出码",
+        "接口 RX 增量",
+        "时间说明",
+    ]
+    business_rows = []
+    for attempt in attempts:
+        row = attempt["row"]
+        rx_value = attempt.get("rx_value")
+        finished_at = _float_or_none(row.get("finished_at"))
+        status = _neutral_status(str(attempt["status"]))
+        if attempt["late_observation"]:
+            if finished_at is not None and finished_at > window_end:
+                time_note = f"截止后确认：{_iso(finished_at)}"
+            else:
+                time_note = "截止后才观测到结果"
+            time_note += "；" + (
+                "RX 截止后观测未纳入" if attempt.get("rx_suppressed") else "截止时 RX 未确认"
+            )
+        elif attempt["late_confirmation"] and finished_at is not None:
+            time_note = f"截止后确认：{_iso(finished_at)}"
+        elif (
+            row["status"] == "success"
+            and not attempt["late_observation"]
+            and not attempt["late_confirmation"]
+            and (row.get("exit_code") is None or rx_value is None)
+        ):
+            time_note = "缺少退出码或已观测 RX 增量"
+        elif attempt["clipped"]:
+            time_note = "业务尝试被窗口裁切"
+        elif not attempt["confirmed"]:
+            time_note = "结果尚未确认"
+        elif finished_at is not None:
+            time_note = f"确认于 {_iso(finished_at)}"
+        else:
+            time_note = "—"
+        exit_code = _int_or_none(row.get("exit_code")) if attempt["confirmed"] else None
+        business_rows.append(
+            [
+                _md(row["attempt_id"]),
+                _md(row.get("mount_id") or "—"),
+                f"{_md(row['client_type'])} #{row['index']} {_md(row['mac'])}",
+                status,
+                "窗口裁切" if attempt["clipped"] else "完整窗口",
+                str(exit_code) if exit_code is not None else "未确认",
+                _bytes(rx_value) if rx_value is not None else "—",
+                time_note,
+            ]
+        )
+    markdown.extend(["", "## 业务证据", ""])
+    markdown.extend(_table(business_headers, business_rows))
+    details.append("<h3>业务证据</h3>" + _html_table(business_headers, business_rows))
+
+    summary_headers = ["项目", "数值"]
+    summary_rows = [
+        ["保留分界", _iso(raw_cutoff)],
+        ["原始采样自", f"{_iso(raw_start)} 起"],
+        ["历史原始样本观察时段", _groups_time_span(legacy_groups)],
+        ["未归属原始样本观察时段", _groups_time_span(unassigned_groups)],
+        ["历史客户端分钟", str(rollup_count)],
+        ["历史分钟观察时段", _groups_time_span(rollup_groups)],
+        [
+            "历史分钟覆盖",
+            "部分历史分钟已省略：历史汇总只取完整落在报告窗口内的分钟。"
+            if window_start % 60 != 0 or window_end % 60 != 0
+            else "报告窗口内的历史分钟均为完整分钟。",
+        ],
+    ]
+    markdown.extend(["", "## 证据摘要", ""])
+    markdown.extend(_table(summary_headers, summary_rows))
+    details.append("<h3>证据摘要</h3>" + _html_table(summary_headers, summary_rows))
+    markdown.append("")
+    return "\n".join(markdown), "\n".join(details)
+
+
 def _build_report(
     conn: sqlite3.Connection,
     request: ReportRequest,
     cancelled: Callable[[], bool],
-) -> tuple[str, dict[str, Any]]:
+) -> ReportBuild:
     if cancelled():
         raise JobCancelledError()
     window_start = max(request.start, request.accepted_at - 30 * 86400.0)
@@ -649,6 +1414,7 @@ def _build_report(
     unassigned_groups: dict[tuple[str, str, int, str], ObservationGroup] = {}
     rollup_groups: dict[tuple[str, str, int, str], RollupGroup] = {}
     rollup_count = 0
+    trend_rows: list[dict[str, Any]] = []
     if ids and rollup_start + 60 <= history_end and rollup_start + 60 <= window_end:
         rollup_sql = (
             'SELECT "ts", device_id, device_name, client_type, "index", iface, mac, state, '
@@ -669,6 +1435,7 @@ def _build_report(
                 break
             for raw_row in batch:
                 row = dict(raw_row)
+                trend_rows.append(row)
                 rollup_count += 1
                 key = (
                     str(row["device_id"]),
@@ -704,6 +1471,7 @@ def _build_report(
                 break
             for raw_row in batch:
                 row = dict(raw_row)
+                trend_rows.append(row)
                 observed_at = _float_or_none(row.get("report_observed_at"))
                 is_legacy = observed_at is None
                 observed_at = float(row["ts"]) if is_legacy else observed_at
@@ -730,9 +1498,7 @@ def _build_report(
                     )
                     groups = legacy_groups if is_legacy else unassigned_groups
                     group = groups.setdefault(key, ObservationGroup(*key))
-                    group.add_sample(
-                        row, observed_at, bucket_start, request.expected_interval_s
-                    )
+                    group.add_sample(row, observed_at, bucket_start, request.expected_interval_s)
                     if is_legacy:
                         legacy_count += 1
                     else:
@@ -761,468 +1527,247 @@ def _build_report(
             if cancelled():
                 raise JobCancelledError()
 
-    lines: list[str] = ["# 客户端挂载监控报告", "", "## 范围与覆盖", ""]
-    names = [
-        f"{_md(device_id)}（{_md(request.device_names.get(device_id, device_id))}）"
-        for device_id in ids
+    selected_mounts = select_verdict_mounts(
+        mount_rows,
+        range_mode=request.range_mode,
+        start=window_start,
+        end=window_end,
+    )
+    selected_mount_ids = {str(mount["mount_id"]) for mount in selected_mounts}
+    historical_mounts = [
+        (mount, mount_stats[str(mount["mount_id"])])
+        for mount in mount_rows
+        if str(mount["mount_id"]) not in selected_mount_ids
     ]
-    type_name = {"all": "全部", "wired": "有线", "wireless": "无线"}[request.client_type]
-    lines.extend(
-        [
-            f"- 请求时间：{_iso(request.start)} 至 {_iso(request.end)}（左闭右开）",
-            f"- 实际覆盖窗口：{_iso(window_start)} 至 {_iso(window_end)}（左闭右开）",
-            f"- 接受时间：{_iso(request.accepted_at)}",
-            f"- 作用域设备：{', '.join(names) if names else '—'}",
-            f"- 客户端类型：{type_name}",
-            (
-                f"- 原始采样: {raw_count}（已归属 {assigned_count}，"
-                f"历史 {legacy_count}，未归属 {unassigned_count}）"
-            ),
-            f"- 历史客户端分钟: {rollup_count}",
-            f"- 业务尝试: {len(attempts)}",
-            f"- 挂载数: {len(mount_stats)}",
-            (
-                f"- 采样间隔：{_number(request.expected_interval_s)} s；"
-                "超过两个间隔的空档不推断断开或流量增量。"
-            ),
-            (
-                f"- 保留分界：{_iso(raw_cutoff)}；所在分钟使用历史汇总，"
-                f"原始采样自 {_iso(raw_start)} 起。"
-            ),
-        ]
+    business_by_mount: dict[str, list[BusinessEvidence]] = {}
+    for attempt in attempts:
+        row = attempt["row"]
+        mount_id = str(row.get("mount_id") or "")
+        if not mount_id:
+            continue
+        business_by_mount.setdefault(mount_id, []).append(
+            BusinessEvidence(
+                attempt_id=str(row["attempt_id"]),
+                status=str(row["status"]),
+                exit_code=_int_or_none(row.get("exit_code")),
+                observed_at=float(row["observed_at"]),
+                finished_at=_float_or_none(row.get("finished_at")),
+                rx_bytes_delta=_int_or_none(attempt.get("rx_value")),
+                confirmed=bool(attempt["confirmed"]),
+                clipped=bool(attempt["clipped"]),
+                late_observation=bool(attempt["late_observation"]),
+                late_confirmation=bool(attempt["late_confirmation"]),
+                rx_suppressed=bool(attempt.get("rx_suppressed")),
+            )
+        )
+    clients_by_device: dict[str, list[DutClientResult]] = {device_id: [] for device_id in ids}
+    client_report_rows: list[ClientReportRow] = []
+    for mount in selected_mounts:
+        mount_id = str(mount["mount_id"])
+        stats = mount_stats[mount_id]
+        evidence = build_client_evidence(
+            mount,
+            stats,
+            business_by_mount.get(mount_id, ()),
+            request,
+            stats.observable_start,
+            stats.observable_end,
+        )
+        verdict = evaluate_client(evidence)
+        client_report_rows.append(ClientReportRow(mount, stats, evidence, verdict))
+        clients_by_device.setdefault(str(mount["device_id"]), []).append(
+            DutClientResult(evidence.label, verdict)
+        )
+    dut_verdicts = tuple(
+        evaluate_dut(
+            device_id,
+            request.device_names.get(device_id, device_id),
+            clients_by_device.get(device_id, ()),
+        )
+        for device_id in ids
     )
-    if window_start % 60 != 0 or window_end % 60 != 0:
-        lines.append("- 部分历史分钟已省略：历史汇总只取完整落在报告窗口内的分钟。")
+    passed_clients = sum(verdict.passed for verdict in dut_verdicts)
+    failed_clients = sum(verdict.failed for verdict in dut_verdicts)
+    inconclusive_clients = sum(verdict.inconclusive for verdict in dut_verdicts)
+    if not dut_verdicts:
+        report_verdict = "inconclusive"
+    elif any(verdict.status == "fail" for verdict in dut_verdicts):
+        report_verdict = "fail"
+    elif any(verdict.status == "inconclusive" for verdict in dut_verdicts):
+        report_verdict = "inconclusive"
     else:
-        lines.append("- 报告窗口内的历史分钟均为完整分钟。")
-    lines.extend(["- 报告时间统一为 UTC；历史汇总不参与精确挂载归属、断开次数或字节增量。", ""])
-    if not mount_stats and not raw_count and not rollup_count and not attempts:
-        lines.extend(["暂无可用监控数据。", ""])
+        report_verdict = "pass"
 
-    lines.extend(["## 客户端挂载概览", ""])
-    overview_rows = []
-    for mount_id, item in mounts_by_id.items():
-        stats = mount_stats[mount_id]
-        mount = item
-        visible_last_confirmed = (
-            _iso(float(mount["last_confirmed_at"]))
-            if float(mount["last_confirmed_at"]) <= window_end
-            else "—（截止后确认）"
-        )
-        ended_text, end_source, end_status = _mount_boundary(mount, window_end)
-        major_ip = stats.stats.ips.most_common(1)[0][0] if stats.stats.ips else "—"
-        device_name = request.device_names.get(str(mount["device_id"]), str(mount["device_id"]))
-        overview_rows.append(
-            [
-                _md(device_name),
-                _md(mount["client_type"]),
-                _md(mount["index"]),
-                _md(mount["mac"]),
-                _md(_iso(float(mount["started_at"]))),
-                _md(_source_label(mount.get("start_source"))),
-                _md(visible_last_confirmed),
-                _md(ended_text),
-                _md(end_source),
-                _md(end_status),
-                _md(_number(stats.observable_end - stats.observable_start) + " s"),
-                str(stats.raw_count),
-                _md(major_ip),
-            ]
-        )
-    lines.extend(
-        _table(
-            [
-                "设备",
-                "类型",
-                "编号",
-                "MAC",
-                "开始观察时间",
-                "开始来源",
-                "最后确认",
-                "结束观察时间",
-                "结束来源",
-                "结束状态",
-                "可观察时长",
-                "样本量",
-                "主要IP",
-            ],
-            overview_rows,
-        )
-    )
-    lines.append("")
-
-    lines.extend(["## 每次挂载明细", ""])
-    for mount_id, item in mounts_by_id.items():
-        stats = mount_stats[mount_id]
-        mount = item
-        device_name = request.device_names.get(str(mount["device_id"]), str(mount["device_id"]))
-        vlan = mount.get("vlan_id") if mount.get("vlan_id") is not None else "—"
-        http_codes = (
-            ", ".join(
-                f"{code}×{count}" for code, count in sorted(stats.stats.http_codes.items())
-            )
-            or "—"
-        )
-        observed_ips = (
-            ", ".join(f"{ip}×{count}" for ip, count in sorted(stats.stats.ips.items())) or "—"
-        )
-        ended_text, end_source, end_status = _mount_boundary(mount, window_end)
-        lines.append(
-            f"### {_md(device_name)} · {_md(mount['client_type'])} · "
-            f"#{_md(mount['index'])} · {_md(mount['mac'])} · {_md(mount_id)}"
-        )
-        lines.extend(
-            [
-                "",
-                f"- 原始样本数: {stats.raw_count}",
-                (
-                    f"- 开始观察时间: {_md(_iso(float(mount['started_at'])))}；"
-                    f"开始来源: {_md(_source_label(mount.get('start_source')))}"
-                ),
-                (
-                    f"- 结束观察时间: {_md(ended_text)}；"
-                    f"结束来源: {_md(end_source)}；结束状态: {_md(end_status)}"
-                ),
-                (
-                    f"- SSID: {_md(mount.get('ssid') or '—')}；"
-                    f"射频: {_md(mount.get('radio') or '—')}；"
-                    f"BSSID: {_md(mount.get('bssid') or '—')}；VLAN: {_md(vlan)}"
-                ),
-                (
-                    f"- 状态：在线 {stats.stats.states['online']}；"
-                    f"已关联无地址 {stats.stats.states['offline']}；"
-                    f"未关联 {stats.stats.states['disconnect']}；"
-                    f"未知 {stats.stats.states['unknown']}"
-                ),
-                f"- {_probe_text('DUT', stats.stats.dut)}",
-                f"- {_probe_text('WAN', stats.stats.wan)}",
-                (
-                    f"- DNS 成功 {stats.stats.dns_ok} / 有效 {stats.stats.dns_valid}；"
-                    f"耗时均值 {_value_unit(stats.stats.dns_ms.average, 'ms')}"
-                ),
-                (
-                    f"- HTTP 可达 {stats.stats.http_reachable} / "
-                    f"有效 {stats.stats.http_valid}；状态码 {_md(http_codes)}；"
-                    f"耗时均值 {_value_unit(stats.stats.http_ms.average, 'ms')}"
-                ),
-                f"- 断开次数: {stats.disconnects}",
-                (
-                    f"- RSSI 均值/最大值: {_value_unit(stats.stats.rssi.average, 'dBm')} / "
-                    f"{_value_unit(stats.stats.rssi.maximum, 'dBm')}"
-                ),
-                (
-                    "- 链路速率均值（收/发）: "
-                    f"{_value_unit(stats.stats.rx_rate.average, 'Mbps')} / "
-                    f"{_value_unit(stats.stats.tx_rate.average, 'Mbps')}"
-                ),
-                (
-                    "- 已观测速率均值（收/发）: "
-                    f"{_value_unit(stats.stats.rx_mbps.average, 'Mbps')} / "
-                    f"{_value_unit(stats.stats.tx_mbps.average, 'Mbps')}"
-                ),
-                (
-                    "- 已观测速率最大（收/发）: "
-                    f"{_value_unit(stats.stats.rx_mbps.maximum, 'Mbps')} / "
-                    f"{_value_unit(stats.stats.tx_mbps.maximum, 'Mbps')}"
-                ),
-                (
-                    "- 已观测接口接收增量: "
-                    f"{_bytes(stats.rx_delta if stats.has_counter_pair else None)}；"
-                    "已观测接口发送增量: "
-                    f"{_bytes(stats.tx_delta if stats.has_counter_pair else None)}"
-                ),
-                f"- 采样空档: {stats.sample_gaps}；计数器空档: {stats.counter_gaps}",
-                f"- 观测 IP: {_md(observed_ips)}",
-                "",
-                "#### 时间分段",
-                "",
-            ]
-        )
-        bucket_rows: list[list[Any]] = []
-        empty_start: float | None = None
-        empty_end: float | None = None
-        bucket = math.floor(stats.observable_start / bucket_s) * bucket_s
-        while bucket < stats.observable_end:
-            clipped_start = max(bucket, stats.observable_start)
-            clipped_end = min(bucket + bucket_s, stats.observable_end)
-            if bucket in stats.buckets:
-                if empty_start is not None and empty_end is not None:
-                    bucket_rows.append(
-                        [
-                            _md(f"{_iso(empty_start)} 至 {_iso(empty_end)}"),
-                            "空档：无数据",
-                            "—",
-                            "—",
-                            "—",
-                            "—",
-                            "—",
-                            "—",
-                            "—",
-                        ]
-                    )
-                    empty_start = empty_end = None
-                bucket_stats = stats.buckets[bucket]
-                bucket_rows.append(
-                    [
-                        _md(f"{_iso(clipped_start)} 至 {_iso(clipped_end)}"),
-                        *_common_metric_cells(bucket_stats),
-                    ]
-                )
-            else:
-                if empty_start is None:
-                    empty_start = clipped_start
-                empty_end = clipped_end
-            bucket += bucket_s
-        if empty_start is not None and empty_end is not None:
-            bucket_rows.append(
-                [
-                    _md(f"{_iso(empty_start)} 至 {_iso(empty_end)}"),
-                    "空档：无数据",
-                    "—",
-                    "—",
-                    "—",
-                    "—",
-                    "—",
-                    "—",
-                    "—",
-                ]
-            )
-        lines.extend(
-            _table(
-                [
-                    "UTC 时间桶",
-                    "样本数",
-                    "DUT成功/有效",
-                    "DUT丢包率",
-                    "WAN成功/有效",
-                    "WAN丢包率",
-                    "RSSI",
-                    "接收速率",
-                    "发送速率",
-                ],
-                bucket_rows,
-            )
-        )
-        lines.append("")
-
-    lines.extend(["## 业务仿真记录", ""])
-    attempt_rows = []
-    window_rx_total = 0
-    has_window_rx = False
-    for view in attempts:
-        row = view["row"]
-        if not view["clipped"] and view["rx_value"] is not None:
-            window_rx_total += int(view["rx_value"])
-            has_window_rx = True
-        notes: list[str] = []
-        if view["clipped"]:
-            notes.append("部分覆盖")
-            notes.append("不计入窗口内流量合计")
-        if not view["confirmed"]:
-            notes.append("未确认结果")
-        if view["rx_suppressed"]:
-            notes.append("截止后观测值未纳入")
-        rx_value = view["rx_value"]
-        rx_text = _bytes(rx_value)
-        if rx_value is not None and view["clipped"]:
-            rx_text += "（整轮已观测）"
-        attempt_rows.append(
-            [
-                _md(row["attempt_id"]),
-                _md(row["device_id"]),
-                _md(row["client_type"]),
-                _md(row["index"]),
-                _md(row["mac"]),
-                _md(row.get("mount_id") or "未归属"),
-                _md(_iso(_float_or_none(row["queued_at"]))),
-                _md(_iso(view["started_at"])),
-                _md(normalize_target_host(row.get("target_host")) or "—"),
-                _value_unit(_float_or_none(row.get("rate_mbps")), "Mbps"),
-                _md(view["status"]),
-                _md(_iso(_float_or_none(row.get("finished_at"))) if view["confirmed"] else "—"),
-                "—" if view["exit_code"] is None else str(view["exit_code"]),
-                _md(_iso(view["observed_at"])),
-                _md(rx_text),
-                _md("；".join(notes) or "—"),
-            ]
-        )
-    lines.extend(
-        _table(
-            [
-                "尝试ID",
-                "设备",
-                "类型",
-                "编号",
-                "MAC",
-                "挂载ID",
-                "排队时间",
-                "启动时间",
-                "主机名",
-                "限速",
-                "结果",
-                "结果确认",
-                "退出码",
-                "最后观察",
-                "已观测接口RX增量",
-                "备注",
-            ],
-            attempt_rows,
-        )
-    )
-    lines.extend(
+    validated_trend_rows = []
+    for row in trend_rows:
+        validated = dict(row)
+        stats = mount_stats.get(str(row.get("report_mount_id") or ""))
+        if stats is not None:
+            observed_at = _float_or_none(row.get("report_observed_at"))
+            observed_at = float(row["ts"]) if observed_at is None else observed_at
+            rate_valid = stats.rate_validity.get((str(row.get("iface") or ""), observed_at), False)
+            if not rate_valid:
+                validated["rx_bps"] = None
+                validated["tx_bps"] = None
+        validated_trend_rows.append(validated)
+    trend_data = build_trend_report(
+        validated_trend_rows,
         [
-            "",
-            f"窗口内业务接口RX增量: {_bytes(window_rx_total if has_window_rx else None)}",
-            "",
-            "## 时间分段与历史观测",
-            "",
-            "### 历史一分钟汇总",
-            "",
-        ]
-    )
-    rollup_rows = []
-    for key in sorted(rollup_groups):
-        group = rollup_groups[key]
-        device_name = request.device_names.get(
-            group.device_id, group.device_name or group.device_id
-        )
-        rollup_rows.append(
-            [
-                _md(device_name),
-                _md(group.client_type),
-                _md(group.index),
-                _md(group.mac or "—"),
-                str(group.minute_count),
-                _md(f"{_iso(group.first_minute)} 至 {_iso((group.last_minute or 0) + 60)}"),
-                _percent(group.stats.dut.loss.average),
-                _percent(group.stats.wan.loss.average),
-                _value_unit(group.stats.rssi.average, "dBm"),
-                _value_unit(group.stats.rx_mbps.average, "Mbps"),
-                _value_unit(group.stats.tx_mbps.average, "Mbps"),
-            ]
-        )
-    lines.extend(
-        _table(
-            [
-                "设备",
-                "类型",
-                "编号",
-                "MAC",
-                "分钟数",
-                "观察时段",
-                "平均DUT丢包率",
-                "平均WAN丢包率",
-                "平均RSSI",
-                "平均接收速率",
-                "平均发送速率",
-            ],
-            rollup_rows,
-        )
-    )
-    lines.extend(["", "### 升级前历史观测", ""])
-    legacy_rows = []
-    for key in sorted(legacy_groups):
-        group = legacy_groups[key]
-        device_name = request.device_names.get(
-            group.device_id, group.device_name or group.device_id
-        )
-        legacy_rows.append(
-            [
-                _md(device_name),
-                _md(group.client_type),
-                _md(group.index),
-                _md(group.mac or "—"),
-                str(group.sample_count),
-                _md(_iso(group.first_observed)),
-                _md(_iso(group.last_observed)),
-                _percent(group.stats.dut.loss.average),
-                _percent(group.stats.wan.loss.average),
-                _value_unit(group.stats.rssi.average, "dBm"),
-                _md(
-                    ", ".join(f"{ip}×{count}" for ip, count in sorted(group.stats.ips.items()))
-                    or "—"
+            dict(
+                mount,
+                device_name=request.device_names.get(
+                    str(mount.get("device_id") or ""), str(mount.get("device_id") or "")
                 ),
-            ]
-        )
-    lines.extend(
-        _table(
-            [
-                "设备",
-                "类型",
-                "编号",
-                "MAC",
-                "样本数",
-                "首次采样",
-                "最后采样",
-                "平均DUT丢包率",
-                "平均WAN丢包率",
-                "平均RSSI",
-                "观测IP",
-            ],
-            legacy_rows,
-        )
+            )
+            for mount in mount_rows
+        ],
+        window_start=window_start,
+        window_end=window_end,
+        expected_interval_s=request.expected_interval_s,
+        device_ids=request.device_ids,
+        device_names=request.device_names,
     )
-    lines.extend(["", "### 未归属原始采样", ""])
-    unassigned_rows = []
-    for key in sorted(unassigned_groups):
-        group = unassigned_groups[key]
-        device_name = request.device_names.get(
-            group.device_id, group.device_name or group.device_id
-        )
-        unassigned_rows.append(
-            [
-                _md(device_name),
-                _md(group.client_type),
-                _md(group.index),
-                _md(group.mac or "—"),
-                str(group.sample_count),
-                _md(_iso(group.first_observed)),
-                _md(_iso(group.last_observed)),
-                _md("；".join(sorted(group.markers)) or "—"),
-                _md(
-                    ", ".join(f"{ip}×{count}" for ip, count in sorted(group.stats.ips.items()))
-                    or "—"
-                ),
-            ]
-        )
-    lines.extend(
-        _table(
-            [
-                "设备",
-                "类型",
-                "编号",
-                "MAC",
-                "样本数",
-                "首次采样",
-                "最后采样",
-                "挂载标记",
-                "观测IP",
-            ],
-            unassigned_rows,
-        )
+    data_events = list(trend_data.events)
+    for mount_id, stats in mount_stats.items():
+        mount = stats.mount
+        if mount.get("ended_at") is None or float(mount["ended_at"]) > window_end:
+            data_events.append(
+                ChartEvent(
+                    max(stats.observable_start, window_start),
+                    "mount_unconfirmed",
+                    "挂载尚未确认结束",
+                    str(mount.get("device_id") or ""),
+                    mount_id,
+                )
+            )
+        for gap_start, gap_end in stats.gap_intervals:
+            data_events.append(
+                ChartEvent(
+                    gap_end,
+                    "sample_gap",
+                    f"采样空档：{_iso(gap_start)} 至 {_iso(gap_end)}",
+                    str(mount.get("device_id") or ""),
+                    mount_id,
+                )
+            )
+    for attempt in attempts:
+        row = attempt["row"]
+        attempt_id = str(row["attempt_id"])
+        device_id = str(row["device_id"])
+        mount_id = str(row.get("mount_id") or "") or None
+        for value, text in (
+            (row.get("queued_at"), f"业务排队 {attempt_id}"),
+            (row.get("started_at"), f"业务开始 {attempt_id}"),
+            (row.get("finished_at"), f"业务结束 {attempt_id}"),
+        ):
+            timestamp = _float_or_none(value)
+            if timestamp is not None and window_start <= timestamp < window_end:
+                data_events.append(ChartEvent(timestamp, "business", text, device_id, mount_id))
+        if not attempt["confirmed"]:
+            observed_at = _float_or_none(row.get("observed_at"))
+            if observed_at is not None and window_start <= observed_at < window_end:
+                data_events.append(
+                    ChartEvent(
+                        observed_at,
+                        "business_unconfirmed",
+                        f"业务尚未确认 {attempt_id}",
+                        device_id,
+                        mount_id,
+                    )
+                )
+    trend_data = replace(trend_data, events=tuple(sorted(data_events, key=lambda event: event.at)))
+    markdown, details_html = _render_data_report(
+        request=request,
+        window_start=window_start,
+        window_end=window_end,
+        client_rows=client_report_rows,
+        historical_mounts=historical_mounts,
+        attempts=attempts,
+        events=trend_data.events,
+        raw_count=raw_count,
+        assigned_count=assigned_count,
+        legacy_count=legacy_count,
+        unassigned_count=unassigned_count,
+        rollup_count=rollup_count,
+        legacy_groups=legacy_groups,
+        unassigned_groups=unassigned_groups,
+        rollup_groups=rollup_groups,
+        raw_cutoff=raw_cutoff,
+        raw_start=raw_start,
     )
-    report_text = "\n".join(lines) + "\n"
-    metadata = {
-        "mounts": len(mount_stats),
-        "raw_samples": raw_count,
-        "rollup_rows": rollup_count,
-        "attempts": len(attempts),
-        "report_from": window_start,
-        "report_to": window_end,
-    }
-    return report_text, metadata
+    readout_rows = list(client_report_rows)
+    for mount, stats in historical_mounts:
+        mount_id = str(mount["mount_id"])
+        evidence = build_client_evidence(
+            mount,
+            stats,
+            business_by_mount.get(mount_id, ()),
+            request,
+            stats.observable_start,
+            stats.observable_end,
+        )
+        readout_rows.append(ClientReportRow(mount, stats, evidence, evaluate_client(evidence)))
+    readouts = _aggregate_readouts(readout_rows)
+    scope_names = ", ".join(
+        request.device_names.get(device_id, device_id) for device_id in request.device_ids
+    )
+    type_name = {"all": "全部", "wired": "有线", "wireless": "无线"}[request.client_type]
+    html = render_html_report(
+        title="监控报告",
+        metadata_html=(
+            f"请求时间 {_iso(request.start)} 至 {_iso(request.end)} · "
+            f"实际覆盖 {_iso(window_start)} 至 {_iso(window_end)} · "
+            f"{escape(scope_names or '—')} · {type_name} · "
+            f"挂载 {len(client_report_rows) + len(historical_mounts)} · 原始采样 {raw_count}"
+        ),
+        readouts=readouts,
+        trend_data=trend_data,
+        details_html=details_html,
+        markdown_filename="同目录 Markdown 证据文件",
+    )
+    return ReportBuild(
+        markdown=_neutralize_text(markdown),
+        html=_neutralize_text(html),
+        trend_data=trend_data,
+        readouts=tuple({"label": label, "value": value} for label, value in readouts),
+        dut_verdicts=dut_verdicts,
+        mounts=len(mount_stats),
+        raw_samples=raw_count,
+        rollup_rows=rollup_count,
+        attempts=len(attempts),
+        report_from=window_start,
+        report_to=window_end,
+        verdict=report_verdict,
+        passed_clients=passed_clients,
+        failed_clients=failed_clients,
+        inconclusive_clients=inconclusive_clients,
+    )
 
 
-def _reserve_destination(directory: Path) -> Path:
+def _reserve_destination(directory: Path, attempt: int = 0) -> Path:
     stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+    suffix = uuid4().hex[:8] + (f"-{attempt}" if attempt else "")
     while True:
-        candidate = directory / f"fleet-monitor-report-{stamp}-{uuid4().hex[:8]}.md"
+        candidate = directory / f"fleet-monitor-report-{stamp}-{suffix}.md"
+        if not candidate.exists():
+            return candidate
+        suffix = uuid4().hex[:8] + (f"-{attempt}" if attempt else "")
+
+
+def _reserve_destination_pair(directory: Path) -> tuple[Path, Path, Path]:
+    for attempt in range(1000):
+        markdown = _reserve_destination(directory, attempt)
+        html = markdown.with_suffix(".html")
+        lock = directory / f".{markdown.stem}.lock"
+        if html.exists():
+            continue
         try:
-            descriptor = os.open(candidate, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            descriptor = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
         except FileExistsError:
             continue
         os.close(descriptor)
-        return candidate
+        return markdown, html, lock
+    raise RuntimeError("unable to allocate report destination")
 
 
 def _open_text(path: Path):
@@ -1242,37 +1787,76 @@ def write_monitor_report(
     target_directory = Path(directory).resolve()
     target_directory.mkdir(parents=True, exist_ok=True)
     destination: Path | None = None
+    html_destination: Path | None = None
     temporary_path: Path | None = None
-    published = False
+    html_temporary_path: Path | None = None
+    lock_path: Path | None = None
+    published_all = False
     try:
-        destination = _reserve_destination(target_directory)
+        destination, html_destination, lock_path = _reserve_destination_pair(target_directory)
         descriptor, temporary_name = tempfile.mkstemp(
-            prefix=".fleet-monitor-report-", suffix=".tmp", dir=target_directory
+            prefix=".fleet-monitor-report-", suffix=".md.tmp", dir=target_directory
         )
         os.close(descriptor)
         temporary_path = Path(temporary_name)
+        descriptor, html_temporary_name = tempfile.mkstemp(
+            prefix=".fleet-monitor-report-", suffix=".html.tmp", dir=target_directory
+        )
+        os.close(descriptor)
+        html_temporary_path = Path(html_temporary_name)
         with store.report_snapshot() as conn:
-            report_text, metadata = _build_report(conn, request, cancelled)
+            build = _build_report(conn, request, cancelled)
         if cancelled():
             raise JobCancelledError()
         with _open_text(temporary_path) as output:
-            output.write(report_text)
+            output.write(build.markdown)
+            output.flush()
+        with _open_text(html_temporary_path) as output:
+            output.write(build.html)
             output.flush()
         if cancelled():
             raise JobCancelledError()
+        os.replace(html_temporary_path, html_destination)
+        if cancelled():
+            raise JobCancelledError()
         os.replace(temporary_path, destination)
-        published = True
+        if cancelled():
+            raise JobCancelledError()
+        published_all = True
         return ReportResult(
             path=str(destination),
-            mounts=metadata["mounts"],
-            raw_samples=metadata["raw_samples"],
-            rollup_rows=metadata["rollup_rows"],
-            attempts=metadata["attempts"],
-            report_from=metadata["report_from"],
-            report_to=metadata["report_to"],
+            html_path=str(html_destination),
+            readouts=build.readouts,
+            mounts=build.mounts,
+            raw_samples=build.raw_samples,
+            rollup_rows=build.rollup_rows,
+            attempts=build.attempts,
+            report_from=build.report_from,
+            report_to=build.report_to,
+            verdict=build.verdict,
+            passed_clients=build.passed_clients,
+            failed_clients=build.failed_clients,
+            inconclusive_clients=build.inconclusive_clients,
+            dut_verdicts=tuple(
+                {
+                    "device_id": verdict.device_id,
+                    "device_name": verdict.device_name,
+                    "status": verdict.status,
+                    "passed": verdict.passed,
+                    "failed": verdict.failed,
+                    "inconclusive": verdict.inconclusive,
+                }
+                for verdict in build.dut_verdicts
+            ),
         )
     finally:
         if temporary_path is not None and temporary_path.exists():
             temporary_path.unlink()
-        if not published and destination is not None and destination.exists():
-            destination.unlink()
+        if html_temporary_path is not None and html_temporary_path.exists():
+            html_temporary_path.unlink()
+        if lock_path is not None and lock_path.exists():
+            lock_path.unlink()
+        if not published_all:
+            for path in (destination, html_destination):
+                if path is not None and path.exists():
+                    path.unlink()

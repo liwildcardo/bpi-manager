@@ -41,7 +41,46 @@ function count(value: unknown): value is number {
   return typeof value === 'number' && Number.isFinite(value) && value >= 0;
 }
 
-/** Validate the seven-field report job result before exposing it to the page. */
+function integerCount(value: unknown): value is number {
+  return count(value) && Number.isInteger(value);
+}
+
+function verdict(value: unknown): value is MonitorReportResult['verdict'] {
+  return value === 'pass' || value === 'fail' || value === 'inconclusive';
+}
+
+function readDutVerdict(value: unknown): MonitorReportResult['dut_verdicts'][number] {
+  if (!value || typeof value !== 'object') throw new Error();
+  const dut = value as Partial<MonitorReportResult['dut_verdicts'][number]>;
+  if (
+    typeof dut.device_id !== 'string' ||
+    dut.device_id.trim() === '' ||
+    typeof dut.device_name !== 'string' ||
+    !verdict(dut.status) ||
+    !integerCount(dut.passed) ||
+    !integerCount(dut.failed) ||
+    !integerCount(dut.inconclusive)
+  ) {
+    throw new Error();
+  }
+  return {
+    device_id: dut.device_id,
+    device_name: dut.device_name,
+    status: dut.status,
+    passed: dut.passed,
+    failed: dut.failed,
+    inconclusive: dut.inconclusive,
+  };
+}
+
+function readReadout(value: unknown): MonitorReportResult['readouts'][number] {
+  if (!value || typeof value !== 'object') throw new Error();
+  const readout = value as Partial<MonitorReportResult['readouts'][number]>;
+  if (typeof readout.label !== 'string' || typeof readout.value !== 'string') throw new Error();
+  return { label: readout.label, value: readout.value };
+}
+
+/** Validate the report job result before exposing it to the page. */
 export function readMonitorReportResult(
   job: Pick<JobInfo, 'result'>,
   invalidMessage: string
@@ -52,6 +91,8 @@ export function readMonitorReportResult(
   if (
     typeof value.path !== 'string' ||
     value.path.trim() === '' ||
+    typeof value.html_path !== 'string' ||
+    value.html_path.trim() === '' ||
     !count(value.mounts) ||
     !count(value.raw_samples) ||
     !count(value.rollup_rows) ||
@@ -59,18 +100,39 @@ export function readMonitorReportResult(
     typeof value.report_from !== 'number' ||
     !Number.isFinite(value.report_from) ||
     typeof value.report_to !== 'number' ||
-    !Number.isFinite(value.report_to)
+    !Number.isFinite(value.report_to) ||
+    !verdict(value.verdict) ||
+    !integerCount(value.passed_clients) ||
+    !integerCount(value.failed_clients) ||
+    !integerCount(value.inconclusive_clients) ||
+    !Array.isArray(value.dut_verdicts) ||
+    !Array.isArray(value.readouts)
   ) {
+    throw new Error(invalidMessage);
+  }
+  let dut_verdicts: MonitorReportResult['dut_verdicts'];
+  let readouts: MonitorReportResult['readouts'];
+  try {
+    dut_verdicts = value.dut_verdicts.map(readDutVerdict);
+    readouts = value.readouts.map(readReadout);
+  } catch {
     throw new Error(invalidMessage);
   }
   return {
     path: value.path,
+    html_path: value.html_path,
     mounts: value.mounts,
     raw_samples: value.raw_samples,
     rollup_rows: value.rollup_rows,
     attempts: value.attempts,
     report_from: value.report_from,
     report_to: value.report_to,
+    verdict: value.verdict,
+    passed_clients: value.passed_clients,
+    failed_clients: value.failed_clients,
+    inconclusive_clients: value.inconclusive_clients,
+    dut_verdicts,
+    readouts,
   };
 }
 

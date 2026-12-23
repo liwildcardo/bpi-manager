@@ -673,20 +673,47 @@ export interface MonitorReportPayload {
 
 export interface MonitorReportResult {
   path: string;
+  html_path: string;
   mounts: number;
   raw_samples: number;
   rollup_rows: number;
   attempts: number;
   report_from: number;
   report_to: number;
+  verdict: MonitorReportVerdict;
+  passed_clients: number;
+  failed_clients: number;
+  inconclusive_clients: number;
+  dut_verdicts: MonitorDutVerdict[];
+  readouts: MonitorReportReadout[];
 }
 
-/** Generate one lifetime monitoring Markdown report for the accepted scope. */
+export type MonitorReportVerdict = 'pass' | 'fail' | 'inconclusive';
+
+export interface MonitorDutVerdict {
+  device_id: string;
+  device_name: string;
+  status: MonitorReportVerdict;
+  passed: number;
+  failed: number;
+  inconclusive: number;
+}
+
+export interface MonitorReportReadout {
+  label: string;
+  value: string;
+}
+
+/** Generate one white-theme HTML report and Markdown evidence file for the accepted scope. */
 export function apiMonitorReport(
   payload: MonitorReportPayload,
   onProgress?: (job: JobInfo) => void
 ): Promise<JobInfo> {
   return runJob(() => post<JobRef>('/api/fleet/monitor-report', payload), onProgress);
+}
+
+export async function apiOpenMonitorReport(path: string): Promise<void> {
+  await post<{ opened: boolean }>('/api/fleet/monitor-report/open', { path });
 }
 
 // ────────────────────────────── Monitor ──

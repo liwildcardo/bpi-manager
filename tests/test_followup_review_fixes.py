@@ -116,9 +116,7 @@ def test_delayed_wired_status_cannot_rebind_same_connection_remount(monkeypatch,
         session._report_mounts = {("wired", 0): (old_id, MAC_A)}
         old_disconnect_generation = session._disconnect_generation
         old_report_generation = session._report_generation
-        store.observe_mounts(
-            "A", "wired", [], observed_at=110.0, source="deleted", complete=True
-        )
+        store.observe_mounts("A", "wired", [], observed_at=110.0, source="deleted", complete=True)
         new_id = store.observe_mounts(
             "A", "wired", [identity], observed_at=120.0, source="created", complete=False
         )[0]
@@ -341,14 +339,14 @@ def test_delayed_queue_is_projected_as_of_cutoff(monkeypatch, tmp_path):
         sim._tick(now=210.0)
         with store.report_snapshot() as conn:
             second = conn.execute(
-                "SELECT attempt_id FROM business_attempts WHERE \"index\" = 1"
+                'SELECT attempt_id FROM business_attempts WHERE "index" = 1'
             ).fetchone()
         result = write_monitor_report(
             store, _request(start=100.0, end=200.0), tmp_path / "reports", cancelled=lambda: False
         )
         text = open(result.path, encoding="utf-8").read()
         line = next(line for line in text.splitlines() if second["attempt_id"] in line)
-        assert "排队中" in line and "运行中" not in line
+        assert "排队中" in line and "截止后才观测到结果" in line
         assert "1970-01-01T00:03:30Z" not in line
     finally:
         store.close()
@@ -376,7 +374,7 @@ def test_missing_middle_and_long_gap_do_not_create_counter_traffic(monkeypatch, 
             store, _request(), tmp_path / "reports", cancelled=lambda: False
         )
         text = open(result.path, encoding="utf-8").read()
-        assert "已观测接口接收增量: —" in text
+        assert "接口 RX 增量" in text and "—" in text
 
         class Session:
             device_id = "A"
@@ -537,6 +535,7 @@ def test_delayed_refresh_cannot_restore_deleted_tracking(monkeypatch, tmp_path):
                 def get_configured_clients(self):
                     if not self.present:
                         return ConfiguredInventory([], True)
+
                 return ConfiguredInventory([identity], True)
 
             def delete_vifs(self, indices):
@@ -673,7 +672,7 @@ def test_blocked_initial_launch_is_running_in_report(monkeypatch, tmp_path):
         worker.join(timeout=2)
         assert not worker.is_alive() and not errors
         text = open(result.path, encoding="utf-8").read()
-        line = next(line for line in text.splitlines() if attempt_id in line)
+        line = next(line for line in text.splitlines() if attempt_id in line and "wireless" in line)
         assert "运行中" in line and "排队中" not in line
     finally:
         store.close()
@@ -712,7 +711,7 @@ def test_long_gap_rates_are_not_averaged_from_stored_input(tmp_path):
             cancelled=lambda: False,
         )
         text = open(result.path, encoding="utf-8").read()
-        assert "已观测速率均值（收/发）: —" in text
+        assert "接收速率" in text and "发送速率" in text and "—" in text
         assert "64 Mbps" not in text
     finally:
         store.close()

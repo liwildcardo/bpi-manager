@@ -58,6 +58,7 @@ class BusinessEvidence:
     clipped: bool
     late_observation: bool = False
     late_confirmation: bool = False
+    rx_suppressed: bool = False
 
 
 @dataclass(frozen=True)
@@ -352,13 +353,19 @@ def _business_checks(attempts: tuple[BusinessEvidence, ...]) -> list[CheckResult
                 else "没有已确认成功尝试",
             )
         )
+    late_parts = []
+    if any(attempt.rx_suppressed for attempt in late):
+        late_parts.append("RX 未纳入")
+    if any(not attempt.rx_suppressed for attempt in late):
+        late_parts.append("截止时 RX 未确认")
+    late_message = "截止后才观测到结果" + ("，" + "；".join(late_parts) if late_parts else "")
     for name, values, message in (
         (
             "business_missing",
             missing_evidence,
             "缺少退出码或已观测 RX 增量",
         ),
-        ("business_late", late, "截止后才观测到结果，RX 未纳入"),
+        ("business_late", late, late_message),
         ("business_late_confirmation", late_confirmation, "结果在截止后才确认"),
         ("business_clipped", clipped, "业务尝试被窗口裁切"),
         ("business_unconfirmed", unconfirmed, "下载结果未确认"),

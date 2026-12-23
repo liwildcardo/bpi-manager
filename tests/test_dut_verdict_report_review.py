@@ -4,6 +4,7 @@ import sqlite3
 
 from bpi_vif_manager.webapp.monitor import MonitorStore
 from bpi_vif_manager.webapp.monitor_report import write_monitor_report
+from bpi_vif_manager.webapp.probes import ProbeTargets
 from bpi_vif_manager.webapp.report_model import BusinessAttempt
 from tests.test_dut_verdict_report import MAC, _mount, _request, _samples
 
@@ -239,5 +240,72 @@ def test_unknown_mount_sources_are_markdown_escaped(tmp_path):
         assert "](https://evil.example)" not in text
         assert "**bold**" not in text
         assert r"\[provenance\]" in text
+    finally:
+        store.close()
+
+
+def test_historical_disabled_targets_are_marked_not_applicable(tmp_path):
+    store = MonitorStore(tmp_path / "monitor.sqlite")
+    try:
+        old = _mount(store, started=50.0, ended=81.0)
+        _samples(store, old, start=50.0, count=1)
+        latest = _mount(store, started=100.0, ended=131.0)
+        _samples(store, latest, start=100.0)
+        result = write_monitor_report(
+            store,
+            _request(
+                start=0.0,
+                end=200.0,
+                range_mode="lifetime",
+                probe_targets=ProbeTargets(wan="", dns="", http_url=""),
+            ),
+            tmp_path / "reports",
+            cancelled=lambda: False,
+        )
+        text = open(result.path, encoding="utf-8").read()
+        assert "WAN 不适用" in text
+        assert "DNS 不适用" in text
+        assert "HTTP 不适用" in text
+        assert "实测 1/1" in text
+    finally:
+        store.close()
+
+
+def test_late_observation_without_rx_does_not_claim_suppressed_rx(tmp_path):
+    store = MonitorStore(tmp_path / "monitor.sqlite")
+    try:
+        mount_id = _mount(store, started=50.0, ended=81.0)
+        _samples(store, mount_id, start=50.0)
+        store.write_business_attempts(
+            [
+                BusinessAttempt(
+                    attempt_id="running-without-rx",
+                    run_id="run-1",
+                    device_id="A",
+                    client_type="wireless",
+                    index=0,
+                    mac=MAC,
+                    mount_id=mount_id,
+                    target_host="example.com",
+                    queued_at=60.0,
+                    started_at=60.0,
+                    finished_at=None,
+                    observed_at=120.0,
+                    status="running",
+                    exit_code=None,
+                    rx_bytes_delta=None,
+                )
+            ]
+        )
+        result = write_monitor_report(
+            store,
+            _request(start=0.0, end=100.0, accepted_at=2000.0),
+            tmp_path / "reports",
+            cancelled=lambda: False,
+        )
+        text = open(result.path, encoding="utf-8").read()
+        assert result.verdict == "inconclusive"
+        assert "截止时 RX 未确认" in text
+        assert "RX 截止后观测未纳入" not in text
     finally:
         store.close()

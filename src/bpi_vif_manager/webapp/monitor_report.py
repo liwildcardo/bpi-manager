@@ -1051,6 +1051,7 @@ def _render_verdict_report(
                 clipped=bool(attempt["clipped"]),
                 late_observation=bool(attempt["late_observation"]),
                 late_confirmation=bool(attempt["late_confirmation"]),
+                rx_suppressed=bool(attempt.get("rx_suppressed")),
             )
         )
     for mount, stats in historical_mounts:
@@ -1072,10 +1073,25 @@ def _render_verdict_report(
             f"在线 {stats.stats.online_with_ip}/{stats.raw_count}；"
             f"未关联 {stats.stats.states['disconnect']}；断开次数 {stats.disconnects}"
         )
-        dns_http = (
-            f"DNS 成功 {stats.stats.dns_ok}/{stats.stats.dns_valid}；"
-            f"HTTP 可达 {stats.stats.http_reachable}/{stats.stats.http_valid}"
+        wan_text = (
+            _probe_metric_text("WAN", stats.stats.wan)
+            if request.probe_targets.wan
+            else (f"WAN 不适用；实测 {stats.stats.wan.success}/{stats.stats.wan.valid}，不参与判定")
         )
+        dns_text = (
+            f"DNS 成功 {stats.stats.dns_ok}/{stats.stats.dns_valid}"
+            if request.probe_targets.dns
+            else f"DNS 不适用；实测 {stats.stats.dns_ok}/{stats.stats.dns_valid}，不参与判定"
+        )
+        http_text = (
+            f"HTTP 可达 {stats.stats.http_reachable}/{stats.stats.http_valid}"
+            if request.probe_targets.http_url
+            else (
+                f"HTTP 不适用；实测 {stats.stats.http_reachable}/{stats.stats.http_valid}，"
+                "不参与判定"
+            )
+        )
+        dns_http = f"{dns_text}；{http_text}"
         historical_conclusion = f"不参与判定；历史{_verdict_label(verdict.status)}"
         if verdict.reasons:
             historical_conclusion += "；" + _client_reason_text(verdict)
@@ -1089,7 +1105,7 @@ def _render_verdict_report(
                 str(stats.raw_count),
                 _md(association),
                 _md(_probe_metric_text("DUT", stats.stats.dut)),
-                _md(_probe_metric_text("WAN", stats.stats.wan)),
+                _md(wan_text),
                 _md(dns_http),
                 _md(historical_conclusion),
             ]
@@ -1133,7 +1149,10 @@ def _render_verdict_report(
                 status += f"（截止后确认：{_iso(finished_at)}）"
             else:
                 status += "（截止后才观测到结果）"
-            status += "；RX 截止后观测未纳入"
+            if attempt.get("rx_suppressed"):
+                status += "；RX 截止后观测未纳入"
+            else:
+                status += "；截止时 RX 未确认"
         elif attempt["late_confirmation"] and finished_at is not None:
             status += f"（截止后确认：{_iso(finished_at)}）"
         elif not attempt["confirmed"]:
@@ -1377,6 +1396,7 @@ def _build_report(
                 clipped=bool(attempt["clipped"]),
                 late_observation=bool(attempt["late_observation"]),
                 late_confirmation=bool(attempt["late_confirmation"]),
+                rx_suppressed=bool(attempt.get("rx_suppressed")),
             )
         )
     clients_by_device: dict[str, list[DutClientResult]] = {device_id: [] for device_id in ids}

@@ -593,7 +593,7 @@ def test_business_rows_include_generation_specific_mount_ids(tmp_path):
         store.close()
 
 
-def test_raw_detail_table_is_contiguous_and_dynamic_markdown_is_inert(tmp_path):
+def test_dynamic_markdown_is_inert_without_raw_sample_detail(tmp_path):
     store = MonitorStore(tmp_path / "monitor.sqlite")
     try:
         ssid = "[open](https://evil.example/) **bold** ![image](https://evil.example/x) # heading"
@@ -613,10 +613,9 @@ def test_raw_detail_table_is_contiguous_and_dynamic_markdown_is_inert(tmp_path):
             cancelled=lambda: False,
         )
         lines = open(result.path, encoding="utf-8").read().splitlines()
-        header = next(index for index, line in enumerate(lines) if "| 设备观察时间 |" in line)
-        assert lines[header + 1].startswith("| --- |")
-        assert lines[header + 2].startswith("| 1970-01-01")
         text = "\n".join(lines)
+        assert "原始采样明细" not in text
+        assert "| 设备观察时间 |" not in text
         assert "](https://evil.example/)" not in text
         assert "**bold**" not in text
         assert "\\[open\\]" in text and "\\# heading" in text

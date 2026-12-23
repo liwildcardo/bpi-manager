@@ -649,593 +649,568 @@ def _build_report(
     unassigned_groups: dict[tuple[str, str, int, str], ObservationGroup] = {}
     rollup_groups: dict[tuple[str, str, int, str], RollupGroup] = {}
     rollup_count = 0
-    raw_detail = tempfile.SpooledTemporaryFile(max_size=1024 * 1024, mode="w+t", encoding="utf-8")
-    try:
-        if ids and rollup_start + 60 <= history_end and rollup_start + 60 <= window_end:
-            rollup_sql = (
-                'SELECT "ts", device_id, device_name, client_type, "index", iface, mac, state, '
-                "tx_rate, rx_rate, rssi, ip, ping_dut_rtt, ping_dut_loss, ping_wan_rtt, "
-                "ping_wan_loss, dns_ok, dns_ms, http_code, http_ms, rx_bps, tx_bps, rx_bytes, "
-                "tx_bytes FROM samples_1m "
-                f'WHERE device_id IN ({placeholders}) AND "ts" >= ? AND "ts" + 60 <= ? '
-                f'AND "ts" + 60 <= ?{client_sql} '
-                'ORDER BY device_id, client_type, "index", mac, "ts"'
-            )
-            cursor = conn.execute(
-                rollup_sql,
-                (*ids, rollup_start, window_end, history_end, *client_params),
-            )
-            while True:
-                batch = cursor.fetchmany(EXPORT_CHUNK_SIZE)
-                if not batch:
-                    break
-                for raw_row in batch:
-                    row = dict(raw_row)
-                    rollup_count += 1
+    if ids and rollup_start + 60 <= history_end and rollup_start + 60 <= window_end:
+        rollup_sql = (
+            'SELECT "ts", device_id, device_name, client_type, "index", iface, mac, state, '
+            "tx_rate, rx_rate, rssi, ip, ping_dut_rtt, ping_dut_loss, ping_wan_rtt, "
+            "ping_wan_loss, dns_ok, dns_ms, http_code, http_ms, rx_bps, tx_bps, rx_bytes, "
+            "tx_bytes FROM samples_1m "
+            f'WHERE device_id IN ({placeholders}) AND "ts" >= ? AND "ts" + 60 <= ? '
+            f'AND "ts" + 60 <= ?{client_sql} '
+            'ORDER BY device_id, client_type, "index", mac, "ts"'
+        )
+        cursor = conn.execute(
+            rollup_sql,
+            (*ids, rollup_start, window_end, history_end, *client_params),
+        )
+        while True:
+            batch = cursor.fetchmany(EXPORT_CHUNK_SIZE)
+            if not batch:
+                break
+            for raw_row in batch:
+                row = dict(raw_row)
+                rollup_count += 1
+                key = (
+                    str(row["device_id"]),
+                    str(row["client_type"]),
+                    int(row["index"]),
+                    normalize_mac(row.get("mac")),
+                )
+                group = rollup_groups.setdefault(key, RollupGroup(*key))
+                bucket_start = math.floor(float(row["ts"]) / bucket_s) * bucket_s
+                group.add_minute(row, bucket_start)
+            if cancelled():
+                raise JobCancelledError()
+
+    selected_columns = ", ".join(f'samples."{name}"' for name in SAMPLE_COLUMNS)
+    if ids:
+        raw_sql = (
+            f"SELECT {selected_columns}, samples.report_mount_id, samples.report_observed_at, "
+            "samples.rowid AS report_rowid FROM samples "
+            f'WHERE device_id IN ({placeholders}) AND samples."ts" >= ? '
+            'AND COALESCE(samples.report_observed_at, samples."ts") >= ? '
+            'AND COALESCE(samples.report_observed_at, samples."ts") < ? '
+            f'AND samples."ts" <= ?{client_sql} '
+            'ORDER BY device_id, client_type, "index", mac, '
+            'COALESCE(samples.report_observed_at, samples."ts"), samples."ts", samples.rowid'
+        )
+        cursor = conn.execute(
+            raw_sql,
+            (*ids, raw_start, window_start, window_end, request.accepted_at, *client_params),
+        )
+        while True:
+            batch = cursor.fetchmany(EXPORT_CHUNK_SIZE)
+            if not batch:
+                break
+            for raw_row in batch:
+                row = dict(raw_row)
+                observed_at = _float_or_none(row.get("report_observed_at"))
+                is_legacy = observed_at is None
+                observed_at = float(row["ts"]) if is_legacy else observed_at
+                assert observed_at is not None
+                raw_count += 1
+                bucket_start = math.floor(observed_at / bucket_s) * bucket_s
+                marker = row.get("report_mount_id")
+                mount = None if marker is None else mounts_by_id.get(str(marker))
+                if (
+                    not is_legacy
+                    and mount is not None
+                    and _mount_identity_matches(row, mount, observed_at)
+                ):
+                    mount_stats[str(mount["mount_id"])].add_sample(
+                        row, observed_at, bucket_start, request.expected_interval_s
+                    )
+                    assigned_count += 1
+                else:
                     key = (
                         str(row["device_id"]),
                         str(row["client_type"]),
                         int(row["index"]),
                         normalize_mac(row.get("mac")),
                     )
-                    group = rollup_groups.setdefault(key, RollupGroup(*key))
-                    bucket_start = math.floor(float(row["ts"]) / bucket_s) * bucket_s
-                    group.add_minute(row, bucket_start)
-                if cancelled():
-                    raise JobCancelledError()
-
-        selected_columns = ", ".join(f'samples."{name}"' for name in SAMPLE_COLUMNS)
-        if ids:
-            raw_sql = (
-                f"SELECT {selected_columns}, samples.report_mount_id, samples.report_observed_at, "
-                "samples.rowid AS report_rowid FROM samples "
-                f'WHERE device_id IN ({placeholders}) AND samples."ts" >= ? '
-                'AND COALESCE(samples.report_observed_at, samples."ts") >= ? '
-                'AND COALESCE(samples.report_observed_at, samples."ts") < ? '
-                f'AND samples."ts" <= ?{client_sql} '
-                'ORDER BY device_id, client_type, "index", mac, '
-                'COALESCE(samples.report_observed_at, samples."ts"), samples."ts", samples.rowid'
-            )
-            cursor = conn.execute(
-                raw_sql,
-                (*ids, raw_start, window_start, window_end, request.accepted_at, *client_params),
-            )
-            while True:
-                batch = cursor.fetchmany(EXPORT_CHUNK_SIZE)
-                if not batch:
-                    break
-                for raw_row in batch:
-                    row = dict(raw_row)
-                    observed_at = _float_or_none(row.get("report_observed_at"))
-                    is_legacy = observed_at is None
-                    observed_at = float(row["ts"]) if is_legacy else observed_at
-                    assert observed_at is not None
-                    raw_count += 1
-                    bucket_start = math.floor(observed_at / bucket_s) * bucket_s
-                    marker = row.get("report_mount_id")
-                    mount = None if marker is None else mounts_by_id.get(str(marker))
-                    if (
-                        not is_legacy
-                        and mount is not None
-                        and _mount_identity_matches(row, mount, observed_at)
-                    ):
-                        mount_stats[str(mount["mount_id"])].add_sample(
-                            row, observed_at, bucket_start, request.expected_interval_s
-                        )
-                        assigned_count += 1
-                    else:
-                        key = (
-                            str(row["device_id"]),
-                            str(row["client_type"]),
-                            int(row["index"]),
-                            normalize_mac(row.get("mac")),
-                        )
-                        groups = legacy_groups if is_legacy else unassigned_groups
-                        group = groups.setdefault(key, ObservationGroup(*key))
-                        group.add_sample(
-                            row, observed_at, bucket_start, request.expected_interval_s
-                        )
-                        if is_legacy:
-                            legacy_count += 1
-                        else:
-                            unassigned_count += 1
-                    raw_detail.write(
-                        "| "
-                        + " | ".join(
-                            [
-                                _md(_iso(observed_at)),
-                                _md(row["device_id"]),
-                                _md(row["client_type"]),
-                                _md(row["index"]),
-                                _md(row.get("mac")),
-                                _md(row.get("state")),
-                                _md(marker if marker is not None else "无标记"),
-                            ]
-                        )
-                        + " |\n"
+                    groups = legacy_groups if is_legacy else unassigned_groups
+                    group = groups.setdefault(key, ObservationGroup(*key))
+                    group.add_sample(
+                        row, observed_at, bucket_start, request.expected_interval_s
                     )
-                if cancelled():
-                    raise JobCancelledError()
-        raw_detail.seek(0)
+                    if is_legacy:
+                        legacy_count += 1
+                    else:
+                        unassigned_count += 1
+            if cancelled():
+                raise JobCancelledError()
 
-        attempts: list[dict] = []
-        if ids:
-            attempt_sql = (
-                'SELECT attempt_id, run_id, device_id, client_type, "index", mac, mount_id, '
-                "business_type, target_host, rate_mbps, queued_at, started_at, finished_at, "
-                "observed_at, status, exit_code, rx_bytes_delta FROM business_attempts "
-                f"WHERE device_id IN ({placeholders}){client_sql} "
-                'ORDER BY device_id, client_type, "index", queued_at, attempt_id'
-            )
-            cursor = conn.execute(attempt_sql, (*ids, *client_params))
-            while True:
-                batch = cursor.fetchmany(EXPORT_CHUNK_SIZE)
-                if not batch:
-                    break
-                for raw_row in batch:
-                    view = _business_view(dict(raw_row), window_start, window_end)
-                    if view is not None:
-                        attempts.append(view)
-                if cancelled():
-                    raise JobCancelledError()
+    attempts: list[dict] = []
+    if ids:
+        attempt_sql = (
+            'SELECT attempt_id, run_id, device_id, client_type, "index", mac, mount_id, '
+            "business_type, target_host, rate_mbps, queued_at, started_at, finished_at, "
+            "observed_at, status, exit_code, rx_bytes_delta FROM business_attempts "
+            f"WHERE device_id IN ({placeholders}){client_sql} "
+            'ORDER BY device_id, client_type, "index", queued_at, attempt_id'
+        )
+        cursor = conn.execute(attempt_sql, (*ids, *client_params))
+        while True:
+            batch = cursor.fetchmany(EXPORT_CHUNK_SIZE)
+            if not batch:
+                break
+            for raw_row in batch:
+                view = _business_view(dict(raw_row), window_start, window_end)
+                if view is not None:
+                    attempts.append(view)
+            if cancelled():
+                raise JobCancelledError()
 
-        lines: list[str] = ["# 客户端挂载监控报告", "", "## 范围与覆盖", ""]
-        names = [
-            f"{_md(device_id)}（{_md(request.device_names.get(device_id, device_id))}）"
-            for device_id in ids
+    lines: list[str] = ["# 客户端挂载监控报告", "", "## 范围与覆盖", ""]
+    names = [
+        f"{_md(device_id)}（{_md(request.device_names.get(device_id, device_id))}）"
+        for device_id in ids
+    ]
+    type_name = {"all": "全部", "wired": "有线", "wireless": "无线"}[request.client_type]
+    lines.extend(
+        [
+            f"- 请求时间：{_iso(request.start)} 至 {_iso(request.end)}（左闭右开）",
+            f"- 实际覆盖窗口：{_iso(window_start)} 至 {_iso(window_end)}（左闭右开）",
+            f"- 接受时间：{_iso(request.accepted_at)}",
+            f"- 作用域设备：{', '.join(names) if names else '—'}",
+            f"- 客户端类型：{type_name}",
+            (
+                f"- 原始采样: {raw_count}（已归属 {assigned_count}，"
+                f"历史 {legacy_count}，未归属 {unassigned_count}）"
+            ),
+            f"- 历史客户端分钟: {rollup_count}",
+            f"- 业务尝试: {len(attempts)}",
+            f"- 挂载数: {len(mount_stats)}",
+            (
+                f"- 采样间隔：{_number(request.expected_interval_s)} s；"
+                "超过两个间隔的空档不推断断开或流量增量。"
+            ),
+            (
+                f"- 保留分界：{_iso(raw_cutoff)}；所在分钟使用历史汇总，"
+                f"原始采样自 {_iso(raw_start)} 起。"
+            ),
         ]
-        type_name = {"all": "全部", "wired": "有线", "wireless": "无线"}[request.client_type]
-        lines.extend(
+    )
+    if window_start % 60 != 0 or window_end % 60 != 0:
+        lines.append("- 部分历史分钟已省略：历史汇总只取完整落在报告窗口内的分钟。")
+    else:
+        lines.append("- 报告窗口内的历史分钟均为完整分钟。")
+    lines.extend(["- 报告时间统一为 UTC；历史汇总不参与精确挂载归属、断开次数或字节增量。", ""])
+    if not mount_stats and not raw_count and not rollup_count and not attempts:
+        lines.extend(["暂无可用监控数据。", ""])
+
+    lines.extend(["## 客户端挂载概览", ""])
+    overview_rows = []
+    for mount_id, item in mounts_by_id.items():
+        stats = mount_stats[mount_id]
+        mount = item
+        visible_last_confirmed = (
+            _iso(float(mount["last_confirmed_at"]))
+            if float(mount["last_confirmed_at"]) <= window_end
+            else "—（截止后确认）"
+        )
+        ended_text, end_source, end_status = _mount_boundary(mount, window_end)
+        major_ip = stats.stats.ips.most_common(1)[0][0] if stats.stats.ips else "—"
+        device_name = request.device_names.get(str(mount["device_id"]), str(mount["device_id"]))
+        overview_rows.append(
             [
-                f"- 请求时间：{_iso(request.start)} 至 {_iso(request.end)}（左闭右开）",
-                f"- 实际覆盖窗口：{_iso(window_start)} 至 {_iso(window_end)}（左闭右开）",
-                f"- 接受时间：{_iso(request.accepted_at)}",
-                f"- 作用域设备：{', '.join(names) if names else '—'}",
-                f"- 客户端类型：{type_name}",
-                (
-                    f"- 原始采样: {raw_count}（已归属 {assigned_count}，"
-                    f"历史 {legacy_count}，未归属 {unassigned_count}）"
-                ),
-                f"- 历史客户端分钟: {rollup_count}",
-                f"- 业务尝试: {len(attempts)}",
-                f"- 挂载数: {len(mount_stats)}",
-                (
-                    f"- 采样间隔：{_number(request.expected_interval_s)} s；"
-                    "超过两个间隔的空档不推断断开或流量增量。"
-                ),
-                (
-                    f"- 保留分界：{_iso(raw_cutoff)}；所在分钟使用历史汇总，"
-                    f"原始采样自 {_iso(raw_start)} 起。"
-                ),
+                _md(device_name),
+                _md(mount["client_type"]),
+                _md(mount["index"]),
+                _md(mount["mac"]),
+                _md(_iso(float(mount["started_at"]))),
+                _md(_source_label(mount.get("start_source"))),
+                _md(visible_last_confirmed),
+                _md(ended_text),
+                _md(end_source),
+                _md(end_status),
+                _md(_number(stats.observable_end - stats.observable_start) + " s"),
+                str(stats.raw_count),
+                _md(major_ip),
             ]
         )
-        if window_start % 60 != 0 or window_end % 60 != 0:
-            lines.append("- 部分历史分钟已省略：历史汇总只取完整落在报告窗口内的分钟。")
-        else:
-            lines.append("- 报告窗口内的历史分钟均为完整分钟。")
-        lines.extend(["- 报告时间统一为 UTC；历史汇总不参与精确挂载归属、断开次数或字节增量。", ""])
-        if not mount_stats and not raw_count and not rollup_count and not attempts:
-            lines.extend(["暂无可用监控数据。", ""])
+    lines.extend(
+        _table(
+            [
+                "设备",
+                "类型",
+                "编号",
+                "MAC",
+                "开始观察时间",
+                "开始来源",
+                "最后确认",
+                "结束观察时间",
+                "结束来源",
+                "结束状态",
+                "可观察时长",
+                "样本量",
+                "主要IP",
+            ],
+            overview_rows,
+        )
+    )
+    lines.append("")
 
-        lines.extend(["## 客户端挂载概览", ""])
-        overview_rows = []
-        for mount_id, item in mounts_by_id.items():
-            stats = mount_stats[mount_id]
-            mount = item
-            visible_last_confirmed = (
-                _iso(float(mount["last_confirmed_at"]))
-                if float(mount["last_confirmed_at"]) <= window_end
-                else "—（截止后确认）"
+    lines.extend(["## 每次挂载明细", ""])
+    for mount_id, item in mounts_by_id.items():
+        stats = mount_stats[mount_id]
+        mount = item
+        device_name = request.device_names.get(str(mount["device_id"]), str(mount["device_id"]))
+        vlan = mount.get("vlan_id") if mount.get("vlan_id") is not None else "—"
+        http_codes = (
+            ", ".join(
+                f"{code}×{count}" for code, count in sorted(stats.stats.http_codes.items())
             )
-            ended_text, end_source, end_status = _mount_boundary(mount, window_end)
-            major_ip = stats.stats.ips.most_common(1)[0][0] if stats.stats.ips else "—"
-            device_name = request.device_names.get(str(mount["device_id"]), str(mount["device_id"]))
-            overview_rows.append(
+            or "—"
+        )
+        observed_ips = (
+            ", ".join(f"{ip}×{count}" for ip, count in sorted(stats.stats.ips.items())) or "—"
+        )
+        ended_text, end_source, end_status = _mount_boundary(mount, window_end)
+        lines.append(
+            f"### {_md(device_name)} · {_md(mount['client_type'])} · "
+            f"#{_md(mount['index'])} · {_md(mount['mac'])} · {_md(mount_id)}"
+        )
+        lines.extend(
+            [
+                "",
+                f"- 原始样本数: {stats.raw_count}",
+                (
+                    f"- 开始观察时间: {_md(_iso(float(mount['started_at'])))}；"
+                    f"开始来源: {_md(_source_label(mount.get('start_source')))}"
+                ),
+                (
+                    f"- 结束观察时间: {_md(ended_text)}；"
+                    f"结束来源: {_md(end_source)}；结束状态: {_md(end_status)}"
+                ),
+                (
+                    f"- SSID: {_md(mount.get('ssid') or '—')}；"
+                    f"射频: {_md(mount.get('radio') or '—')}；"
+                    f"BSSID: {_md(mount.get('bssid') or '—')}；VLAN: {_md(vlan)}"
+                ),
+                (
+                    f"- 状态：在线 {stats.stats.states['online']}；"
+                    f"已关联无地址 {stats.stats.states['offline']}；"
+                    f"未关联 {stats.stats.states['disconnect']}；"
+                    f"未知 {stats.stats.states['unknown']}"
+                ),
+                f"- {_probe_text('DUT', stats.stats.dut)}",
+                f"- {_probe_text('WAN', stats.stats.wan)}",
+                (
+                    f"- DNS 成功 {stats.stats.dns_ok} / 有效 {stats.stats.dns_valid}；"
+                    f"耗时均值 {_value_unit(stats.stats.dns_ms.average, 'ms')}"
+                ),
+                (
+                    f"- HTTP 可达 {stats.stats.http_reachable} / "
+                    f"有效 {stats.stats.http_valid}；状态码 {_md(http_codes)}；"
+                    f"耗时均值 {_value_unit(stats.stats.http_ms.average, 'ms')}"
+                ),
+                f"- 断开次数: {stats.disconnects}",
+                (
+                    f"- RSSI 均值/最大值: {_value_unit(stats.stats.rssi.average, 'dBm')} / "
+                    f"{_value_unit(stats.stats.rssi.maximum, 'dBm')}"
+                ),
+                (
+                    "- 链路速率均值（收/发）: "
+                    f"{_value_unit(stats.stats.rx_rate.average, 'Mbps')} / "
+                    f"{_value_unit(stats.stats.tx_rate.average, 'Mbps')}"
+                ),
+                (
+                    "- 已观测速率均值（收/发）: "
+                    f"{_value_unit(stats.stats.rx_mbps.average, 'Mbps')} / "
+                    f"{_value_unit(stats.stats.tx_mbps.average, 'Mbps')}"
+                ),
+                (
+                    "- 已观测速率最大（收/发）: "
+                    f"{_value_unit(stats.stats.rx_mbps.maximum, 'Mbps')} / "
+                    f"{_value_unit(stats.stats.tx_mbps.maximum, 'Mbps')}"
+                ),
+                (
+                    "- 已观测接口接收增量: "
+                    f"{_bytes(stats.rx_delta if stats.has_counter_pair else None)}；"
+                    "已观测接口发送增量: "
+                    f"{_bytes(stats.tx_delta if stats.has_counter_pair else None)}"
+                ),
+                f"- 采样空档: {stats.sample_gaps}；计数器空档: {stats.counter_gaps}",
+                f"- 观测 IP: {_md(observed_ips)}",
+                "",
+                "#### 时间分段",
+                "",
+            ]
+        )
+        bucket_rows: list[list[Any]] = []
+        empty_start: float | None = None
+        empty_end: float | None = None
+        bucket = math.floor(stats.observable_start / bucket_s) * bucket_s
+        while bucket < stats.observable_end:
+            clipped_start = max(bucket, stats.observable_start)
+            clipped_end = min(bucket + bucket_s, stats.observable_end)
+            if bucket in stats.buckets:
+                if empty_start is not None and empty_end is not None:
+                    bucket_rows.append(
+                        [
+                            _md(f"{_iso(empty_start)} 至 {_iso(empty_end)}"),
+                            "空档：无数据",
+                            "—",
+                            "—",
+                            "—",
+                            "—",
+                            "—",
+                            "—",
+                            "—",
+                        ]
+                    )
+                    empty_start = empty_end = None
+                bucket_stats = stats.buckets[bucket]
+                bucket_rows.append(
+                    [
+                        _md(f"{_iso(clipped_start)} 至 {_iso(clipped_end)}"),
+                        *_common_metric_cells(bucket_stats),
+                    ]
+                )
+            else:
+                if empty_start is None:
+                    empty_start = clipped_start
+                empty_end = clipped_end
+            bucket += bucket_s
+        if empty_start is not None and empty_end is not None:
+            bucket_rows.append(
                 [
-                    _md(device_name),
-                    _md(mount["client_type"]),
-                    _md(mount["index"]),
-                    _md(mount["mac"]),
-                    _md(_iso(float(mount["started_at"]))),
-                    _md(_source_label(mount.get("start_source"))),
-                    _md(visible_last_confirmed),
-                    _md(ended_text),
-                    _md(end_source),
-                    _md(end_status),
-                    _md(_number(stats.observable_end - stats.observable_start) + " s"),
-                    str(stats.raw_count),
-                    _md(major_ip),
+                    _md(f"{_iso(empty_start)} 至 {_iso(empty_end)}"),
+                    "空档：无数据",
+                    "—",
+                    "—",
+                    "—",
+                    "—",
+                    "—",
+                    "—",
+                    "—",
                 ]
             )
         lines.extend(
             _table(
                 [
-                    "设备",
-                    "类型",
-                    "编号",
-                    "MAC",
-                    "开始观察时间",
-                    "开始来源",
-                    "最后确认",
-                    "结束观察时间",
-                    "结束来源",
-                    "结束状态",
-                    "可观察时长",
-                    "样本量",
-                    "主要IP",
+                    "UTC 时间桶",
+                    "样本数",
+                    "DUT成功/有效",
+                    "DUT丢包率",
+                    "WAN成功/有效",
+                    "WAN丢包率",
+                    "RSSI",
+                    "接收速率",
+                    "发送速率",
                 ],
-                overview_rows,
+                bucket_rows,
             )
         )
         lines.append("")
 
-        lines.extend(["## 每次挂载明细", ""])
-        for mount_id, item in mounts_by_id.items():
-            stats = mount_stats[mount_id]
-            mount = item
-            device_name = request.device_names.get(str(mount["device_id"]), str(mount["device_id"]))
-            vlan = mount.get("vlan_id") if mount.get("vlan_id") is not None else "—"
-            http_codes = (
-                ", ".join(
-                    f"{code}×{count}" for code, count in sorted(stats.stats.http_codes.items())
-                )
-                or "—"
-            )
-            observed_ips = (
-                ", ".join(f"{ip}×{count}" for ip, count in sorted(stats.stats.ips.items())) or "—"
-            )
-            ended_text, end_source, end_status = _mount_boundary(mount, window_end)
-            lines.append(
-                f"### {_md(device_name)} · {_md(mount['client_type'])} · "
-                f"#{_md(mount['index'])} · {_md(mount['mac'])} · {_md(mount_id)}"
-            )
-            lines.extend(
-                [
-                    "",
-                    f"- 原始样本数: {stats.raw_count}",
-                    (
-                        f"- 开始观察时间: {_md(_iso(float(mount['started_at'])))}；"
-                        f"开始来源: {_md(_source_label(mount.get('start_source')))}"
-                    ),
-                    (
-                        f"- 结束观察时间: {_md(ended_text)}；"
-                        f"结束来源: {_md(end_source)}；结束状态: {_md(end_status)}"
-                    ),
-                    (
-                        f"- SSID: {_md(mount.get('ssid') or '—')}；"
-                        f"射频: {_md(mount.get('radio') or '—')}；"
-                        f"BSSID: {_md(mount.get('bssid') or '—')}；VLAN: {_md(vlan)}"
-                    ),
-                    (
-                        f"- 状态：在线 {stats.stats.states['online']}；"
-                        f"已关联无地址 {stats.stats.states['offline']}；"
-                        f"未关联 {stats.stats.states['disconnect']}；"
-                        f"未知 {stats.stats.states['unknown']}"
-                    ),
-                    f"- {_probe_text('DUT', stats.stats.dut)}",
-                    f"- {_probe_text('WAN', stats.stats.wan)}",
-                    (
-                        f"- DNS 成功 {stats.stats.dns_ok} / 有效 {stats.stats.dns_valid}；"
-                        f"耗时均值 {_value_unit(stats.stats.dns_ms.average, 'ms')}"
-                    ),
-                    (
-                        f"- HTTP 可达 {stats.stats.http_reachable} / "
-                        f"有效 {stats.stats.http_valid}；状态码 {_md(http_codes)}；"
-                        f"耗时均值 {_value_unit(stats.stats.http_ms.average, 'ms')}"
-                    ),
-                    f"- 断开次数: {stats.disconnects}",
-                    (
-                        f"- RSSI 均值/最大值: {_value_unit(stats.stats.rssi.average, 'dBm')} / "
-                        f"{_value_unit(stats.stats.rssi.maximum, 'dBm')}"
-                    ),
-                    (
-                        "- 链路速率均值（收/发）: "
-                        f"{_value_unit(stats.stats.rx_rate.average, 'Mbps')} / "
-                        f"{_value_unit(stats.stats.tx_rate.average, 'Mbps')}"
-                    ),
-                    (
-                        "- 已观测速率均值（收/发）: "
-                        f"{_value_unit(stats.stats.rx_mbps.average, 'Mbps')} / "
-                        f"{_value_unit(stats.stats.tx_mbps.average, 'Mbps')}"
-                    ),
-                    (
-                        "- 已观测速率最大（收/发）: "
-                        f"{_value_unit(stats.stats.rx_mbps.maximum, 'Mbps')} / "
-                        f"{_value_unit(stats.stats.tx_mbps.maximum, 'Mbps')}"
-                    ),
-                    (
-                        "- 已观测接口接收增量: "
-                        f"{_bytes(stats.rx_delta if stats.has_counter_pair else None)}；"
-                        "已观测接口发送增量: "
-                        f"{_bytes(stats.tx_delta if stats.has_counter_pair else None)}"
-                    ),
-                    f"- 采样空档: {stats.sample_gaps}；计数器空档: {stats.counter_gaps}",
-                    f"- 观测 IP: {_md(observed_ips)}",
-                    "",
-                    "#### 时间分段",
-                    "",
-                ]
-            )
-            bucket_rows: list[list[Any]] = []
-            empty_start: float | None = None
-            empty_end: float | None = None
-            bucket = math.floor(stats.observable_start / bucket_s) * bucket_s
-            while bucket < stats.observable_end:
-                clipped_start = max(bucket, stats.observable_start)
-                clipped_end = min(bucket + bucket_s, stats.observable_end)
-                if bucket in stats.buckets:
-                    if empty_start is not None and empty_end is not None:
-                        bucket_rows.append(
-                            [
-                                _md(f"{_iso(empty_start)} 至 {_iso(empty_end)}"),
-                                "空档：无数据",
-                                "—",
-                                "—",
-                                "—",
-                                "—",
-                                "—",
-                                "—",
-                                "—",
-                            ]
-                        )
-                        empty_start = empty_end = None
-                    bucket_stats = stats.buckets[bucket]
-                    bucket_rows.append(
-                        [
-                            _md(f"{_iso(clipped_start)} 至 {_iso(clipped_end)}"),
-                            *_common_metric_cells(bucket_stats),
-                        ]
-                    )
-                else:
-                    if empty_start is None:
-                        empty_start = clipped_start
-                    empty_end = clipped_end
-                bucket += bucket_s
-            if empty_start is not None and empty_end is not None:
-                bucket_rows.append(
-                    [
-                        _md(f"{_iso(empty_start)} 至 {_iso(empty_end)}"),
-                        "空档：无数据",
-                        "—",
-                        "—",
-                        "—",
-                        "—",
-                        "—",
-                        "—",
-                        "—",
-                    ]
-                )
-            lines.extend(
-                _table(
-                    [
-                        "UTC 时间桶",
-                        "样本数",
-                        "DUT成功/有效",
-                        "DUT丢包率",
-                        "WAN成功/有效",
-                        "WAN丢包率",
-                        "RSSI",
-                        "接收速率",
-                        "发送速率",
-                    ],
-                    bucket_rows,
-                )
-            )
-            lines.append("")
-
-        lines.extend(["## 业务仿真记录", ""])
-        attempt_rows = []
-        window_rx_total = 0
-        has_window_rx = False
-        for view in attempts:
-            row = view["row"]
-            if not view["clipped"] and view["rx_value"] is not None:
-                window_rx_total += int(view["rx_value"])
-                has_window_rx = True
-            notes: list[str] = []
-            if view["clipped"]:
-                notes.append("部分覆盖")
-                notes.append("不计入窗口内流量合计")
-            if not view["confirmed"]:
-                notes.append("未确认结果")
-            if view["rx_suppressed"]:
-                notes.append("截止后观测值未纳入")
-            rx_value = view["rx_value"]
-            rx_text = _bytes(rx_value)
-            if rx_value is not None and view["clipped"]:
-                rx_text += "（整轮已观测）"
-            attempt_rows.append(
-                [
-                    _md(row["attempt_id"]),
-                    _md(row["device_id"]),
-                    _md(row["client_type"]),
-                    _md(row["index"]),
-                    _md(row["mac"]),
-                    _md(row.get("mount_id") or "未归属"),
-                    _md(_iso(_float_or_none(row["queued_at"]))),
-                    _md(_iso(view["started_at"])),
-                    _md(normalize_target_host(row.get("target_host")) or "—"),
-                    _value_unit(_float_or_none(row.get("rate_mbps")), "Mbps"),
-                    _md(view["status"]),
-                    _md(_iso(_float_or_none(row.get("finished_at"))) if view["confirmed"] else "—"),
-                    "—" if view["exit_code"] is None else str(view["exit_code"]),
-                    _md(_iso(view["observed_at"])),
-                    _md(rx_text),
-                    _md("；".join(notes) or "—"),
-                ]
-            )
-        lines.extend(
-            _table(
-                [
-                    "尝试ID",
-                    "设备",
-                    "类型",
-                    "编号",
-                    "MAC",
-                    "挂载ID",
-                    "排队时间",
-                    "启动时间",
-                    "主机名",
-                    "限速",
-                    "结果",
-                    "结果确认",
-                    "退出码",
-                    "最后观察",
-                    "已观测接口RX增量",
-                    "备注",
-                ],
-                attempt_rows,
-            )
-        )
-        lines.extend(
+    lines.extend(["## 业务仿真记录", ""])
+    attempt_rows = []
+    window_rx_total = 0
+    has_window_rx = False
+    for view in attempts:
+        row = view["row"]
+        if not view["clipped"] and view["rx_value"] is not None:
+            window_rx_total += int(view["rx_value"])
+            has_window_rx = True
+        notes: list[str] = []
+        if view["clipped"]:
+            notes.append("部分覆盖")
+            notes.append("不计入窗口内流量合计")
+        if not view["confirmed"]:
+            notes.append("未确认结果")
+        if view["rx_suppressed"]:
+            notes.append("截止后观测值未纳入")
+        rx_value = view["rx_value"]
+        rx_text = _bytes(rx_value)
+        if rx_value is not None and view["clipped"]:
+            rx_text += "（整轮已观测）"
+        attempt_rows.append(
             [
-                "",
-                f"窗口内业务接口RX增量: {_bytes(window_rx_total if has_window_rx else None)}",
-                "",
-                "## 时间分段与历史观测",
-                "",
-                "### 历史一分钟汇总",
-                "",
+                _md(row["attempt_id"]),
+                _md(row["device_id"]),
+                _md(row["client_type"]),
+                _md(row["index"]),
+                _md(row["mac"]),
+                _md(row.get("mount_id") or "未归属"),
+                _md(_iso(_float_or_none(row["queued_at"]))),
+                _md(_iso(view["started_at"])),
+                _md(normalize_target_host(row.get("target_host")) or "—"),
+                _value_unit(_float_or_none(row.get("rate_mbps")), "Mbps"),
+                _md(view["status"]),
+                _md(_iso(_float_or_none(row.get("finished_at"))) if view["confirmed"] else "—"),
+                "—" if view["exit_code"] is None else str(view["exit_code"]),
+                _md(_iso(view["observed_at"])),
+                _md(rx_text),
+                _md("；".join(notes) or "—"),
             ]
         )
-        rollup_rows = []
-        for key in sorted(rollup_groups):
-            group = rollup_groups[key]
-            device_name = request.device_names.get(
-                group.device_id, group.device_name or group.device_id
-            )
-            rollup_rows.append(
-                [
-                    _md(device_name),
-                    _md(group.client_type),
-                    _md(group.index),
-                    _md(group.mac or "—"),
-                    str(group.minute_count),
-                    _md(f"{_iso(group.first_minute)} 至 {_iso((group.last_minute or 0) + 60)}"),
-                    _percent(group.stats.dut.loss.average),
-                    _percent(group.stats.wan.loss.average),
-                    _value_unit(group.stats.rssi.average, "dBm"),
-                    _value_unit(group.stats.rx_mbps.average, "Mbps"),
-                    _value_unit(group.stats.tx_mbps.average, "Mbps"),
-                ]
-            )
-        lines.extend(
-            _table(
-                [
-                    "设备",
-                    "类型",
-                    "编号",
-                    "MAC",
-                    "分钟数",
-                    "观察时段",
-                    "平均DUT丢包率",
-                    "平均WAN丢包率",
-                    "平均RSSI",
-                    "平均接收速率",
-                    "平均发送速率",
-                ],
-                rollup_rows,
-            )
+    lines.extend(
+        _table(
+            [
+                "尝试ID",
+                "设备",
+                "类型",
+                "编号",
+                "MAC",
+                "挂载ID",
+                "排队时间",
+                "启动时间",
+                "主机名",
+                "限速",
+                "结果",
+                "结果确认",
+                "退出码",
+                "最后观察",
+                "已观测接口RX增量",
+                "备注",
+            ],
+            attempt_rows,
         )
-        lines.extend(["", "### 升级前历史观测", ""])
-        legacy_rows = []
-        for key in sorted(legacy_groups):
-            group = legacy_groups[key]
-            device_name = request.device_names.get(
-                group.device_id, group.device_name or group.device_id
-            )
-            legacy_rows.append(
-                [
-                    _md(device_name),
-                    _md(group.client_type),
-                    _md(group.index),
-                    _md(group.mac or "—"),
-                    str(group.sample_count),
-                    _md(_iso(group.first_observed)),
-                    _md(_iso(group.last_observed)),
-                    _percent(group.stats.dut.loss.average),
-                    _percent(group.stats.wan.loss.average),
-                    _value_unit(group.stats.rssi.average, "dBm"),
-                    _md(
-                        ", ".join(f"{ip}×{count}" for ip, count in sorted(group.stats.ips.items()))
-                        or "—"
-                    ),
-                ]
-            )
-        lines.extend(
-            _table(
-                [
-                    "设备",
-                    "类型",
-                    "编号",
-                    "MAC",
-                    "样本数",
-                    "首次采样",
-                    "最后采样",
-                    "平均DUT丢包率",
-                    "平均WAN丢包率",
-                    "平均RSSI",
-                    "观测IP",
-                ],
-                legacy_rows,
-            )
+    )
+    lines.extend(
+        [
+            "",
+            f"窗口内业务接口RX增量: {_bytes(window_rx_total if has_window_rx else None)}",
+            "",
+            "## 时间分段与历史观测",
+            "",
+            "### 历史一分钟汇总",
+            "",
+        ]
+    )
+    rollup_rows = []
+    for key in sorted(rollup_groups):
+        group = rollup_groups[key]
+        device_name = request.device_names.get(
+            group.device_id, group.device_name or group.device_id
         )
-        lines.extend(["", "### 未归属原始采样", ""])
-        unassigned_rows = []
-        for key in sorted(unassigned_groups):
-            group = unassigned_groups[key]
-            device_name = request.device_names.get(
-                group.device_id, group.device_name or group.device_id
-            )
-            unassigned_rows.append(
-                [
-                    _md(device_name),
-                    _md(group.client_type),
-                    _md(group.index),
-                    _md(group.mac or "—"),
-                    str(group.sample_count),
-                    _md(_iso(group.first_observed)),
-                    _md(_iso(group.last_observed)),
-                    _md("；".join(sorted(group.markers)) or "—"),
-                    _md(
-                        ", ".join(f"{ip}×{count}" for ip, count in sorted(group.stats.ips.items()))
-                        or "—"
-                    ),
-                ]
-            )
-        lines.extend(
-            _table(
-                [
-                    "设备",
-                    "类型",
-                    "编号",
-                    "MAC",
-                    "样本数",
-                    "首次采样",
-                    "最后采样",
-                    "挂载标记",
-                    "观测IP",
-                ],
-                unassigned_rows,
-            )
+        rollup_rows.append(
+            [
+                _md(device_name),
+                _md(group.client_type),
+                _md(group.index),
+                _md(group.mac or "—"),
+                str(group.minute_count),
+                _md(f"{_iso(group.first_minute)} 至 {_iso((group.last_minute or 0) + 60)}"),
+                _percent(group.stats.dut.loss.average),
+                _percent(group.stats.wan.loss.average),
+                _value_unit(group.stats.rssi.average, "dBm"),
+                _value_unit(group.stats.rx_mbps.average, "Mbps"),
+                _value_unit(group.stats.tx_mbps.average, "Mbps"),
+            ]
         )
-        lines.extend(["", "### 原始采样明细", ""])
-        lines.extend(
-            _table(["设备观察时间", "设备", "类型", "编号", "MAC", "状态", "挂载标记"], [])
+    lines.extend(
+        _table(
+            [
+                "设备",
+                "类型",
+                "编号",
+                "MAC",
+                "分钟数",
+                "观察时段",
+                "平均DUT丢包率",
+                "平均WAN丢包率",
+                "平均RSSI",
+                "平均接收速率",
+                "平均发送速率",
+            ],
+            rollup_rows,
         )
-        detail_text = raw_detail.read()
-        report_text = "\n".join(lines) + "\n" + detail_text
-        metadata = {
-            "mounts": len(mount_stats),
-            "raw_samples": raw_count,
-            "rollup_rows": rollup_count,
-            "attempts": len(attempts),
-            "report_from": window_start,
-            "report_to": window_end,
-        }
-        return report_text, metadata
-    finally:
-        raw_detail.close()
+    )
+    lines.extend(["", "### 升级前历史观测", ""])
+    legacy_rows = []
+    for key in sorted(legacy_groups):
+        group = legacy_groups[key]
+        device_name = request.device_names.get(
+            group.device_id, group.device_name or group.device_id
+        )
+        legacy_rows.append(
+            [
+                _md(device_name),
+                _md(group.client_type),
+                _md(group.index),
+                _md(group.mac or "—"),
+                str(group.sample_count),
+                _md(_iso(group.first_observed)),
+                _md(_iso(group.last_observed)),
+                _percent(group.stats.dut.loss.average),
+                _percent(group.stats.wan.loss.average),
+                _value_unit(group.stats.rssi.average, "dBm"),
+                _md(
+                    ", ".join(f"{ip}×{count}" for ip, count in sorted(group.stats.ips.items()))
+                    or "—"
+                ),
+            ]
+        )
+    lines.extend(
+        _table(
+            [
+                "设备",
+                "类型",
+                "编号",
+                "MAC",
+                "样本数",
+                "首次采样",
+                "最后采样",
+                "平均DUT丢包率",
+                "平均WAN丢包率",
+                "平均RSSI",
+                "观测IP",
+            ],
+            legacy_rows,
+        )
+    )
+    lines.extend(["", "### 未归属原始采样", ""])
+    unassigned_rows = []
+    for key in sorted(unassigned_groups):
+        group = unassigned_groups[key]
+        device_name = request.device_names.get(
+            group.device_id, group.device_name or group.device_id
+        )
+        unassigned_rows.append(
+            [
+                _md(device_name),
+                _md(group.client_type),
+                _md(group.index),
+                _md(group.mac or "—"),
+                str(group.sample_count),
+                _md(_iso(group.first_observed)),
+                _md(_iso(group.last_observed)),
+                _md("；".join(sorted(group.markers)) or "—"),
+                _md(
+                    ", ".join(f"{ip}×{count}" for ip, count in sorted(group.stats.ips.items()))
+                    or "—"
+                ),
+            ]
+        )
+    lines.extend(
+        _table(
+            [
+                "设备",
+                "类型",
+                "编号",
+                "MAC",
+                "样本数",
+                "首次采样",
+                "最后采样",
+                "挂载标记",
+                "观测IP",
+            ],
+            unassigned_rows,
+        )
+    )
+    report_text = "\n".join(lines) + "\n"
+    metadata = {
+        "mounts": len(mount_stats),
+        "raw_samples": raw_count,
+        "rollup_rows": rollup_count,
+        "attempts": len(attempts),
+        "report_from": window_start,
+        "report_to": window_end,
+    }
+    return report_text, metadata
 
 
 def _reserve_destination(directory: Path) -> Path:

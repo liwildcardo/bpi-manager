@@ -386,3 +386,34 @@ def test_report_atomic_output_and_markdown_escaping(tmp_path, monkeypatch):
         assert {path.name for path in directory.iterdir()} == paths_before
     finally:
         store.close()
+
+
+def test_report_aggregates_raw_samples_without_emitting_one_line_per_sample(tmp_path):
+    store = MonitorStore(tmp_path / "monitor.sqlite")
+    try:
+        store.insert(
+            [
+                _sample(
+                    100.0 + index,
+                    100.0 + index,
+                    None,
+                    report_observed_at=None,
+                    ip="198.51.100.2",
+                )
+                for index in range(1000)
+            ]
+        )
+        result = write_monitor_report(
+            store,
+            _request(start=100.0, end=1200.0, accepted_at=2000.0),
+            tmp_path / "reports",
+            cancelled=lambda: False,
+        )
+        lines = open(result.path, encoding="utf-8").read().splitlines()
+        text = "\n".join(lines)
+        assert result.raw_samples == 1000
+        assert "原始采样明细" not in text
+        assert len(lines) < 100
+        assert "1000" in text and "升级前历史观测" in text
+    finally:
+        store.close()

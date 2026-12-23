@@ -66,11 +66,12 @@ def _samples(
     count: int = 7,
     bad: bool = False,
     legacy: bool = False,
+    step: float = 5.0,
 ) -> None:
     store.insert(
         [
             {
-                "ts": start + offset * 5.0,
+                "ts": start + offset * step,
                 "device_id": "A",
                 "device_host": "192.0.2.10",
                 "device_name": "设备A",
@@ -91,7 +92,7 @@ def _samples(
                 "rx_bytes": 100 + offset * 10,
                 "tx_bytes": 100 + offset * 5,
                 "report_mount_id": mount_id,
-                "report_observed_at": None if legacy else start + offset * 5.0,
+                "report_observed_at": None if legacy else start + offset * step,
             }
             for offset in range(count)
         ]
@@ -220,5 +221,98 @@ def test_same_mac_generations_are_separate_client_runs(tmp_path):
         assert result.mounts == 2
         assert result.passed_clients == 2
         assert first in text and second in text
+    finally:
+        store.close()
+
+
+def test_verdict_report_starts_with_dut_and_client_conclusions(tmp_path):
+    store = MonitorStore(tmp_path / "monitor.sqlite")
+    try:
+        mount_id = _mount(store, started=1000.0, ended=1031.0)
+        _samples(store, mount_id, start=1000.0)
+        result = write_monitor_report(
+            store,
+            _request(),
+            tmp_path / "reports",
+            cancelled=lambda: False,
+        )
+        text = open(result.path, encoding="utf-8").read()
+        assert text.startswith("# DUT 测试报告")
+        assert "## 测试结论" in text and "设备A" in text and "通过" in text
+        assert "## 客户端结果" in text
+    finally:
+        store.close()
+
+
+def test_report_has_no_raw_sample_or_minute_bucket_sections(tmp_path):
+    store = MonitorStore(tmp_path / "monitor.sqlite")
+    try:
+        mount_id = _mount(store, started=1000.0, ended=1031.0)
+        _samples(store, mount_id, start=1000.0)
+        result = write_monitor_report(
+            store,
+            _request(),
+            tmp_path / "reports",
+            cancelled=lambda: False,
+        )
+        text = open(result.path, encoding="utf-8").read()
+        assert "原始采样明细" not in text
+        assert "#### 时间分段" not in text
+    finally:
+        store.close()
+
+
+def test_failure_reasons_show_actual_values_and_thresholds(tmp_path):
+    store = MonitorStore(tmp_path / "monitor.sqlite")
+    try:
+        mount_id = _mount(store, started=1000.0, ended=1031.0)
+        _samples(store, mount_id, start=1000.0, bad=True)
+        result = write_monitor_report(
+            store,
+            _request(),
+            tmp_path / "reports",
+            cancelled=lambda: False,
+        )
+        text = open(result.path, encoding="utf-8").read()
+        assert result.verdict == "fail"
+        assert "## 异常与待确认详情" in text
+        assert "WAN" in text and "0.0%" in text and "95.0%" in text
+    finally:
+        store.close()
+
+
+def test_legacy_data_cannot_create_pass_and_does_not_expand_report(tmp_path):
+    store = MonitorStore(tmp_path / "monitor.sqlite")
+    try:
+        _samples(store, None, start=800.0, count=1000, legacy=True, step=0.1)
+        result = write_monitor_report(
+            store,
+            _request(),
+            tmp_path / "reports",
+            cancelled=lambda: False,
+        )
+        text = open(result.path, encoding="utf-8").read()
+        assert result.raw_samples == 1000
+        assert result.verdict != "pass"
+        assert len(text.splitlines()) < 100
+        assert text.startswith("# DUT 测试报告")
+    finally:
+        store.close()
+
+
+def test_open_mount_at_cutoff_is_a_note_not_automatic_inconclusive(tmp_path):
+    store = MonitorStore(tmp_path / "monitor.sqlite")
+    try:
+        mount_id = _mount(store, started=1000.0, ended=None)
+        _samples(store, mount_id, start=1000.0)
+        result = write_monitor_report(
+            store,
+            _request(end=1031.0),
+            tmp_path / "reports",
+            cancelled=lambda: False,
+        )
+        text = open(result.path, encoding="utf-8").read()
+        assert "尚未确认结束" in text
+        assert "客户端结论 | 通过" in text
     finally:
         store.close()

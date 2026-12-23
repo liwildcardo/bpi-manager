@@ -79,7 +79,7 @@ def _wait(job):
 
 
 def _mount_section(text, mount_id):
-    return next(section for section in text.split("### ") if mount_id in section)
+    return [line for line in text.splitlines() if mount_id in line][-1]
 
 
 def test_wired_sampler_keeps_confirmed_mount_in_markdown(monkeypatch, tmp_path):
@@ -141,7 +141,7 @@ def test_wired_sampler_keeps_confirmed_mount_in_markdown(monkeypatch, tmp_path):
         )
         text = open(result.path, encoding="utf-8").read()
         assert result.raw_samples == 1 and "历史 0，未归属 0" in text
-        assert "原始样本数: 1" in _mount_section(text, mount_id)
+        assert "样本 1" in _mount_section(text, mount_id)
     finally:
         store.close()
 
@@ -477,9 +477,9 @@ def test_business_window_cutoff_and_rx_visibility(tmp_path):
         text = open(result.path, encoding="utf-8").read()
         assert "12345" not in text
         clipped_line = next(line for line in text.splitlines() if "clipped-queued" in line)
-        assert "部分覆盖" in clipped_line
+        assert "窗口裁切" in clipped_line
         assert "boundary-finished" not in text
-        assert "窗口内业务接口RX增量: —" in text
+        assert "已观测接口接收增量: —" in text
     finally:
         store.close()
 
@@ -515,6 +515,17 @@ def test_mount_report_shows_provenance_observation_boundary_and_cutoff(tmp_path)
             source="deleted",
             complete=True,
         )
+        import sqlite3
+
+        conn = sqlite3.connect(store.path)
+        try:
+            conn.execute(
+                "UPDATE client_mounts SET ended_at = NULL, end_source = NULL WHERE mount_id = ?",
+                (open_id,),
+            )
+            conn.commit()
+        finally:
+            conn.close()
         result = write_monitor_report(
             store,
             _request(start=100.0, end=320.0, accepted_at=400.0),

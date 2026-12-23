@@ -712,7 +712,7 @@ def test_long_gap_rates_are_not_averaged_from_stored_input(tmp_path):
             cancelled=lambda: False,
         )
         text = open(result.path, encoding="utf-8").read()
-        assert "已观测速率均值（收/发）: —" in text
+        assert "已观测速率（均值）（收/发）: —" in text
         assert "64 Mbps" not in text
     finally:
         store.close()

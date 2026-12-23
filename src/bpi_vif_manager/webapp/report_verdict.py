@@ -197,9 +197,7 @@ def _probe_check(name: str, probe: ProbeEvidence, required: bool) -> CheckResult
     )
 
 
-def _availability_check(
-    name: str, success: int, valid: int, required: bool
-) -> CheckResult:
+def _availability_check(name: str, success: int, valid: int, required: bool) -> CheckResult:
     if not required:
         return CheckResult(name, "not_applicable", "不适用")
     if valid < MIN_VALID_SAMPLES:
@@ -217,14 +215,13 @@ def _availability_check(
 def _business_check(attempts: tuple[BusinessEvidence, ...]) -> CheckResult:
     if not attempts:
         return CheckResult("business_downloads", "not_applicable", "未执行")
-    unconfirmed = [
-        attempt for attempt in attempts if not attempt.confirmed or attempt.clipped
-    ]
+    unconfirmed = [attempt for attempt in attempts if not attempt.confirmed or attempt.clipped]
     if unconfirmed:
+        attempt_ids = "、".join(attempt.attempt_id for attempt in unconfirmed)
         return CheckResult(
             "business_downloads",
             "inconclusive",
-            f"未确认或窗口裁切的下载尝试 {len(unconfirmed)} 次",
+            f"未确认或窗口裁切的下载尝试 {len(unconfirmed)} 次（{attempt_ids}）",
             len(unconfirmed),
             0,
         )
@@ -237,10 +234,11 @@ def _business_check(attempts: tuple[BusinessEvidence, ...]) -> CheckResult:
         or attempt.rx_bytes_delta <= 0
     ]
     if failed:
+        attempt_ids = "、".join(attempt.attempt_id for attempt in failed)
         return CheckResult(
             "business_downloads",
             "fail",
-            f"下载失败或无有效 RX 增量 {len(failed)} 次",
+            f"下载失败或无有效 RX 增量 {len(failed)} 次（{attempt_ids}）",
             len(failed),
             0,
         )
@@ -253,9 +251,7 @@ def evaluate_client(evidence: ClientEvidence) -> ClientVerdict:
         *_association_checks(evidence),
         _probe_check("dut_gateway", evidence.dut, True),
         _probe_check("wan", evidence.wan, evidence.wan_required),
-        _availability_check(
-            "dns", evidence.dns_success, evidence.dns_valid, evidence.dns_required
-        ),
+        _availability_check("dns", evidence.dns_success, evidence.dns_valid, evidence.dns_required),
         _availability_check(
             "http", evidence.http_reachable, evidence.http_valid, evidence.http_required
         ),

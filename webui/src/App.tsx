@@ -71,21 +71,21 @@ function readPageFromHash(): PageKey {
 }
 
 /** Route the active page to its component (Tasks 9–13; every page is real). */
-function renderPage(page: PageKey, onNavigate: (page: PageKey) => void): JSX.Element {
+function renderPage(page: Exclude<PageKey, 'logs'>, onNavigate: (page: PageKey) => void): JSX.Element {
   if (page === 'overview') return <OverviewTab onNavigate={onNavigate} />;
   if (page === 'devices') return <DevicesTab />;
   if (page === 'wireless') return <WirelessTab onNavigate={onNavigate} />;
   if (page === 'wired') return <WiredTab onNavigate={onNavigate} />;
   if (page === 'simulation') return <SimulationTab onNavigate={onNavigate} />;
   if (page === 'monitor') return <MonitorTab onNavigate={onNavigate} />;
-  if (page === 'capture') return <CaptureTab onNavigate={onNavigate} />;
-  return <LogsTab onNavigate={onNavigate} />;
+  return <CaptureTab onNavigate={onNavigate} />;
 }
 
 function LocalizedApp(): JSX.Element {
   const { lang } = useI18n();
   const [themeMode, setThemeModeState] = useState<ThemeMode>(initialTheme);
   const [page, setPage] = useState<PageKey>(readPageFromHash);
+  const [reportVisited, setReportVisited] = useState(page === 'logs');
 
   useEffect(() => {
     document.title = 'VIFLEET';
@@ -144,6 +144,7 @@ function LocalizedApp(): JSX.Element {
   useEffect(() => {
     const body = document.querySelector<HTMLElement>('.main__body');
     if (body) body.scrollTop = 0;
+    if (page === 'logs') setReportVisited(true);
   }, [page]);
 
   return (
@@ -163,7 +164,12 @@ function LocalizedApp(): JSX.Element {
                 <ChannelStrip onNavigate={navigate} />
                 <div className="main__body">
                   <CloseHintBanner />
-                  {renderPage(page, navigate)}
+                  {page !== 'logs' && renderPage(page, navigate)}
+                  {(reportVisited || page === 'logs') && (
+                    <div hidden={page !== 'logs'}>
+                      <LogsTab onNavigate={navigate} />
+                    </div>
+                  )}
                 </div>
                 <FleetLogPanel />
               </main>

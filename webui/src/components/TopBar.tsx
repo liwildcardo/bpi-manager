@@ -279,7 +279,7 @@ export default function TopBar({ onNavigate }: TopBarProps): JSX.Element {
     jobScopeRef.current = scopeKeyRef.current;
     setAgg(null);
     try {
-      const job = await apiFleetSimStart(cfg);
+      const job = await apiFleetSimStart(cfg, scope.ids);
       // Share the per-device start timestamps with the simulation page, so a
       // run started from the top bar still fills its progress table.
       const perDevice = perDeviceFromResult(job.result);
@@ -326,7 +326,7 @@ export default function TopBar({ onNavigate }: TopBarProps): JSX.Element {
     setLocalBusy('stop');
     localBusyRef.current = 'stop';
     try {
-      const job = await apiFleetSimStop(type);
+      const job = await apiFleetSimStop(type, scope.ids);
       const next = aggregateFromResult(job.result);
       setAgg(null);
       // The fan-out job can finish with per-device failures: never report a

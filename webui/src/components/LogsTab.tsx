@@ -123,13 +123,13 @@ export default function LogsTab({ onNavigate }: LogsTabProps): JSX.Element {
 
   const onGenerate = async () => {
     if (busy || emptyScope || rangeError !== null) return;
-    const payload: MonitorReportPayload = { client_type: clientType };
+    const payload: MonitorReportPayload = { client_type: clientType, device_ids: scoped.map((d) => d.id) };
     if (rangeMode === 'custom') {
       if (fromEpoch === null || toEpoch === null) return;
       payload.from = fromEpoch;
       payload.to = toEpoch;
     }
-    const devices = scoped.length;
+    const devices = payload.device_ids.length;
     setBusy(true);
     setJobState('queued');
     setError(null);

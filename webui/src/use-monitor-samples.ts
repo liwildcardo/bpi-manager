@@ -65,6 +65,7 @@ export interface MonitorSamplesState {
   /** True while a history request for the current scope is in flight. */
   loading: boolean;
   error: string | null;
+  inventoryIncomplete: boolean;
   reload: () => void;
 }
 
@@ -100,6 +101,11 @@ export function useMonitorSamples(scopedIds: string[]): MonitorSamplesState {
     subscribe: subscribeWired,
   });
   const clientsSettled = vifs.settled && wired.settled;
+  const { statusByDevice: vifStatus } = vifs;
+  const { statusByDevice: wiredStatus } = wired;
+  const inventoryIncomplete = scopedIds.some(
+    (id) => vifStatus[id] === 'error' || wiredStatus[id] === 'error'
+  );
   const liveClients = useMemo(() => {
     const map = new Map<string, string>();
     for (const row of vifs.rows) {
@@ -118,8 +124,11 @@ export function useMonitorSamples(scopedIds: string[]): MonitorSamplesState {
   }, [vifs.rows, wired.rows]);
 
   const visibleSamples = useMemo(
-    () => (clientsSettled ? filterLiveClientSamples(samples, liveClients) : samples),
-    [samples, clientsSettled, liveClients]
+    () => filterLiveClientSamples(samples, liveClients, (sample) => {
+      const status = sample.client_type === 'wireless' ? vifStatus : wiredStatus;
+      return status[sample.device_id] === 'ready';
+    }),
+    [samples, liveClients, vifStatus, wiredStatus]
   );
 
   // ── Seed history on mount / scope change / reload ──
@@ -233,8 +242,9 @@ export function useMonitorSamples(scopedIds: string[]): MonitorSamplesState {
       samples: visibleSamples,
       loading: loading || pendingScope || !clientsSettled,
       error,
+      inventoryIncomplete,
       reload,
     }),
-    [visibleSamples, loading, pendingScope, clientsSettled, error, reload]
+    [visibleSamples, loading, pendingScope, clientsSettled, error, inventoryIncomplete, reload]
   );
 }

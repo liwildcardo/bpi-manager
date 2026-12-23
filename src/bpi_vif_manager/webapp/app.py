@@ -110,7 +110,11 @@ class FleetExportBody(BaseModel):
     client_type: str = "all"
 
 
-class FleetMonitorReportBody(BaseModel):
+class FleetScopedActionBody(BaseModel):
+    device_ids: list[str] | None = None
+
+
+class FleetMonitorReportBody(FleetScopedActionBody):
     """Body of ``POST /api/fleet/monitor-report`` (optional lifetime range)."""
 
     client_type: str = "all"
@@ -124,7 +128,7 @@ class FleetMonitorReportOpenBody(BaseModel):
     path: str
 
 
-class FleetSimStartBody(BaseModel):
+class FleetSimStartBody(FleetScopedActionBody):
     """Body of ``POST /api/fleet/sim/start``: fan out one simulation start."""
 
     client_type: Literal["wired", "wireless"] = "wired"
@@ -133,7 +137,7 @@ class FleetSimStartBody(BaseModel):
     indices: list[int] | Literal["all"] = "all"
 
 
-class FleetSimStopBody(BaseModel):
+class FleetSimStopBody(FleetScopedActionBody):
     """Body of ``POST /api/fleet/sim/stop``: one client type across the scope."""
 
     client_type: Literal["wired", "wireless"] = "wired"
@@ -448,10 +452,7 @@ def create_app(fleet: FleetManager) -> FastAPI:
 
     @app.post("/api/fleet/sim/start")
     def fleet_sim_start(body: FleetSimStartBody) -> JSONResponse:
-        # Snapshot the scope while handling the request (same rule as export):
-        # a scope change after acceptance must not alter this fan-out.
-        device_ids = fleet.scope()
-
+        # Fanout snapshots the explicit selection (or the legacy shared scope) before queuing.
         def _start() -> dict:
             job = fleet.fanout(
                 "fleet_sim_start",
@@ -461,7 +462,7 @@ def create_app(fleet: FleetManager) -> FastAPI:
                     ),
                     "started_at": time.time(),
                 },
-                device_ids=device_ids,
+                device_ids=body.device_ids,
             )
             return {"job_id": job.id}
 
@@ -469,13 +470,11 @@ def create_app(fleet: FleetManager) -> FastAPI:
 
     @app.post("/api/fleet/sim/stop")
     def fleet_sim_stop(body: FleetSimStopBody) -> JSONResponse:
-        device_ids = fleet.scope()
-
         def _stop() -> dict:
             job = fleet.fanout(
                 "fleet_sim_stop",
                 lambda s: s.simulation_stop(body.client_type),
-                device_ids=device_ids,
+                device_ids=body.device_ids,
             )
             return {"job_id": job.id}
 
@@ -601,7 +600,15 @@ def create_app(fleet: FleetManager) -> FastAPI:
                 return err("from and to must be finite numbers", code="invalid_report_range")
             if float(body.from_) >= float(body.to):
                 return err("from must be earlier than to", code="invalid_report_range")
-        device_ids = list(fleet.scope())
+        if body.device_ids is None:
+            device_ids = fleet.scope()
+        else:
+            device_ids = list(dict.fromkeys(body.device_ids))
+            try:
+                for device_id in device_ids:
+                    fleet.get(device_id)
+            except DeviceNotFound as error:
+                return err(str(error), code="not_found")
         if not device_ids:
             return err("no devices are in scope", code="empty_report_scope")
 

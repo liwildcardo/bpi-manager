@@ -4,7 +4,7 @@
  * and reports the selected absolute path back to the caller.
  */
 
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { Button, Modal, Space, Typography } from 'antd';
 import { ApiError, apiGetDirRoots, apiListDir } from '../fleet-api';
 import { useI18n } from '../i18n';
@@ -45,7 +45,7 @@ function DirPickerBody({
   return (
     <Space direction="vertical" size={12} style={{ width: '100%' }}>
       <Space wrap style={{ width: '100%' }}>
-        <Button onClick={onUp} disabled={path === null}>
+        <Button onClick={onUp} disabled={loading || path === null}>
           {t('cap_browse_up')}
         </Button>
         <Text className="mono" type="secondary">
@@ -75,7 +75,7 @@ function DirPickerBody({
         </Space>
       )}
       <Space>
-        <Button type="primary" disabled={path === null} onClick={onSelect}>
+        <Button type="primary" disabled={loading || error !== null || path === null} onClick={onSelect}>
           {t('cap_browse_select')}
         </Button>
         <Button onClick={onCancel}>{t('cap_browse_cancel')}</Button>
@@ -97,37 +97,46 @@ interface View {
   dirs: string[];
 }
 
+const emptyView: View = { path: null, parent: null, roots: [], dirs: [] };
+
 export default function DirPickerModal({ open, onSelect, onCancel }: DirPickerModalProps) {
   const { t } = useI18n();
-  const [view, setView] = useState<View>({ path: null, parent: null, roots: [], dirs: [] });
+  const [view, setView] = useState<View>(emptyView);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const requestRef = useRef(0);
 
   const load = useCallback(async (path: string | null) => {
+    const request = ++requestRef.current;
     setLoading(true);
     setError(null);
     try {
-      if (path === null) {
-        const { roots } = await apiGetDirRoots();
-        setView({ path: null, parent: null, roots, dirs: [] });
-      } else {
-        const listing = await apiListDir(path);
-        setView({ path: listing.path, parent: listing.parent, roots: [], dirs: listing.dirs });
-      }
+      const next = path === null
+        ? { ...emptyView, ...(await apiGetDirRoots()) }
+        : { ...emptyView, ...(await apiListDir(path)) };
+      if (request === requestRef.current) setView(next);
     } catch (e) {
-      setError(e instanceof ApiError ? e.message : String(e));
+      if (request === requestRef.current) setError(e instanceof ApiError ? e.message : String(e));
     } finally {
-      setLoading(false);
+      if (request === requestRef.current) setLoading(false);
     }
   }, []);
 
   // Opening always starts at the roots view.
   useEffect(() => {
-    if (open) void load(null);
+    if (!open) return;
+    setView(emptyView);
+    void load(null);
+    return () => { requestRef.current += 1; };
   }, [open, load]);
 
+  const close = () => {
+    requestRef.current += 1;
+    onCancel();
+  };
+
   return (
-    <Modal open={open} title={t('cap_browse_title')} footer={null} onCancel={onCancel}>
+    <Modal open={open} title={t('cap_browse_title')} footer={null} onCancel={close}>
       <DirPickerBody
         path={view.path}
         roots={view.roots}
@@ -137,9 +146,9 @@ export default function DirPickerModal({ open, onSelect, onCancel }: DirPickerMo
         onEnter={(p) => void load(p)}
         onUp={() => void load(view.parent)}
         onSelect={() => {
-          if (view.path !== null) onSelect(view.path);
+          if (!loading && error === null && view.path !== null) onSelect(view.path);
         }}
-        onCancel={onCancel}
+        onCancel={close}
       />
     </Modal>
   );

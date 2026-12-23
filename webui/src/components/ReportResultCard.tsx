@@ -40,7 +40,7 @@ export function ReportResultCard({
   return (
     <div className="logs__result" data-logs-result="1" data-logs-result-kind={rangeKind}>
       <div className="logs__result-about" data-logs-result-meta="1">
-        {modeLabel} · {clientLabel} · {devices} 台设备 · {rangeText}
+        {t('logs_result_meta', { mode: modeLabel, clients: clientLabel, devices, range: rangeText })}
       </div>
       <div className="logs__stats">
         {stats.map((stat) => (

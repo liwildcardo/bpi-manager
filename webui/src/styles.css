@@ -1384,7 +1384,7 @@ body {
     gap: 2px;
     overflow-x: auto;
     overflow-y: hidden;
-    scrollbar-width: none;
+    scrollbar-width: thin;
   }
 
   .navrail__item {
@@ -3916,6 +3916,23 @@ body {
   .k3__bracket {
     padding-left: 8px;
     padding-right: 8px;
+  }
+}
+
+@media (max-width: 620px) {
+  .navrail {
+    flex-wrap: wrap;
+    gap: 5px;
+  }
+
+  .navrail__nav {
+    flex: 1 0 100%;
+  }
+
+  .navrail__foot {
+    margin-left: auto;
+    padding-left: 0;
+    border-left: 0;
   }
 }
 

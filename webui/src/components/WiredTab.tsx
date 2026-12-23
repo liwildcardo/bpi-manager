@@ -504,7 +504,7 @@ export default function WiredTab({ onNavigate }: WiredTabProps): JSX.Element {
           <Table<WiredRow>
             className="clients__table"
             size="small"
-            rowKey={(record) => clientRowKey(record.device_id, record.index)}
+            rowKey={(record) => clientRowKey(record.device_id, record.index, record.macaddr)}
             columns={columns}
             dataSource={rows}
             pagination={false}

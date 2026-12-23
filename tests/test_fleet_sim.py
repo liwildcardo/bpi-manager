@@ -220,6 +220,19 @@ def test_fleet_sim_stop_fans_out(api: FleetApi):
         assert api.session(device_id).stop_calls == ["wireless"]
 
 
+@pytest.mark.parametrize("submit", [start_sim, stop_sim], ids=["start", "stop"])
+def test_fleet_sim_explicit_targets_override_unconfirmed_scope(api: FleetApi, submit):
+    old, chosen = api.ids
+    api.fleet.set_scope([old])
+    response = submit(api, device_ids=[chosen, chosen])
+    assert response["ok"], response
+    job = wait_job(api.client, response["data"]["job_id"])
+    assert job["state"] == "done"
+    assert list(job["result"]["per_device"]) == [chosen]
+    assert old not in api.sessions
+    assert api.fleet.scope() == [old]
+
+
 def _defer_fleet_jobs(api: FleetApi, monkeypatch, kind: str):
     """Capture the submitted fan-out job so the test can run it later."""
     pending: list[tuple[Job, object]] = []

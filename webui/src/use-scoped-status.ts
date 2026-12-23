@@ -8,7 +8,7 @@
  *   - SSE batches (`vifs` / `wired`, tagged with `device_id`) replace that
  *     device's rows as they arrive;
  *   - devices that leave scope drop their rows and their selection;
- *   - checkbox selection is keyed by `(device_id, index)` and exposed grouped
+ *   - checkbox selection is keyed by device, index and MAC, and exposed grouped
  *     per device so callers can fan out per-device index lists.
  *
  * Loads are guarded by a per-device token + the current scope so a slow
@@ -19,11 +19,14 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type Key } from 'react';
 
 /** Composite row key: the same VIF / wired index exists on every device. */
-export function clientRowKey(deviceId: string, index: number): string {
-  return `${deviceId}:${index}`;
+export function clientRowKey(deviceId: string, index: number, mac: string): string {
+  return `${deviceId}:${index}:${(mac ?? '').replace(/[^0-9a-f]/gi, '').toLowerCase()}`;
 }
 
-export interface ScopedStatusOptions<T extends { index: number }> {
+type ClientIdentity = { index: number; macaddr: string };
+type InventoryStatus = 'ready' | 'error';
+
+export interface ScopedStatusOptions<T extends ClientIdentity> {
   /** Ids currently in scope, in scope order. */
   scopedIds: string[];
   /** Fetch the current rows of one device (`GET …/status`). */
@@ -32,7 +35,7 @@ export interface ScopedStatusOptions<T extends { index: number }> {
   subscribe: (handler: (deviceId: string, items: T[]) => void) => () => void;
 }
 
-export interface ScopedStatusResult<T extends { index: number }> {
+export interface ScopedStatusResult<T extends ClientIdentity> {
   /** Merged rows in scope order, each tagged with its `device_id`. */
   rows: (T & { device_id: string })[];
   /** Re-fetch one device's rows (keeps the current rows on failure). */
@@ -52,9 +55,11 @@ export interface ScopedStatusResult<T extends { index: number }> {
    * "no clients" apart from "inventory not loaded yet".
    */
   settled: boolean;
+  /** Only a successful status snapshot can establish that a client is absent. */
+  statusByDevice: Record<string, InventoryStatus | undefined>;
 }
 
-export function useScopedStatus<T extends { index: number }>(
+export function useScopedStatus<T extends ClientIdentity>(
   options: ScopedStatusOptions<T>
 ): ScopedStatusResult<T> {
   const { scopedIds } = options;
@@ -67,7 +72,7 @@ export function useScopedStatus<T extends { index: number }>(
   const scopeKey = scopedIds.join('\u0001');
 
   const [rowsByDevice, setRowsByDevice] = useState<Record<string, T[]>>({});
-  const [settledByDevice, setSettledByDevice] = useState<Record<string, boolean>>({});
+  const [statusByDevice, setStatusByDevice] = useState<Record<string, InventoryStatus>>({});
   const [selectedKeys, setSelectedKeysState] = useState<string[]>([]);
   // Per-device load token: bumped by every load and invalidated by SSE. A
   // response is applied only while its token is still current.
@@ -76,8 +81,8 @@ export function useScopedStatus<T extends { index: number }>(
   // Scope membership from the previous scope effect run.
   const prevScopeRef = useRef<string[]>([]);
 
-  const markSettled = useCallback((deviceId: string) => {
-    setSettledByDevice((prev) => (prev[deviceId] ? prev : { ...prev, [deviceId]: true }));
+  const markStatus = useCallback((deviceId: string, status: InventoryStatus) => {
+    setStatusByDevice((prev) => (prev[deviceId] === status ? prev : { ...prev, [deviceId]: status }));
   }, []);
 
   // ── Scope membership: drop what left, seed what entered ──
@@ -89,15 +94,9 @@ export function useScopedStatus<T extends { index: number }>(
     const left = prev.filter((id) => !wanted.has(id));
     if (left.length > 0) {
       for (const id of left) delete tokenRef.current[id];
-      setSettledByDevice((current) => {
-        let changed = false;
-        const next: Record<string, boolean> = {};
-        for (const [id, value] of Object.entries(current)) {
-          if (wanted.has(id)) next[id] = value;
-          else changed = true;
-        }
-        return changed ? next : current;
-      });
+      setStatusByDevice((current) =>
+        Object.fromEntries(Object.entries(current).filter(([id]) => wanted.has(id)))
+      );
       setRowsByDevice((current) => {
         let changed = false;
         const next: Record<string, T[]> = {};
@@ -119,7 +118,7 @@ export function useScopedStatus<T extends { index: number }>(
           if (tokenRef.current[id] !== token || !scopeRef.current.includes(id)) return;
           delete tokenRef.current[id];
           setRowsByDevice((current) => ({ ...current, [id]: items }));
-          markSettled(id);
+          markStatus(id, 'ready');
         })
         .catch(() => {
           if (tokenRef.current[id] !== token || !scopeRef.current.includes(id)) return;
@@ -127,11 +126,11 @@ export function useScopedStatus<T extends { index: number }>(
           // No rows for a device whose status fetch failed (usually offline):
           // the table simply shows nothing for it until an SSE batch or an
           // explicit refresh fills it in.
-          markSettled(id);
+          markStatus(id, 'error');
         });
     }
     // `scopeKey` is the membership identity; the callbacks live in `optsRef`.
-  }, [scopeKey]);
+  }, [scopeKey, markStatus]);
 
   // ── SSE: replace the device's rows in place ──
   useEffect(() => {
@@ -141,16 +140,16 @@ export function useScopedStatus<T extends { index: number }>(
       // flight for this device: discard that response.
       delete tokenRef.current[deviceId];
       setRowsByDevice((current) => ({ ...current, [deviceId]: items }));
-      markSettled(deviceId);
+      markStatus(deviceId, 'ready');
     });
-  }, [markSettled]);
+  }, [markStatus]);
 
   const replaceDevice = useCallback((deviceId: string, items: T[]) => {
     if (!scopeRef.current.includes(deviceId)) return;
     delete tokenRef.current[deviceId];
     setRowsByDevice((current) => ({ ...current, [deviceId]: items }));
-    markSettled(deviceId);
-  }, [markSettled]);
+    markStatus(deviceId, 'ready');
+  }, [markStatus]);
 
   const reload = useCallback(async (deviceId: string): Promise<void> => {
     if (!scopeRef.current.includes(deviceId)) return;
@@ -161,13 +160,14 @@ export function useScopedStatus<T extends { index: number }>(
       if (tokenRef.current[deviceId] !== token || !scopeRef.current.includes(deviceId)) return;
       delete tokenRef.current[deviceId];
       setRowsByDevice((current) => ({ ...current, [deviceId]: items }));
-      markSettled(deviceId);
+      markStatus(deviceId, 'ready');
     } catch {
       // Keep the current view on a failed status probe.
-      if (tokenRef.current[deviceId] === token) delete tokenRef.current[deviceId];
-      markSettled(deviceId);
+      if (tokenRef.current[deviceId] !== token || !scopeRef.current.includes(deviceId)) return;
+      delete tokenRef.current[deviceId];
+      markStatus(deviceId, 'error');
     }
-  }, [markSettled]);
+  }, [markStatus]);
 
   const reloadMany = useCallback(
     async (deviceIds: string[]): Promise<void> => {
@@ -190,7 +190,7 @@ export function useScopedStatus<T extends { index: number }>(
   }, [rowsByDevice, scopeKey]);
 
   const rowKeySet = useMemo(
-    () => new Set(rows.map((row) => clientRowKey(row.device_id, row.index))),
+    () => new Set(rows.map((row) => clientRowKey(row.device_id, row.index, row.macaddr))),
     [rows]
   );
 
@@ -207,22 +207,25 @@ export function useScopedStatus<T extends { index: number }>(
     setSelectedKeysState(keys.map((key) => String(key)));
   }, []);
 
+  const validSelectedKeys = useMemo(
+    () => selectedKeys.filter((key) => rowKeySet.has(key)), [selectedKeys, rowKeySet]
+  );
   const selectedByDevice = useMemo(() => {
     const groups = new Map<string, number[]>();
-    if (selectedKeys.length === 0) return groups;
-    const wanted = new Set(selectedKeys);
+    if (validSelectedKeys.length === 0) return groups;
+    const wanted = new Set(validSelectedKeys);
     for (const row of rows) {
-      if (!wanted.has(clientRowKey(row.device_id, row.index))) continue;
+      if (!wanted.has(clientRowKey(row.device_id, row.index, row.macaddr))) continue;
       const list = groups.get(row.device_id);
       if (list) list.push(row.index);
       else groups.set(row.device_id, [row.index]);
     }
     return groups;
-  }, [rows, selectedKeys]);
+  }, [rows, validSelectedKeys]);
 
   const settled = useMemo(
-    () => scopedIds.every((id) => settledByDevice[id] === true),
-    [scopedIds, settledByDevice]
+    () => scopedIds.every((id) => statusByDevice[id] !== undefined),
+    [scopedIds, statusByDevice]
   );
 
   return {
@@ -230,9 +233,10 @@ export function useScopedStatus<T extends { index: number }>(
     reload,
     reloadMany,
     replaceDevice,
-    selectedKeys,
+    selectedKeys: validSelectedKeys,
     setSelectedKeys,
     selectedByDevice,
     settled,
+    statusByDevice,
   };
 }

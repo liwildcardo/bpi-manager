@@ -492,10 +492,15 @@ export function buildClientRows(
  */
 export function filterLiveClientSamples(
   samples: readonly MonitorSample[],
-  liveClients: ReadonlyMap<string, string>
+  liveClients: ReadonlyMap<string, string>,
+  inventoryKnown: (sample: MonitorSample) => boolean = () => true
 ): MonitorSample[] {
   const out: MonitorSample[] = [];
   for (const sample of samples) {
+    if (!inventoryKnown(sample)) {
+      out.push(sample);
+      continue;
+    }
     const key = monitorClientKey(sample);
     if (!liveClients.has(key)) continue;
     const liveMac = (liveClients.get(key) ?? '').toLowerCase();

@@ -572,20 +572,23 @@ def test_readouts_strip_state_whitespace():
     assert readouts["关联/DHCP 在线比例"] == "100%"
 
 
-def test_javascript_replaces_initial_dut_options_instead_of_duplicating(tmp_path):
+def test_javascript_filters_all_charts_readouts_and_timeline(tmp_path):
     store = MonitorStore(tmp_path / "monitor.sqlite")
     try:
         mount_id = _mount(store)
-        store.insert([_row(mount_id, 20.0)])
+        store.insert([_row(mount_id, 20.0), _row(mount_id, 25.0, state="disconnect")])
         result = write_monitor_report(
-            store, _request(), tmp_path / "reports", cancelled=lambda: False
+            store,
+            _request(device_ids=("A", "B"), device_names={"A": "设备A", "B": "设备B"}),
+            tmp_path / "reports",
+            cancelled=lambda: False,
         )
         html = open(result.html_path, encoding="utf-8").read()
         initial_options = re.findall(
             r'<option value="([^"]+)">([^<]*)</option>',
             re.search(r'<select id="dut-select">(.*?)</select>', html).group(1),
         )
-        assert [value for value, _label in initial_options] == ["all", "A"]
+        assert [value for value, _label in initial_options] == ["all", "A", "B"]
         script = re.search(r"<script>(.*?)</script>", html, re.S).group(1)
         harness = r"""
 const vm = require('node:vm');
@@ -595,13 +598,15 @@ const initialOptions = JSON.parse(fs.readFileSync(process.argv[3], 'utf8'));
 function element(id) {
   return {
     id, value: 'all', innerHTML: '', children: [], listeners: {},
+    get options() { return this.children; },
     appendChild(node) { this.children.push(node); },
     addEventListener(name, handler) { this.listeners[name] = handler; },
   };
 }
 const ids = [
-  'dut-select','client-select','readouts','chart-success',
-  'chart-probe','chart-throughput','event-list'
+  'dut-select','client-select','active-scope','readouts','chart-success',
+  'chart-rtt','chart-loss','chart-throughput','event-list','event-kinds',
+  'rtt-readouts','loss-readouts','throughput-readouts'
 ];
 const elements = Object.fromEntries(ids.map(id => [id, element(id)]));
 elements['dut-select'].children = initialOptions;
@@ -616,16 +621,28 @@ if (elements['dut-select'].children.length !== initialOptions.length) {
   throw new Error('DUT options changed');
 }
 if (elements['dut-select'].value !== 'all') throw new Error('DUT selection lost');
-if (!elements['chart-success'].innerHTML.includes('<svg')) throw new Error('chart missing');
-elements['chart-success'].innerHTML = 'sentinel';
 elements['dut-select'].value = 'A';
 elements['dut-select'].listeners.change();
 if (elements['dut-select'].children.length !== initialOptions.length) {
   throw new Error('DUT options lost on change');
 }
-if (elements['chart-success'].innerHTML === 'sentinel') {
-  throw new Error('DUT change did not update chart');
+const client = elements['client-select'];
+if (client.options.length !== 2) throw new Error('client missing from DUT');
+client.value = client.options[1].value;
+client.listeners.change();
+for (const id of ['chart-success','chart-rtt','chart-loss','chart-throughput']) {
+  if (!elements[id].innerHTML.includes('<svg')) throw new Error(id + ' missing');
+  elements[id].innerHTML = 'sentinel';
 }
+if (!elements['event-list'].innerHTML.includes('关联断开')) throw new Error('event missing');
+elements['dut-select'].value = 'B';
+elements['dut-select'].listeners.change();
+if (client.options.length !== 1 || client.value !== 'all') throw new Error('client filter stale');
+for (const id of ['chart-success','chart-rtt','chart-loss','chart-throughput']) {
+  if (!elements[id].innerHTML.includes('没有可绘制的采样')) throw new Error(id + ' stale');
+}
+if (elements['event-list'].innerHTML.includes('关联断开')) throw new Error('timeline stale');
+if (elements['readouts'].innerHTML.includes('%')) throw new Error('readouts stale');
 console.log('OK');
 """
         node = shutil.which("node")
@@ -780,12 +797,13 @@ def test_html_metadata_and_exact_provenance_are_complete(tmp_path):
             store, _request(), tmp_path / "reports", cancelled=lambda: False
         )
         html = open(result.html_path, encoding="utf-8").read()
-        assert "请求时间" in html and "挂载 1" in html and "原始采样 1" in html
+        assert "请求时间" in html and "<dt>挂载</dt><dd>1</dd>" in html
+        assert "原始采样 <strong>1</strong>" in html
         assert "精确归属（已纳入趋势）" in html
-        assert "主要 IP" in html and "采样空档" in html and "计数器空档" in html
         markdown = Path(result.path).read_text(encoding="utf-8")
+        assert "主要 IP" in markdown and "采样空档" in markdown and "计数器空档" in markdown
         assert "| DUT 网关成功率 | 100% |" in markdown
-        assert "<td>DUT 网关成功率</td><td>100%</td>" in html
+        assert "<dt>DUT 网关</dt><dd><strong>100%</strong>" in html
         payload = json.loads(re.search(r"const reportData = (\{.*?\});", html).group(1))
         assert payload["dutSelections"][0]["readouts"] == list(result.readouts)
     finally:

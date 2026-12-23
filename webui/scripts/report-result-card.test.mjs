@@ -19,7 +19,10 @@ const { outputText } = ts.transpileModule(source, {
 const module = { exports: {} };
 const require = (name) => {
   if (name === 'react/jsx-runtime') return jsxRuntime;
-  if (name === '../i18n') return { useI18n: () => ({ t: (key) => key, lang: 'zh' }) };
+  if (name === '../i18n') return { useI18n: () => ({
+    t: (key, params) => key === 'logs_result_meta' ? `${params.devices} devices` : key,
+    lang: 'en',
+  }) };
   throw new Error(`unexpected import: ${name}`);
 };
 new Function('require', 'exports', 'module', outputText)(require, module.exports, module);
@@ -66,6 +69,8 @@ assert.match(html, /logs_result_wan_rtt/);
 assert.match(html, /logs_result_dut_loss/);
 assert.match(html, /logs_result_mounts/);
 assert.match(html, /logs_result_raw/);
+assert.match(html, /2 devices/);
+assert.doesNotMatch(html, /台设备/);
 assert.doesNotMatch(html, /logs_result_verdict/);
 assert.doesNotMatch(html, /logs_result_passed|logs_result_failed|logs_result_inconclusive/);
 console.log('report result card: all assertions passed');

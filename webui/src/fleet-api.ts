@@ -623,18 +623,21 @@ export interface FleetSimDeviceResult {
  * Resolves with the finished job; `job.result` is
  * `{done, total, per_device: {[id]: {state, result, error, started_at}}}`.
  */
-export function apiFleetSimStart(payload: FleetSimStartPayload): Promise<JobInfo> {
+export function apiFleetSimStart(payload: FleetSimStartPayload, deviceIds: string[]): Promise<JobInfo> {
   return runJob(() =>
     post<JobRef>('/api/fleet/sim/start', {
       ...payload,
+      device_ids: deviceIds,
       indices: payload.indices ?? 'all',
     })
   );
 }
 
 /** Stop one client type's simulation across the current scope. */
-export function apiFleetSimStop(clientType: SimClientType): Promise<JobInfo> {
-  return runJob(() => post<JobRef>('/api/fleet/sim/stop', { client_type: clientType }));
+export function apiFleetSimStop(clientType: SimClientType, deviceIds: string[]): Promise<JobInfo> {
+  return runJob(() => post<JobRef>('/api/fleet/sim/stop', {
+    client_type: clientType, device_ids: deviceIds,
+  }));
 }
 
 export type FleetExportKind = 'samples' | 'events';
@@ -666,6 +669,7 @@ export function apiFleetExport(payload: FleetExportPayload): Promise<JobInfo> {
 export type MonitorReportClientType = 'all' | 'wired' | 'wireless';
 
 export interface MonitorReportPayload {
+  device_ids: string[];
   client_type: MonitorReportClientType;
   from?: number;
   to?: number;

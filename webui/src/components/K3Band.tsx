@@ -113,7 +113,10 @@ export default function K3Band(): JSX.Element {
   const scopedIds = useMemo(() => scoped.map((d) => d.id), [scoped]);
   const scopeKey = scopedIds.join('\u0001');
   const scopedSet = useMemo(() => new Set(scopedIds), [scopeKey]);
-  const { samples, loading, error, reload } = useMonitorSamples(scopedIds);
+  const { samples, loading, error: historyError, inventoryIncomplete, reload } = useMonitorSamples(scopedIds);
+  const error = historyError
+    ? t('mon_load_failed', { error: historyError })
+    : inventoryIncomplete ? t('mon_inventory_incomplete') : null;
   const [expandedDevices, setExpandedDevices] = useState<ReadonlySet<string>>(new Set());
   // Expanding "+N more" lanes is a view preference; drop it when the scope
   // changes so a newly added device does not inherit an old expanded state.
@@ -237,7 +240,7 @@ export default function K3Band(): JSX.Element {
             </p>
           ) : error ? (
             <div className="k3__notice k3__notice--error" role="alert" data-k3-error="1">
-              <span>{t('mon_load_failed', { error })}</span>
+              <span>{error}</span>
               <button type="button" className="btn-amber" onClick={reload} data-k3-retry="1">
                 {t('mon_retry')}
               </button>
@@ -254,7 +257,7 @@ export default function K3Band(): JSX.Element {
           )
         ) : error ? (
           <div className="k3__notice k3__notice--error" role="alert" data-k3-error="1">
-            <span>{t('mon_load_failed', { error })}</span>
+            <span>{error}</span>
             <button type="button" className="btn-amber" onClick={reload} data-k3-retry="1">
               {t('mon_retry')}
             </button>

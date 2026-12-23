@@ -493,7 +493,7 @@ export default function SimulationTab({ onNavigate }: SimulationTabProps): JSX.E
     setBusy('start');
     setRunResults(null);
     try {
-      const job = await apiFleetSimStart(cfg);
+      const job = await apiFleetSimStart(cfg, scopedIds);
       const fanout = parseFanout(job.result);
       const perDevice = fanout?.per_device ?? {};
       setSimOutcomes(type, perDevice);
@@ -565,7 +565,7 @@ export default function SimulationTab({ onNavigate }: SimulationTabProps): JSX.E
     setBusy('stop');
     setRunResults(null);
     try {
-      const job = await apiFleetSimStop(type);
+      const job = await apiFleetSimStop(type, scopedIds);
       const fanout = parseFanout(job.result);
       const perDevice = fanout?.per_device ?? {};
       const results = runResultsFrom(perDevice);

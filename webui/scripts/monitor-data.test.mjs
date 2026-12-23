@@ -404,6 +404,9 @@ assert.equal(
 );
 assert.equal(buildClientRows(liveFiltered, ['d1']).length, 2, 'rows only for live clients');
 assert.deepEqual(filterLiveClientSamples(mixedSamples, new Map()), [], 'no live clients -> no rows');
+
+const unverifiedSamples = filterLiveClientSamples(mixedSamples, new Map(), (row) => row.device_id !== 'd1');
+assert.deepEqual(unverifiedSamples, mixedSamples.filter((row) => row.device_id === 'd1'));
 // Unknown MAC on either side: fall back to key-only matching (cannot disambiguate).
 const macUnknown = filterLiveClientSamples(
   [sample({ ts: 1200, index: 0, client_type: 'wired', iface: 'wcl0', mac: 'aa:bb:cc:dd:ee:00' })],

@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
+from pathlib import Path
 
 import pytest
 
@@ -113,13 +114,19 @@ def test_reports_are_data_only_and_allow_success_rate_labels(tmp_path):
         assert "成功率" in text
 
 
-def test_html_is_self_contained_white_theme_with_three_trend_charts(tmp_path):
-    _result, _markdown, html = _report(tmp_path)
+def test_html_has_four_trend_charts_and_links_to_markdown_evidence(tmp_path):
+    result, markdown, html = _report(tmp_path)
     assert "<svg" in html and "</svg>" in html
     assert "#ffffff" in html or "background:#fff" in html
     assert "连接成功率" in html
     assert "RTT" in html
     assert "吞吐速率" in html
+    assert "事件时间线" in html and "全报告采样与证据" in html
+    assert "<table" not in html
+    assert f'href="{Path(result.path).name}"' in html
+    assert "## 挂载观察" in markdown
+    for metric in ("success", "rtt", "loss", "throughput"):
+        assert re.search(rf'id="chart-{metric}"[^>]*>(?:<div[^>]*>)?<svg', html)
     assert "<script src=" not in html
     assert '<link rel="stylesheet"' not in html
     assert 'href="http' not in html and 'src="http' not in html

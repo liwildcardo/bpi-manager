@@ -887,6 +887,10 @@ export const translations: Translations = {
     zh: '已连接且在作用域内的设备会按采样间隔产生数据（默认 5 秒）；首轮采样后即可看到曲线。',
   },
   mon_load_failed: { en: 'Failed to load monitor data: {error}', zh: '监控数据加载失败: {error}' },
+  mon_inventory_incomplete: {
+    en: 'Some client lists could not load. Samples from those devices may include clients that have since been removed.',
+    zh: '部分客户端列表加载失败。这些设备的采样可能包含已移除的客户端。',
+  },
   mon_retry: { en: 'Retry', zh: '重试' },
   // Monitor page: settings form
   mon_cfg_title: { en: 'Monitor settings', zh: '监控配置' },

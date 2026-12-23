@@ -56,8 +56,11 @@ export default function MonitorTab({ onNavigate }: MonitorTabProps): JSX.Element
   const scopedIds = useMemo(() => scoped.map((d) => d.id), [scoped]);
   const scopeKey = scopedIds.join('\u0001');
   const scopedSet = useMemo(() => new Set(scopedIds), [scopeKey]);
-  const { samples, loading: monitorLoading, error: monitorError, reload } =
+  const { samples, loading: monitorLoading, error: historyError, inventoryIncomplete, reload } =
     useMonitorSamples(scopedIds);
+  const monitorError = historyError
+    ? t('mon_load_failed', { error: historyError })
+    : inventoryIncomplete ? t('mon_inventory_incomplete') : null;
 
   // Which probes are configured: DNS and HTTP can be switched off by leaving
   // the field empty ("留空 = 不探测"). An unconfigured probe has no readings,
@@ -164,7 +167,7 @@ export default function MonitorTab({ onNavigate }: MonitorTabProps): JSX.Element
       <>
         {monitorError ? (
           <div className="mon__error" role="alert" data-mon-error="1">
-            <span>{t('mon_load_failed', { error: monitorError })}</span>
+            <span>{monitorError}</span>
             <button type="button" className="btn-amber" onClick={reload} data-mon-retry="1">
               {t('mon_retry')}
             </button>

@@ -11,7 +11,6 @@ from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
-from html import escape, unescape
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Literal
@@ -26,7 +25,7 @@ from bpi_vif_manager.webapp.monitor import (
 )
 from bpi_vif_manager.webapp.probes import ProbeTargets
 from bpi_vif_manager.webapp.report_charts import ChartEvent, TrendAccumulator, TrendReportData
-from bpi_vif_manager.webapp.report_html import render_html_report
+from bpi_vif_manager.webapp.report_html import ReportCoverage, render_html_report
 from bpi_vif_manager.webapp.report_model import normalize_mac
 from bpi_vif_manager.webapp.report_verdict import (
     BusinessEvidence,
@@ -854,21 +853,6 @@ def _neutral_status(status: str) -> str:
     }.get(status, status)
 
 
-def _html_escape(value: Any) -> str:
-    decoded = unescape(str(value if value is not None else "—"))
-    plain = re.sub(r"\\([\\`*_{}\[\]()#+\-.!|>])", r"\1", decoded)
-    return escape(_neutralize_text(plain), quote=True)
-
-
-def _html_table(headers: Sequence[str], rows: Sequence[Sequence[Any]]) -> str:
-    head = "".join(f"<th>{_html_escape(header)}</th>" for header in headers)
-    body = "".join(
-        "<tr>" + "".join(f"<td>{_html_escape(value)}</td>" for value in row) + "</tr>"
-        for row in rows
-    )
-    return f"<table><thead><tr>{head}</tr></thead><tbody>{body}</tbody></table>"
-
-
 def _percent_value(value: float | None) -> str:
     return "—" if value is None else _number(value) + "%"
 
@@ -913,7 +897,7 @@ def _client_metric_values(row: ClientReportRow, request: ReportRequest) -> list[
     ]
 
 
-def _render_data_report(
+def _render_markdown_report(
     *,
     request: ReportRequest,
     window_start: float,
@@ -933,7 +917,7 @@ def _render_data_report(
     rollup_groups: Mapping,
     raw_cutoff: float,
     raw_start: float,
-) -> tuple[str, str]:
+) -> str:
     type_name = {"all": "全部", "wired": "有线", "wireless": "无线"}[request.client_type]
     scope_names = ", ".join(
         request.device_names.get(device_id, device_id) for device_id in request.device_ids
@@ -958,13 +942,10 @@ def _render_data_report(
         "## 关键指标",
         "",
     ]
-    details = []
     readout_rows = [[label, value] for label, value in readouts]
     markdown.extend(_table(["指标", "数值"], readout_rows))
-    details.append("<h3>关键指标</h3>" + _html_table(["指标", "数值"], readout_rows))
     if not client_rows and not raw_count and not rollup_count and not attempts:
         markdown.extend(["", "暂无可用监控数据。"])
-        details.append("<p>暂无可用监控数据。</p>")
 
     client_headers = [
         "设备",
@@ -991,12 +972,10 @@ def _render_data_report(
     client_table_rows = [_client_metric_values(row, request) for row in client_rows]
     markdown.extend(["", "## 客户端指标", ""])
     markdown.extend(_table(client_headers, client_table_rows))
-    details.append("<h3>客户端指标</h3>" + _html_table(client_headers, client_table_rows))
 
     event_rows = [[_iso(event.at), _md(event.text)] for event in events]
     markdown.extend(["", "## 数据事件", ""])
     markdown.extend(_table(["时间", "事件"], event_rows))
-    details.append("<h3>数据事件</h3>" + _html_table(["时间", "事件"], event_rows))
 
     mount_headers = [
         "挂载ID",
@@ -1039,7 +1018,6 @@ def _render_data_report(
         )
     markdown.extend(["", "## 挂载观察", ""])
     markdown.extend(_table(mount_headers, mount_table_rows))
-    details.append("<h3>挂载观察</h3>" + _html_table(mount_headers, mount_table_rows))
 
     history_headers = ["类别", "设备", "客户端", "样本/分钟", "观察时段", "观测IP"]
     history_rows = []
@@ -1066,7 +1044,6 @@ def _render_data_report(
             )
     markdown.extend(["", "## 历史与未归属证据", ""])
     markdown.extend(_table(history_headers, history_rows))
-    details.append("<h3>历史与未归属证据</h3>" + _html_table(history_headers, history_rows))
 
     excluded_headers = [
         "挂载ID",
@@ -1155,7 +1132,6 @@ def _render_data_report(
         )
     markdown.extend(["", "## 其他挂载证据", ""])
     markdown.extend(_table(excluded_headers, excluded_rows))
-    details.append("<h3>其他挂载证据</h3>" + _html_table(excluded_headers, excluded_rows))
 
     business_headers = [
         "尝试ID",
@@ -1213,7 +1189,6 @@ def _render_data_report(
         )
     markdown.extend(["", "## 业务证据", ""])
     markdown.extend(_table(business_headers, business_rows))
-    details.append("<h3>业务证据</h3>" + _html_table(business_headers, business_rows))
 
     summary_headers = ["项目", "数值"]
     summary_rows = [
@@ -1232,15 +1207,16 @@ def _render_data_report(
     ]
     markdown.extend(["", "## 证据摘要", ""])
     markdown.extend(_table(summary_headers, summary_rows))
-    details.append("<h3>证据摘要</h3>" + _html_table(summary_headers, summary_rows))
     markdown.append("")
-    return "\n".join(markdown), "\n".join(details)
+    return "\n".join(markdown)
 
 
 def _build_report(
     conn: sqlite3.Connection,
     request: ReportRequest,
     cancelled: Callable[[], bool],
+    *,
+    markdown_filename: str,
 ) -> ReportBuild:
     if cancelled():
         raise JobCancelledError()
@@ -1545,7 +1521,7 @@ def _build_report(
     trend_data = replace(trend_data, events=tuple(sorted(data_events, key=lambda event: event.at)))
     default_readouts = trend_data.dut_selections[0].readouts
     readouts = [(item["label"], item["value"]) for item in default_readouts]
-    markdown, details_html = _render_data_report(
+    markdown = _render_markdown_report(
         request=request,
         window_start=window_start,
         window_end=window_end,
@@ -1565,22 +1541,22 @@ def _build_report(
         raw_cutoff=raw_cutoff,
         raw_start=raw_start,
     )
-    scope_names = ", ".join(
-        request.device_names.get(device_id, device_id) for device_id in request.device_ids
-    )
     type_name = {"all": "全部", "wired": "有线", "wireless": "无线"}[request.client_type]
     html = render_html_report(
-        title="监控报告",
-        metadata_html=(
-            f"请求时间 {_iso(request.start)} 至 {_iso(request.end)} · "
-            f"实际覆盖 {_iso(window_start)} 至 {_iso(window_end)} · "
-            f"{escape(scope_names or '—')} · {type_name} · "
-            f"挂载 {len(client_report_rows) + len(historical_mounts)} · 原始采样 {raw_count}"
+        requested_start=request.start,
+        requested_end=request.end,
+        device_names=[request.device_names.get(device_id, device_id) for device_id in ids],
+        client_type=type_name,
+        coverage=ReportCoverage(
+            assigned=assigned_count,
+            legacy=legacy_count,
+            unassigned=unassigned_count,
+            rollup_minutes=rollup_count,
+            mounts=len(mount_stats),
+            attempts=len(attempts),
         ),
-        readouts=readouts,
         trend_data=trend_data,
-        details_html=details_html,
-        markdown_filename="同目录 Markdown 证据文件",
+        markdown_filename=markdown_filename,
     )
     return ReportBuild(
         markdown=_neutralize_text(markdown),
@@ -1661,7 +1637,7 @@ def write_monitor_report(
         html_temporary_path = Path(html_temporary_name)
         os.close(descriptor)
         with store.report_snapshot() as conn:
-            build = _build_report(conn, request, cancelled)
+            build = _build_report(conn, request, cancelled, markdown_filename=destination.name)
         if cancelled():
             raise JobCancelledError()
         with _open_text(temporary_path) as output:

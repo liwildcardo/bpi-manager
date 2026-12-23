@@ -1249,7 +1249,8 @@ def test_export_rollup_start_floors_non_aligned_from_and_tags_bucket_width():
 # ---------------------------------------------------------------------------
 
 
-def test_monitor_report_uses_accepted_scope_and_range(api, monkeypatch):
+@pytest.mark.parametrize("explicit_targets", [False, True], ids=["shared-scope", "explicit-scope"])
+def test_monitor_report_uses_accepted_scope_and_range(api, monkeypatch, explicit_targets):
     from bpi_vif_manager.webapp import app as app_module
     from bpi_vif_manager.webapp.monitor_report import ReportResult
     from bpi_vif_manager.webapp.report_model import ClientIdentity
@@ -1258,7 +1259,8 @@ def test_monitor_report_uses_accepted_scope_and_range(api, monkeypatch):
     monkeypatch.setattr(app_module.time, "time", lambda: clock["now"])
     start = clock["now"] - 100.0
     end = clock["now"]
-    assert api.client.post("/api/fleet/scope", json={"ids": [api.device_a]}).json()["ok"]
+    initial_scope = api.device_b if explicit_targets else api.device_a
+    assert api.client.post("/api/fleet/scope", json={"ids": [initial_scope]}).json()["ok"]
     mount_id = api.monitor_store.observe_mounts(
         api.device_a,
         "wireless",
@@ -1291,13 +1293,14 @@ def test_monitor_report_uses_accepted_scope_and_range(api, monkeypatch):
         return job
 
     monkeypatch.setattr(api.fleet.jobs, "submit", defer)
-    body = api.client.post(
-        "/api/fleet/monitor-report",
-        json={"client_type": "wireless", "from": start, "to": end},
-    ).json()
+    payload = {"client_type": "wireless", "from": start, "to": end}
+    if explicit_targets:
+        payload["device_ids"] = [api.device_a, api.device_a]
+    body = api.client.post("/api/fleet/monitor-report", json=payload).json()
     assert body["ok"] is True, body
     assert set(body["data"]) == {"job_id"}
     assert len(pending) == 1
+    assert api.fleet.scope() == [initial_scope]
     job, fn = pending[0]
     assert job.id == body["data"]["job_id"]
 

@@ -794,7 +794,7 @@ export default function WirelessTab({ onNavigate }: WirelessTabProps): JSX.Eleme
             <Table<VifRow>
               className="clients__table"
               size="small"
-              rowKey={(record) => clientRowKey(record.device_id, record.index)}
+              rowKey={(record) => clientRowKey(record.device_id, record.index, record.macaddr)}
               columns={columns}
               dataSource={rows}
               pagination={false}

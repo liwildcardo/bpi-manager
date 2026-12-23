@@ -629,13 +629,17 @@ def render_line_chart_svg(
     events: Sequence[ChartEvent] = (),
     window_start: float | None = None,
     window_end: float | None = None,
+    compact: bool = False,
+    show_title: bool = True,
 ) -> str:
-    width = 900.0
-    height = 230.0
+    width = 520.0 if compact else 900.0
+    title_offset = 0 if show_title else 20
+    legend_offset = 18 if compact and len(series) > 2 else 0
+    height = 230.0 - title_offset + legend_offset
     left = 55.0
-    right = 835.0
-    top = 52.0
-    bottom = 190.0
+    right = width - 65.0
+    top = 52.0 - title_offset + legend_offset
+    bottom = 190.0 - title_offset + legend_offset
     x_values = [point.x for item in series for point in item.points if point.y is not None]
     x_values.extend(event.at for event in events)
     if not x_values:
@@ -674,26 +678,34 @@ def render_line_chart_svg(
         f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {int(width)} {int(height)}" role="img" aria-label="{escape(title, quote=True)}">',  # noqa: E501
         f"<title>{escape(title)}</title>",
         '<rect width="100%" height="100%" fill="#ffffff"/>',
-        f'<text x="{left:.1f}" y="22" font-size="15" font-weight="700" fill="#14262a">{escape(title)}</text>',  # noqa: E501
     ]
+    if show_title:
+        parts.append(
+            f'<text x="{left:.1f}" y="22" font-size="15" font-weight="700" fill="#14262a">{escape(title)}</text>'  # noqa: E501
+        )
     legend_x = left
-    for item in series:
+    legend_y = 37 - title_offset
+    font_size = 14 if compact else 10
+    for index, item in enumerate(series):
+        if legend_offset and index == 2:
+            legend_x = left
+            legend_y += legend_offset
         dash = ' stroke-dasharray="5 3"' if item.dashed else ""
         parts.append(
-            f'<line x1="{legend_x:.1f}" y1="37" x2="{legend_x + 22:.1f}" y2="37" stroke="{escape(item.color, quote=True)}" stroke-width="2"{dash}/>'  # noqa: E501
+            f'<line x1="{legend_x:.1f}" y1="{legend_y}" x2="{legend_x + 22:.1f}" y2="{legend_y}" stroke="{escape(item.color, quote=True)}" stroke-width="2"{dash}/>'  # noqa: E501
         )
         label = f"{item.label} ({item.unit})"
         parts.append(
-            f'<text x="{legend_x + 28:.1f}" y="41" font-size="10" fill="#425b61">{escape(label)}</text>'  # noqa: E501
+            f'<text x="{legend_x + 28:.1f}" y="{legend_y + 4}" font-size="{font_size}" fill="#425b61">{escape(label)}</text>'  # noqa: E501
         )
-        legend_x += max(125.0, len(label) * 7.0)
+        legend_x += max(188.0 if compact else 170.0, len(label) * 8.0)
     for tick in range(5):
         ratio = tick / 4
         y = top + ratio * (bottom - top)
         value = left_max - ratio * (left_max - left_min)
         parts.append(f'<line x1="{left}" y1="{y:.1f}" x2="{right}" y2="{y:.1f}" stroke="#e2eaec"/>')
         parts.append(
-            f'<text x="{left - 8:.1f}" y="{y + 3:.1f}" text-anchor="end" font-size="10" fill="#5e7479">{value:.1f}</text>'  # noqa: E501
+            f'<text x="{left - 8:.1f}" y="{y + 3:.1f}" text-anchor="end" font-size="{font_size}" fill="#5e7479">{value:.1f}</text>'  # noqa: E501
         )
         if has_right:
             right_value = right_high - ratio * (right_high - right_low)
@@ -730,6 +742,8 @@ def render_line_chart_svg(
         parts.append(
             f'<line x1="{x:.1f}" y1="{top:.1f}" x2="{x:.1f}" y2="{bottom:.1f}" stroke="#c43d3d" stroke-dasharray="4 3"/>'  # noqa: E501
         )
+        if compact:
+            continue
         if index < 4:
             parts.append(
                 f'<text x="{label_x:.1f}" y="{label_y:.1f}" text-anchor="{anchor}" font-size="10" fill="#c43d3d">{escape(timestamp)} {escape(event.text)}</text>'  # noqa: E501
@@ -744,7 +758,7 @@ def render_line_chart_svg(
         x = x_of(x_value)
         timestamp = datetime.fromtimestamp(x_value, timezone.utc).strftime("%m-%d %H:%M")
         parts.append(
-            f'<text x="{x:.1f}" y="{bottom + 22:.1f}" text-anchor="middle" font-size="10" fill="#5e7479">{timestamp}</text>'  # noqa: E501
+            f'<text x="{x:.1f}" y="{bottom + 22:.1f}" text-anchor="middle" font-size="{font_size}" fill="#5e7479">{timestamp}</text>'  # noqa: E501
         )
     parts.append("</svg>")
     return "".join(parts)

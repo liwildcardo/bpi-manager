@@ -7,7 +7,7 @@
  * the target page key. Roving tabindex + arrow keys move between pages.
  */
 
-import { useState, type KeyboardEvent, type ReactNode } from 'react';
+import { useLayoutEffect, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
 import { App as AntdApp, Button, Select } from 'antd';
 import {
   ApiOutlined,
@@ -81,6 +81,23 @@ export default function NavRail({
   const { t, lang, setLang } = useI18n();
   const { message, modal } = AntdApp.useApp();
   const [exiting, setExiting] = useState(false);
+  const navRef = useRef<HTMLElement>(null);
+
+  useLayoutEffect(() => {
+    const nav = navRef.current;
+    if (!nav) return;
+    const revealActive = () => {
+      const item = nav.querySelector<HTMLElement>('[aria-current="page"]');
+      if (!item || nav.scrollWidth <= nav.clientWidth) return;
+      const viewport = nav.getBoundingClientRect();
+      const current = item.getBoundingClientRect();
+      if (current.left < viewport.left) nav.scrollLeft += current.left - viewport.left;
+      else if (current.right > viewport.right) nav.scrollLeft += current.right - viewport.right;
+    };
+    revealActive();
+    window.addEventListener('resize', revealActive);
+    return () => window.removeEventListener('resize', revealActive);
+  }, [active, lang]);
 
   const handleLanguage = (value: Lang) => {
     setLang(value);
@@ -118,19 +135,19 @@ export default function NavRail({
   const onNavKeyDown = (e: KeyboardEvent<HTMLElement>) => {
     const idx = PAGE_KEYS.indexOf(active);
     let next = idx;
-    if (e.key === 'ArrowDown') next = (idx + 1) % PAGE_KEYS.length;
-    else if (e.key === 'ArrowUp') next = (idx - 1 + PAGE_KEYS.length) % PAGE_KEYS.length;
+    if (e.key === 'ArrowDown' || e.key === 'ArrowRight') next = (idx + 1) % PAGE_KEYS.length;
+    else if (e.key === 'ArrowUp' || e.key === 'ArrowLeft') next = (idx - 1 + PAGE_KEYS.length) % PAGE_KEYS.length;
     else if (e.key === 'Home') next = 0;
     else if (e.key === 'End') next = PAGE_KEYS.length - 1;
     else return;
     e.preventDefault();
     onNavigate(PAGE_KEYS[next]);
-    document.querySelectorAll<HTMLButtonElement>('.navrail__item')[next]?.focus();
+    e.currentTarget.querySelectorAll<HTMLButtonElement>('.navrail__item')[next]?.focus();
   };
 
   return (
     <aside className="navrail">
-      <nav className="navrail__nav" aria-label={t('nav_label')} onKeyDown={onNavKeyDown}>
+      <nav ref={navRef} className="navrail__nav" aria-label={t('nav_label')} onKeyDown={onNavKeyDown}>
         {NAV_ITEMS.map((item) => (
           <button
             key={item.key}

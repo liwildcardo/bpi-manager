@@ -1336,6 +1336,7 @@ def test_monitor_report_uses_accepted_scope_and_range(api, monkeypatch):
         "inconclusive_clients",
         "dut_verdicts",
         "html_path",
+        "readouts",
     }
     assert result["mounts"] == 1 and result["raw_samples"] == 1
     assert result["report_from"] == start and result["report_to"] == end
@@ -1558,3 +1559,41 @@ def test_monitor_report_job_returns_html_path_and_data_summary(api):
     assert result["html_path"].endswith(".html")
     assert text.startswith("# 监控报告")
     assert "失败" not in text and "通过" not in text and "待确认" not in text
+    assert "failed_clients" in result
+
+
+def test_open_report_rejects_paths_outside_export_html_allowlist(api, tmp_path, monkeypatch):
+    from bpi_vif_manager.webapp import app as app_module
+
+    export_dir = api.export_dir
+    export_dir.mkdir(parents=True, exist_ok=True)
+    valid = export_dir / "fleet-monitor-report-valid.html"
+    valid.write_text("report", encoding="utf-8")
+    outside = tmp_path / "outside.html"
+    outside.write_text("outside", encoding="utf-8")
+    non_html = export_dir / "fleet-monitor-report-valid.md"
+    non_html.write_text("markdown", encoding="utf-8")
+    opened = []
+    monkeypatch.setattr(app_module.localfs, "data_dir", lambda: tmp_path)
+    real_open = app_module.localfs.open_local_report
+
+    def open_and_record(path):
+        real_open(path)
+        opened.append(str(path))
+
+    monkeypatch.setattr(app_module, "open_local_report", open_and_record, raising=False)
+
+    invalid_paths = [
+        str(outside),
+        "fleet-monitor-report-valid.html",
+        str(non_html),
+        str(export_dir / "fleet-monitor-report-missing.html"),
+    ]
+    for path in invalid_paths:
+        body = api.client.post("/api/fleet/monitor-report/open", json={"path": path}).json()
+        assert body["ok"] is False, body
+    assert opened == []
+
+    body = api.client.post("/api/fleet/monitor-report/open", json={"path": str(valid)}).json()
+    assert body["ok"] is True and body["data"] == {"opened": True}
+    assert opened == [str(valid)]

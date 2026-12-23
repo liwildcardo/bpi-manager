@@ -104,6 +104,7 @@ class ReportResult:
     inconclusive_clients: int = 0
     dut_verdicts: tuple[dict[str, Any], ...] = ()
     html_path: str = ""
+    readouts: tuple[dict[str, str], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -111,6 +112,7 @@ class ReportBuild:
     markdown: str
     html: str
     trend_data: TrendReportData
+    readouts: tuple[dict[str, str], ...]
     dut_verdicts: tuple[DutVerdict, ...]
     mounts: int
     raw_samples: int
@@ -1624,6 +1626,7 @@ def _build_report(
         markdown=markdown,
         html=html,
         trend_data=trend_data,
+        readouts=tuple({"label": label, "value": value} for label, value in readouts),
         dut_verdicts=dut_verdicts,
         mounts=len(mount_stats),
         raw_samples=raw_count,
@@ -1714,6 +1717,7 @@ def write_monitor_report(
         return ReportResult(
             path=str(destination),
             html_path=str(html_destination),
+            readouts=build.readouts,
             mounts=build.mounts,
             raw_samples=build.raw_samples,
             rollup_rows=build.rollup_rows,

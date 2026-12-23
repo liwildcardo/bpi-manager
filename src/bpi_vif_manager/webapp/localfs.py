@@ -7,8 +7,10 @@ All paths are on the PC running the exe (desktop-parity semantics).
 from __future__ import annotations
 
 import os
+import re
 import string
 import sys
+import webbrowser
 from pathlib import Path
 from typing import Any
 
@@ -72,3 +74,19 @@ def list_dirs(path: str) -> dict[str, Any]:
     dirs = sorted(e.name for e in p.iterdir() if e.is_dir())
     parent = None if p.parent == p else str(p.parent)
     return {"path": str(p), "parent": parent, "dirs": dirs}
+
+
+def open_local_report(path: Path) -> None:
+    """Open one generated HTML report in the local default browser."""
+    candidate = Path(path)
+    if not candidate.is_absolute():
+        raise ValueError("report path must be absolute")
+    resolved = candidate.resolve()
+    export_root = (data_dir() / "exports").resolve()
+    valid_name = bool(re.fullmatch(r"fleet-monitor-report-[A-Za-z0-9._-]+\.html", resolved.name))
+    if resolved.parent != export_root or not valid_name or not resolved.is_file():
+        raise ValueError("invalid report path")
+    if os.name == "nt":
+        os.startfile(str(resolved))
+    else:
+        webbrowser.open(resolved.as_uri())

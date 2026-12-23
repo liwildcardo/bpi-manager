@@ -31,6 +31,7 @@ from bpi_vif_manager.webapp.fleet import (
     DeviceNotFound,
     FleetManager,
 )
+from bpi_vif_manager.webapp.localfs import open_local_report
 from bpi_vif_manager.webapp.monitor_report import ReportRequest, write_monitor_report
 from bpi_vif_manager.webapp.probes import ProbeTargets
 from bpi_vif_manager.webapp.session import SessionError
@@ -114,6 +115,12 @@ class FleetMonitorReportBody(BaseModel):
     client_type: str = "all"
     from_: float | None = Field(default=None, alias="from")
     to: float | None = None
+
+
+class FleetMonitorReportOpenBody(BaseModel):
+    """Body of ``POST /api/fleet/monitor-report/open``."""
+
+    path: str
 
 
 class FleetSimStartBody(BaseModel):
@@ -663,6 +670,17 @@ def create_app(fleet: FleetManager) -> FastAPI:
             return {"job_id": job.id}
 
         return guarded(_submit_report)
+
+    @app.post("/api/fleet/monitor-report/open")
+    def fleet_monitor_report_open(body: FleetMonitorReportOpenBody) -> JSONResponse:
+        try:
+            raw = body.path.strip()
+            if not raw:
+                raise ValueError("invalid report path")
+            open_local_report(Path(raw))
+        except (OSError, ValueError) as error:
+            return err(str(error), code="invalid_report_path", status_code=400)
+        return ok({"opened": True})
 
     # ------------------------------------------------------------------
     # Local filesystem browsing (global)

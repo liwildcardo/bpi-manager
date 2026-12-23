@@ -33,6 +33,7 @@ assert.equal(parseLocalInput('not-a-date'), null);
 
 const valid = {
   path: 'D:\\reports\\fleet-monitor-report.md',
+  html_path: 'D:\\reports\\fleet-monitor-report.html',
   mounts: 2,
   raw_samples: 10,
   rollup_rows: 3,
@@ -53,6 +54,7 @@ const valid = {
       inconclusive: 0,
     },
   ],
+  readouts: [],
 };
 assert.deepEqual(readMonitorReportResult({ result: valid }, 'invalid'), valid);
 assert.throws(() => readMonitorReportResult({ result: null }, 'invalid'), /invalid/);
@@ -74,6 +76,10 @@ assert.throws(
 );
 assert.throws(
   () => readMonitorReportResult({ result: { ...valid, dut_verdicts: [{}] } }, 'invalid'),
+  /invalid/
+);
+assert.throws(
+  () => readMonitorReportResult({ result: { ...valid, html_path: '' } }, 'invalid'),
   /invalid/
 );
 

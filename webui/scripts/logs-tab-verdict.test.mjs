@@ -26,8 +26,9 @@ function loadCommonJs(relativePath, customRequire) {
 const translationsModule = loadCommonJs(join('src', 'i18n', 'translations.ts'), (name) => {
   throw new Error(`unexpected translations import: ${name}`);
 });
-const dutListModule = loadCommonJs(join('src', 'components', 'DutVerdictList.tsx'), (name) => {
+const reportCardModule = loadCommonJs(join('src', 'components', 'ReportResultCard.tsx'), (name) => {
   if (name === 'react/jsx-runtime') return jsxRuntime;
+  if (name === '../i18n') return { useI18n: () => ({ t: (key) => key, lang: 'zh' }) };
   throw new Error(`unexpected DutVerdictList import: ${name}`);
 });
 
@@ -35,6 +36,7 @@ const outcome = {
   payload: { client_type: 'all' },
   result: {
     path: 'D:\\reports\\verdict.md',
+    html_path: 'D:\\reports\\verdict.html',
     mounts: 2,
     raw_samples: 3,
     rollup_rows: 0,
@@ -48,6 +50,10 @@ const outcome = {
     dut_verdicts: [
       { device_id: 'dut-a', device_name: 'DUT-A', status: 'pass', passed: 1, failed: 0, inconclusive: 0 },
       { device_id: 'dut-b', device_name: 'DUT-B', status: 'fail', passed: 0, failed: 1, inconclusive: 2 },
+    ],
+    readouts: [
+      { label: 'DUT 网关成功率', value: '99.4%' },
+      { label: 'WAN 平均 RTT', value: '205 ms' },
     ],
   },
   devices: 2,
@@ -83,7 +89,7 @@ for (const lang of ['zh', 'en']) {
     if (name === 'react/jsx-runtime') return jsxRuntime;
     if (name === 'antd') return { Button, Input, Radio };
     if (name === '@ant-design/icons') return { CheckOutlined: Icon, CopyOutlined: Icon };
-    if (name === '../fleet-api') return { apiMonitorReport: async () => ({}) };
+    if (name === '../fleet-api') return { apiMonitorReport: async () => ({}), apiOpenMonitorReport: async () => ({}) };
     if (name === '../monitor-report') {
       return {
         formatDateTime: (value) => String(value),
@@ -108,26 +114,18 @@ for (const lang of ['zh', 'en']) {
     if (name === '../fleet-run') return { runErrorText: String };
     if (name === '../i18n') return { useI18n: () => ({ t, lang }) };
     if (name === './DeviceTag') return { default: DeviceTag };
-    if (name === './DutVerdictList') return { DutVerdictList: dutListModule.DutVerdictList };
+    if (name === './ReportResultCard') return { ReportResultCard: reportCardModule.ReportResultCard };
     if (name === './Panel') return { default: Panel };
     throw new Error(`unexpected LogsTab import: ${name}`);
   });
   const html = renderToStaticMarkup(
     React.createElement(logsModule.default, { onNavigate: () => {} })
   );
-  const blocks = [...html.matchAll(/<span[^>]*data-logs-dut-counts="([^"]+)"[^>]*>(.*?)<\/span>/g)];
-  assert.equal(blocks.length, 2);
-  const blockFor = (deviceId) => blocks.find((block) => block[1] === deviceId)?.[2] ?? '';
-  const passed = t('logs_result_passed');
-  const failed = t('logs_result_failed');
-  const inconclusive = t('logs_result_inconclusive');
-  assert.match(blockFor('dut-a'), new RegExp(`DUT-A: ${t('logs_verdict_pass')}`));
-  assert.match(blockFor('dut-a'), new RegExp(`1 ${passed}`));
-  assert.match(blockFor('dut-a'), new RegExp(`0 ${failed}`));
-  assert.match(blockFor('dut-a'), new RegExp(`0 ${inconclusive}`));
-  assert.match(blockFor('dut-b'), new RegExp(`DUT-B: ${t('logs_verdict_fail')}`));
-  assert.match(blockFor('dut-b'), new RegExp(`1 ${failed}`));
-  assert.match(blockFor('dut-b'), new RegExp(`2 ${inconclusive}`));
-  assert.match(html, /data-logs-verdict="pass"/);
+  assert.match(html, /data-logs-html-path="D:\\reports\\verdict\.html"/);
+  assert.match(html, /data-logs-open-html="1"/);
+  assert.match(html, /logs_open_html/);
+  assert.match(html, /logs_result_dut_success/);
+  assert.doesNotMatch(html, /data-logs-verdict/);
+  assert.doesNotMatch(html, /data-logs-passed|data-logs-failed|data-logs-inconclusive/);
 }
-console.log('LogsTab DUT integration: all assertions passed');
+console.log('LogsTab neutral report integration: all assertions passed');

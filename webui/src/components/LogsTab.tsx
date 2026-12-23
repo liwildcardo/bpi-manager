@@ -152,6 +152,12 @@ export default function LogsTab({ onNavigate }: LogsTabProps): JSX.Element {
       : value === 'wired'
         ? t('logs_client_wired')
         : t('logs_client_wireless');
+  const verdictLabel = (value: MonitorReportResult['verdict']): string =>
+    value === 'pass'
+      ? t('logs_verdict_pass')
+      : value === 'fail'
+        ? t('logs_verdict_fail')
+        : t('logs_verdict_inconclusive');
 
   const applyPreset = (minutes: number) => {
     setRange(initialCustomRange(Date.now(), minutes));
@@ -397,35 +403,49 @@ export default function LogsTab({ onNavigate }: LogsTabProps): JSX.Element {
                   )}`,
                 })}
               </div>
+              <p className="logs__verdict" data-logs-verdict={outcome.result.verdict}>
+                <span>{t('logs_result_verdict')}</span>
+                <strong>{verdictLabel(outcome.result.verdict)}</strong>
+              </p>
+              <div className="logs__dut-verdicts" data-logs-dut-verdicts="1">
+                {outcome.result.dut_verdicts.map((dut) => (
+                  <span key={dut.device_id} data-logs-dut-verdict={dut.device_id}>
+                    {dut.device_name}: {verdictLabel(dut.status)}
+                  </span>
+                ))}
+              </div>
               <div className="logs__stats">
+                <div className="logs__stat">
+                  <span className="logs__stat-label">{t('logs_result_passed')}</span>
+                  <span
+                    className="logs__stat-value mono"
+                    data-logs-passed={outcome.result.passed_clients}
+                  >
+                    {outcome.result.passed_clients}
+                  </span>
+                </div>
+                <div className="logs__stat">
+                  <span className="logs__stat-label">{t('logs_result_failed')}</span>
+                  <span
+                    className="logs__stat-value mono"
+                    data-logs-failed={outcome.result.failed_clients}
+                  >
+                    {outcome.result.failed_clients}
+                  </span>
+                </div>
+                <div className="logs__stat">
+                  <span className="logs__stat-label">{t('logs_result_inconclusive')}</span>
+                  <span
+                    className="logs__stat-value mono"
+                    data-logs-inconclusive={outcome.result.inconclusive_clients}
+                  >
+                    {outcome.result.inconclusive_clients}
+                  </span>
+                </div>
                 <div className="logs__stat">
                   <span className="logs__stat-label">{t('logs_result_mounts')}</span>
                   <span className="logs__stat-value mono" data-logs-mounts={outcome.result.mounts}>
                     {outcome.result.mounts}
-                  </span>
-                </div>
-                <div className="logs__stat">
-                  <span className="logs__stat-label">{t('logs_result_raw')}</span>
-                  <span
-                    className="logs__stat-value mono"
-                    data-logs-rows={outcome.result.raw_samples}
-                  >
-                    {outcome.result.raw_samples}
-                  </span>
-                </div>
-                <div className="logs__stat">
-                  <span className="logs__stat-label">{t('logs_result_rollups')}</span>
-                  <span
-                    className="logs__stat-value mono"
-                    data-logs-rollups={outcome.result.rollup_rows}
-                  >
-                    {outcome.result.rollup_rows}
-                  </span>
-                </div>
-                <div className="logs__stat">
-                  <span className="logs__stat-label">{t('logs_result_attempts')}</span>
-                  <span className="logs__stat-value mono" data-logs-attempts={outcome.result.attempts}>
-                    {outcome.result.attempts}
                   </span>
                 </div>
               </div>

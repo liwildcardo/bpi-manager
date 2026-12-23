@@ -181,14 +181,10 @@ def _iter_export_rows(
         # Older part: 1-minute rollup through the bucket containing the floor.
         # If the range starts inside that boundary bucket, include the bucket
         # (rollup granularity) rather than dropping its pre-start rows.
-        boundary = (
-            math.floor(raw_floor / monitor.ROLLUP_BUCKET_S) * monitor.ROLLUP_BUCKET_S
-        )
+        boundary = math.floor(raw_floor / monitor.ROLLUP_BUCKET_S) * monitor.ROLLUP_BUCKET_S
         # Rollup rows are stamped with their bucket start: floor a non-aligned
         # start to its bucket so the first partial minute is not dropped.
-        start_bucket = (
-            math.floor(start / monitor.ROLLUP_BUCKET_S) * monitor.ROLLUP_BUCKET_S
-        )
+        start_bucket = math.floor(start / monitor.ROLLUP_BUCKET_S) * monitor.ROLLUP_BUCKET_S
         rollup_start = min(start_bucket, boundary)
         rollup_end = min(end, boundary)
         if rollup_start <= rollup_end:
@@ -549,9 +545,7 @@ def create_app(fleet: FleetManager) -> FastAPI:
         if body.kind not in ("samples", "events"):
             return err("kind must be 'samples' or 'events'", code="invalid_export")
         if body.client_type not in ("all", "wired", "wireless"):
-            return err(
-                "client_type must be 'all', 'wired' or 'wireless'", code="invalid_export"
-            )
+            return err("client_type must be 'all', 'wired' or 'wireless'", code="invalid_export")
         start = float(body.from_)
         end = float(body.to)
         if not (math.isfinite(start) and math.isfinite(end)):
@@ -571,9 +565,7 @@ def create_app(fleet: FleetManager) -> FastAPI:
             if kind == "samples":
                 job = fleet.jobs.submit(
                     "export",
-                    lambda _job: _export_samples(
-                        fleet, store, device_ids, start, end, client_type
-                    ),
+                    lambda _job: _export_samples(fleet, store, device_ids, start, end, client_type),
                 )
             else:
                 job = fleet.jobs.submit(
@@ -629,12 +621,18 @@ def create_app(fleet: FleetManager) -> FastAPI:
                 device_names[device_id] = fleet.get(device_id).name or device_id
             except DeviceNotFound:
                 device_names[device_id] = device_id
+        monitor_config: dict = {}
         try:
-            interval = float(fleet.monitor_config.get("interval_s", DEFAULT_MONITOR_INTERVAL_S))
+            monitor_config = fleet.monitor_config
+            interval = float(monitor_config.get("interval_s", DEFAULT_MONITOR_INTERVAL_S))
         except Exception:
             interval = DEFAULT_MONITOR_INTERVAL_S
         if not math.isfinite(interval) or interval <= 0:
             interval = DEFAULT_MONITOR_INTERVAL_S
+        try:
+            probe_targets = ProbeTargets(**dict(monitor_config.get("targets") or {}))
+        except (TypeError, ValueError):
+            return err("invalid monitor probe targets", code="invalid_report_request")
         try:
             request = ReportRequest(
                 tuple(device_ids),
@@ -644,6 +642,8 @@ def create_app(fleet: FleetManager) -> FastAPI:
                 end,
                 accepted_at,
                 interval,
+                "custom" if body.from_ is not None else "lifetime",
+                probe_targets,
             )
         except ValueError as error:
             return err(str(error), code="invalid_report_range")

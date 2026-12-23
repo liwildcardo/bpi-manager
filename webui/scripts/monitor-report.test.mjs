@@ -32,6 +32,20 @@ const valid = {
   attempts: 1,
   report_from: 100,
   report_to: 200,
+  verdict: 'pass',
+  passed_clients: 1,
+  failed_clients: 0,
+  inconclusive_clients: 0,
+  dut_verdicts: [
+    {
+      device_id: 'dut-1',
+      device_name: 'DUT-1',
+      status: 'pass',
+      passed: 1,
+      failed: 0,
+      inconclusive: 0,
+    },
+  ],
 };
 assert.deepEqual(readMonitorReportResult({ result: valid }, 'invalid'), valid);
 assert.throws(() => readMonitorReportResult({ result: null }, 'invalid'), /invalid/);
@@ -41,6 +55,18 @@ assert.throws(
 );
 assert.throws(
   () => readMonitorReportResult({ result: { ...valid, attempts: -1 } }, 'invalid'),
+  /invalid/
+);
+assert.throws(
+  () => readMonitorReportResult({ result: { ...valid, verdict: 'unknown' } }, 'invalid'),
+  /invalid/
+);
+assert.throws(
+  () => readMonitorReportResult({ result: { ...valid, failed_clients: -1 } }, 'invalid'),
+  /invalid/
+);
+assert.throws(
+  () => readMonitorReportResult({ result: { ...valid, dut_verdicts: [{}] } }, 'invalid'),
   /invalid/
 );
 

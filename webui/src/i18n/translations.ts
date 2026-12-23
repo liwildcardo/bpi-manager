@@ -1077,6 +1077,13 @@ export const translations: Translations = {
   logs_result_raw: { en: 'Raw samples', zh: '原始样本' },
   logs_result_rollups: { en: 'History minutes', zh: '历史分钟' },
   logs_result_attempts: { en: 'Business attempts', zh: '业务尝试' },
+  logs_result_verdict: { en: 'DUT verdict', zh: 'DUT 结论' },
+  logs_verdict_pass: { en: 'Pass', zh: '通过' },
+  logs_verdict_fail: { en: 'Fail', zh: '失败' },
+  logs_verdict_inconclusive: { en: 'Inconclusive', zh: '待确认' },
+  logs_result_passed: { en: 'Passed clients', zh: '通过客户端' },
+  logs_result_failed: { en: 'Failed clients', zh: '失败客户端' },
+  logs_result_inconclusive: { en: 'Inconclusive clients', zh: '待确认客户端' },
   logs_result_no_data: {
     en: 'The report was generated with no available monitoring data. The filters are recorded in the file.',
     zh: '报告已生成，暂无可用监控数据。筛选条件已写入文件。',

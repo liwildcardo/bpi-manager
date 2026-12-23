@@ -455,9 +455,7 @@ def test_events_csv_formats_columns():
     minimal = _parse_csv(
         exporter.events_csv([{"type": "log", "ts": "2026-12-20T00:00:00", "device_id": "dev-a"}])
     )
-    assert minimal == [
-        {"ts": "2026-12-20T00:00:00", "device_id": "dev-a", "level": "", "text": ""}
-    ]
+    assert minimal == [{"ts": "2026-12-20T00:00:00", "device_id": "dev-a", "level": "", "text": ""}]
 
 
 # ---------------------------------------------------------------------------
@@ -600,11 +598,11 @@ def test_export_endpoint_writes_file(api, tmp_path, monkeypatch):
     text = raw.decode("utf-8-sig")
     assert _header(text) == list(SAMPLE_COLUMNS)
     rows = _parse_csv(text)
-    assert [float(row["ts"]) for row in rows] == pytest.approx(
-        [t0, t0 + 1.0, t0 + 5.0, t0 + 10.0]
+    assert [float(row["ts"]) for row in rows] == pytest.approx([t0, t0 + 1.0, t0 + 5.0, t0 + 10.0])
+    assert all(
+        row["device_name"] == ("router-a" if row["device_id"] == api.device_a else "router-b")
+        for row in rows
     )
-    assert all(row["device_name"] == ("router-a" if row["device_id"] == api.device_a
-                                      else "router-b") for row in rows)
     assert {row["device_id"] for row in rows} == {api.device_a, api.device_b}
     assert float(rows[0]["rx_bps"]) == 100.0
     assert rows[0]["state"] == "online"
@@ -718,22 +716,16 @@ def test_export_endpoint_filters_client_type(api, monkeypatch):
     assert wired["result"]["rows"] == 1
     assert [(row["client_type"], row["index"]) for row in wired_rows] == [("wired", "1")]
     assert float(wired_rows[0]["rx_bps"]) == 20.0
-    wired_groups = _parse_csv(
-        Path(wired["result"]["summary_path"]).read_text(encoding="utf-8-sig")
-    )
+    wired_groups = _parse_csv(Path(wired["result"]["summary_path"]).read_text(encoding="utf-8-sig"))
     assert {(row["device_id"], row["client_type"], row["index"]) for row in wired_groups} == {
         (api.device_a, "wired", "1")
     }
 
-    wireless = _export(
-        api, kind="samples", start=t0 - 1.0, end=t0 + 10.0, client_type="wireless"
-    )
+    wireless = _export(api, kind="samples", start=t0 - 1.0, end=t0 + 10.0, client_type="wireless")
     assert wireless["state"] == "done", wireless
     assert wireless["result"]["rows"] == 3
     assert Path(wireless["result"]["path"]) != Path(wired["result"]["path"])
-    wireless_rows = _parse_csv(
-        Path(wireless["result"]["path"]).read_text(encoding="utf-8-sig")
-    )
+    wireless_rows = _parse_csv(Path(wireless["result"]["path"]).read_text(encoding="utf-8-sig"))
     assert {row["client_type"] for row in wireless_rows} == {"wireless"}
     assert {row["device_id"] for row in wireless_rows} == {api.device_a, api.device_b}
     wireless_groups = _parse_csv(
@@ -892,9 +884,7 @@ def test_events_export_reads_persisted_table_beyond_history_ring(api):
     t0 = 1_700_000_700.0
     total = 520
     for index in range(total):
-        api.fleet.events.publish(
-            _log(api.device_a, t0 + index, f"event-{index}", level="INFO")
-        )
+        api.fleet.events.publish(_log(api.device_a, t0 + index, f"event-{index}", level="INFO"))
     assert len(api.fleet.events.history()) == 500
 
     job = _export(api, kind="events", start=t0, end=t0 + total, client_type="all")
@@ -1105,14 +1095,10 @@ def test_export_includes_rollup_older_than_raw_retention(api):
     assert float(recent_rows[0]["rx_bps"]) == pytest.approx(100.0)
     # The summary covers both parts in the same pass, weighted by bucket width:
     # the old minute is 12 five-second equivalents, the recent raw row is 1.
-    summary = _parse_csv(
-        Path(job["result"]["summary_path"]).read_text(encoding="utf-8-sig")
-    )
+    summary = _parse_csv(Path(job["result"]["summary_path"]).read_text(encoding="utf-8-sig"))
     assert len(summary) == 1
     assert summary[0]["samples"] == "13"
-    assert float(summary[0]["avg_rx_bps"]) == pytest.approx(
-        round((12 * 50.0 + 100.0) / 13.0, 2)
-    )
+    assert float(summary[0]["avg_rx_bps"]) == pytest.approx(round((12 * 50.0 + 100.0) / 13.0, 2))
     assert float(summary[0]["wan_ok_rate"]) == pytest.approx(1.0)
 
 
@@ -1152,9 +1138,7 @@ def test_export_streams_rows_in_chunks_and_accumulates_summary(api, monkeypatch)
     assert [float(row["ts"]) for row in rows] == pytest.approx(
         [t0 + index * 5.0 for index in range(11)]
     )
-    summary = _parse_csv(
-        Path(job["result"]["summary_path"]).read_text(encoding="utf-8-sig")
-    )
+    summary = _parse_csv(Path(job["result"]["summary_path"]).read_text(encoding="utf-8-sig"))
     assert summary[0]["samples"] == "11"
     assert float(summary[0]["avg_rx_bps"]) == pytest.approx(5.0)
 
@@ -1461,9 +1445,7 @@ def test_monitor_report_default_includes_history_outside_current_mount(api, monk
             )
         ]
     )
-    accepted = api.client.post(
-        "/api/fleet/monitor-report", json={"client_type": "wireless"}
-    ).json()
+    accepted = api.client.post("/api/fleet/monitor-report", json={"client_type": "wireless"}).json()
     assert accepted["ok"] is True, accepted
     job = _wait_job(api.client, accepted["data"]["job_id"])
     assert job["state"] == "done", job
@@ -1492,3 +1474,84 @@ def test_monitor_report_resolves_default_export_directory(api, tmp_path, monkeyp
     report_path = Path(job["result"]["path"])
     assert report_path.parent == runtime_data / "exports"
     assert report_path.is_file()
+
+
+def test_monitor_report_freezes_probe_targets_and_range_mode(api, monkeypatch):
+    from bpi_vif_manager.webapp import app as app_module
+    from bpi_vif_manager.webapp.monitor_report import ReportResult
+    from bpi_vif_manager.webapp.probes import ProbeTargets
+
+    accepted_targets = ProbeTargets(
+        dut="", wan="198.51.100.1", dns="example.test", http_url="http://example.test/health"
+    )
+    monkeypatch.setattr(app_module.time, "time", lambda: 2_000_000_000.0)
+    api.fleet.set_monitor_config(5.0, accepted_targets)
+    assert api.client.post("/api/fleet/scope", json={"ids": [api.device_a]}).json()["ok"]
+    pending = []
+    real_submit = api.fleet.jobs.submit
+
+    def defer(kind, fn, device_id=""):
+        if kind != "monitor_report":
+            return real_submit(kind, fn, device_id)
+        job = Job(kind, device_id=device_id)
+        pending.append((job, fn))
+        return job
+
+    captured = {}
+
+    def capture_write(store, request, directory, *, cancelled):
+        captured["request"] = request
+        directory.mkdir(parents=True, exist_ok=True)
+        path = directory / "captured.md"
+        path.write_text("captured", encoding="utf-8")
+        return ReportResult(
+            path=str(path),
+            mounts=0,
+            raw_samples=0,
+            rollup_rows=0,
+            attempts=0,
+            report_from=request.start,
+            report_to=request.end,
+        )
+
+    monkeypatch.setattr(api.fleet.jobs, "submit", defer)
+    monkeypatch.setattr(app_module, "write_monitor_report", capture_write)
+    body = api.client.post(
+        "/api/fleet/monitor-report",
+        json={"client_type": "all", "from": 1_999_999_900.0, "to": 1_999_999_990.0},
+    ).json()
+    assert body["ok"] is True, body
+    api.fleet.set_monitor_config(
+        9.0,
+        ProbeTargets(dut="203.0.113.1", wan="203.0.113.2", dns="", http_url=""),
+    )
+    job, fn = pending[0]
+    fn(job)
+    request = captured["request"]
+    assert request.probe_targets == accepted_targets
+    assert request.range_mode == "custom"
+
+
+def test_monitor_report_job_returns_dut_verdict_summary(api):
+    assert api.client.post("/api/fleet/scope", json={"ids": [api.device_a]}).json()["ok"]
+    body = api.client.post("/api/fleet/monitor-report", json={"client_type": "all"}).json()
+    assert body["ok"] is True, body
+    job = _wait_job(api.client, body["data"]["job_id"])
+    assert job["state"] == "done", job
+    result = job["result"]
+    assert result["verdict"] == "inconclusive"
+    assert result["passed_clients"] == 0
+    assert result["failed_clients"] == 0
+    assert result["inconclusive_clients"] == 0
+    assert result["dut_verdicts"] == [
+        {
+            "device_id": api.device_a,
+            "device_name": "router-a",
+            "status": "inconclusive",
+            "passed": 0,
+            "failed": 0,
+            "inconclusive": 0,
+        }
+    ]
+    text = Path(result["path"]).read_text(encoding="utf-8")
+    assert "判定范围：每个客户端的最新 created 挂载" in text

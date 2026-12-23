@@ -4079,6 +4079,40 @@ body {
   overflow-wrap: anywhere;
 }
 
+.logs__verdict {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  margin: 2px 0 0;
+  font-size: 12px;
+  color: var(--dim);
+}
+
+.logs__verdict strong {
+  font-size: 18px;
+  font-weight: 600;
+}
+
+.logs__verdict[data-logs-verdict='pass'] strong {
+  color: var(--ok);
+}
+
+.logs__verdict[data-logs-verdict='fail'] strong {
+  color: var(--bad);
+}
+
+.logs__verdict[data-logs-verdict='inconclusive'] strong {
+  color: var(--warn);
+}
+
+.logs__dut-verdicts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 14px;
+  font-size: 11px;
+  color: var(--dim);
+}
+
 .logs__stats {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));

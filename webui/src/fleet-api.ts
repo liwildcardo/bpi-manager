@@ -679,6 +679,22 @@ export interface MonitorReportResult {
   attempts: number;
   report_from: number;
   report_to: number;
+  verdict: MonitorReportVerdict;
+  passed_clients: number;
+  failed_clients: number;
+  inconclusive_clients: number;
+  dut_verdicts: MonitorDutVerdict[];
+}
+
+export type MonitorReportVerdict = 'pass' | 'fail' | 'inconclusive';
+
+export interface MonitorDutVerdict {
+  device_id: string;
+  device_name: string;
+  status: MonitorReportVerdict;
+  passed: number;
+  failed: number;
+  inconclusive: number;
 }
 
 /** Generate one lifetime monitoring Markdown report for the accepted scope. */

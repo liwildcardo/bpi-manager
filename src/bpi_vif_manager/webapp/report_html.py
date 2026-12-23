@@ -67,21 +67,39 @@ def _selection_readouts(charts: TrendCharts) -> list[dict[str, str]]:
     ]
 
 
-def _selection_payload(selection: TrendSelection) -> dict:
+def _selection_payload(selection: TrendSelection, window_start: float, window_end: float) -> dict:
     charts = selection.charts
     return {
         "key": selection.key,
         "label": selection.label,
         "deviceId": selection.device_id,
         "mountId": selection.mount_id,
-        "readouts": _selection_readouts(charts),
+        "readouts": list(selection.readouts) if selection.readouts else _selection_readouts(charts),
         "successSvg": render_line_chart_svg(
-            "连接成功率", charts.success_rate, y_min=0, y_max=100, events=charts.events
+            "连接成功率",
+            charts.success_rate,
+            y_min=0,
+            y_max=100,
+            events=charts.events,
+            window_start=window_start,
+            window_end=window_end,
         ),
         "probeSvg": render_line_chart_svg(
-            "探测 RTT / 丢包率", charts.probe, y_min=0, right_min=0, right_max=100
+            "探测 RTT / 丢包率",
+            charts.probe,
+            y_min=0,
+            right_min=0,
+            right_max=100,
+            window_start=window_start,
+            window_end=window_end,
         ),
-        "throughputSvg": render_line_chart_svg("吞吐速率", charts.throughput, y_min=0),
+        "throughputSvg": render_line_chart_svg(
+            "吞吐速率",
+            charts.throughput,
+            y_min=0,
+            window_start=window_start,
+            window_end=window_end,
+        ),
         "events": [
             {
                 "at": event.at,
@@ -103,8 +121,14 @@ def render_html_report(
     markdown_filename: str,
 ) -> str:
     payload = {
-        "dutSelections": [_selection_payload(item) for item in trend_data.dut_selections],
-        "clientSelections": [_selection_payload(item) for item in trend_data.client_selections],
+        "dutSelections": [
+            _selection_payload(item, trend_data.window_start, trend_data.window_end)
+            for item in trend_data.dut_selections
+        ],
+        "clientSelections": [
+            _selection_payload(item, trend_data.window_start, trend_data.window_end)
+            for item in trend_data.client_selections
+        ],
         "events": [
             {"at": event.at, "kind": event.kind, "text": event.text} for event in trend_data.events
         ],
@@ -120,6 +144,18 @@ def render_html_report(
     initial_readouts = "".join(
         f'<div class="readout"><span>{escape(label)}</span><strong>{escape(value)}</strong></div>'
         for label, value in readouts
+    )
+    initial_events = (
+        "".join(f"<li>{escape(event.text)}</li>" for event in trend_data.events)
+        or "<li>无数据事件</li>"
+    )
+    initial_dut_options = "".join(
+        f'<option value="{escape(item.key, quote=True)}">{escape(item.label)}</option>'
+        for item in trend_data.dut_selections
+    )
+    initial_client_options = "".join(
+        f'<option value="{escape(item.key, quote=True)}">{escape(item.label)}</option>'
+        for item in trend_data.client_selections
     )
     initial_selection = (
         payload["dutSelections"][0]
@@ -186,14 +222,14 @@ select {{ margin-left: 6px; min-width: 220px; padding: 7px; border: 1px solid #b
 </header>
 <section id="readouts" class="readouts">{initial_readouts}</section>
 <div class="selectors">
-<label>DUT <select id="dut-select"></select></label>
-<label>客户端 <select id="client-select"></select></label>
+<label>DUT <select id="dut-select">{initial_dut_options}</select></label>
+<label>客户端 <select id="client-select">{initial_client_options}</select></label>
 </div>
 <section id="chart-success" class="chart">{initial_success}</section>
 <section id="chart-probe" class="chart">{initial_probe}</section>
 <section id="chart-throughput" class="chart">{initial_throughput}</section>
 <h2>数据事件</h2>
-<ul id="event-list" class="events"></ul>
+<ul id="event-list" class="events">{initial_events}</ul>
 <section class="details">
 <h2>详细证据</h2>
 {details_html}
@@ -230,19 +266,23 @@ function eventTime(value) {{
   return new Date(value * 1000).toISOString().replace('T', ' ').replace('.000Z', ' UTC');
 }}
 
+function escapeHtml(value) {{
+  return String(value).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+}}
+
 function render() {{
   const client = reportData.clientSelections.find(item => item.key === currentClient);
   const dut = reportData.dutSelections.find(item => item.key === dutSelect.value);
   const selection = currentClient !== 'all' && client ? client : dut;
   if (!selection) return;
   readouts.innerHTML = selection.readouts.map(item =>
-    '<div class="readout"><span>' + item.label + '</span><strong>' + item.value + '</strong></div>'
+    '<div class="readout"><span>' + escapeHtml(item.label) + '</span><strong>' + escapeHtml(item.value) + '</strong></div>'
   ).join('');
   successChart.innerHTML = selection.successSvg;
   probeChart.innerHTML = selection.probeSvg;
   throughputChart.innerHTML = selection.throughputSvg;
   eventList.innerHTML = selection.events.length
-    ? selection.events.map(event => '<li>' + eventTime(event.at) + '：' + event.text + '</li>').join('')  // noqa: E501
+    ? selection.events.map(event => '<li>' + eventTime(event.at) + '：' + escapeHtml(event.text) + '</li>').join('')  // noqa: E501
     : '<li>无数据事件</li>';
 }}
 

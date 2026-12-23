@@ -336,7 +336,7 @@ def test_lifetime_and_custom_reports_have_correct_scope_and_no_raw_dump(tmp_path
         lifetime_text = open(lifetime.path, encoding="utf-8").read()
         assert lifetime.verdict == "pass"
         assert latest in lifetime_text
-        assert old in lifetime_text and "历史证据" in lifetime_text
+        assert old in lifetime_text and "精确归属（已纳入趋势）" in lifetime_text
         assert "原始采样明细" not in lifetime_text and "#### 时间分段" not in lifetime_text
 
         custom = write_monitor_report(

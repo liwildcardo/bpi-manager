@@ -1,4 +1,4 @@
-"""Read-only lifetime monitoring reports rendered as UTF-8 Markdown."""
+"""Read-only monitoring reports rendered as white-theme HTML and UTF-8 Markdown."""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ import sqlite3
 import tempfile
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from html import escape
 from pathlib import Path
@@ -25,7 +25,7 @@ from bpi_vif_manager.webapp.monitor import (
     MonitorStore,
 )
 from bpi_vif_manager.webapp.probes import ProbeTargets
-from bpi_vif_manager.webapp.report_charts import TrendReportData, build_trend_report
+from bpi_vif_manager.webapp.report_charts import ChartEvent, TrendReportData, build_trend_report
 from bpi_vif_manager.webapp.report_html import render_html_report
 from bpi_vif_manager.webapp.report_model import normalize_mac
 from bpi_vif_manager.webapp.report_verdict import (
@@ -181,6 +181,11 @@ def _iso(value: float | None) -> str:
 
 
 _EMAIL_PATTERN = re.compile(r"(\b[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}\b)")
+_VERDICT_WORDS = re.compile(r"失败|通过|待确认|PASS|FAIL")
+
+
+def _neutralize_text(value: Any) -> str:
+    return _VERDICT_WORDS.sub("", str(value if value is not None else "—"))
 
 
 def _md_plain(text: str) -> str:
@@ -198,7 +203,7 @@ def _md_plain(text: str) -> str:
 
 
 def _md(value: Any) -> str:
-    text = str(value if value is not None else "—")
+    text = _neutralize_text(value)
     parts = _EMAIL_PATTERN.split(text)
     return "".join(
         "`" + part + "`" if _EMAIL_PATTERN.fullmatch(part) else _md_plain(part) for part in parts
@@ -386,6 +391,7 @@ class MountStats:
     last_state_at: float | None = None
     disconnects: int = 0
     counter_previous: dict[str, tuple[float, int, int]] = field(default_factory=dict)
+    rate_validity: dict[tuple[str, float], bool] = field(default_factory=dict)
     last_counter_iface: str | None = None
     rx_delta: int = 0
     tx_delta: int = 0
@@ -435,6 +441,7 @@ class MountStats:
         rates_valid = _rates_are_valid(
             previous_sample_at, previous_counter, observed_at, rx_bytes, tx_bytes, interval
         )
+        self.rate_validity[(str(row.get("iface") or ""), observed_at)] = rates_valid
         row_for_stats = dict(row)
         if not rates_valid:
             row_for_stats["rx_bps"] = None
@@ -866,7 +873,8 @@ def _neutral_status(status: str) -> str:
 
 
 def _html_escape(value: Any) -> str:
-    return escape(str(value if value is not None else "—"), quote=True)
+    plain = re.sub(r"\\([\\`*_{}\[\]()#+\-.!|>])", r"\1", str(value if value is not None else "—"))
+    return escape(_neutralize_text(plain), quote=True)
 
 
 def _html_table(headers: Sequence[str], rows: Sequence[Sequence[Any]]) -> str:
@@ -1173,6 +1181,9 @@ def _render_data_report(
         "观察时段",
         "来源",
         "样本数",
+        "主要 IP",
+        "采样空档",
+        "计数器空档",
         "关联/DHCP",
         "DUT",
         "WAN",
@@ -1189,7 +1200,7 @@ def _render_data_report(
         historical_business.setdefault(mount_id, []).append(
             BusinessEvidence(
                 attempt_id=str(row["attempt_id"]),
-                status=str(row["status"]),
+                status=str(attempt["status"]),
                 exit_code=_int_or_none(row.get("exit_code")),
                 observed_at=float(row["observed_at"]),
                 finished_at=_float_or_none(row.get("finished_at")),
@@ -1234,16 +1245,23 @@ def _render_data_report(
                 ),
                 _md(_source_label(mount.get("start_source"))),
                 str(stats.raw_count),
+                _md(stats.stats.ips.most_common(1)[0][0] if stats.stats.ips else "—"),
+                str(stats.sample_gaps),
+                str(stats.counter_gaps),
                 _md(association),
                 _md(_probe_metric_text("DUT", stats.stats.dut)),
                 _md(wan_text),
                 _md(f"{dns_text}；{http_text}"),
-                "历史证据",
+                (
+                    "精确归属（已纳入趋势）"
+                    if mount.get("start_source") in ("created", "discovered")
+                    else "历史证据"
+                ),
             ]
         )
-    markdown.extend(["", "## 未纳入趋势的挂载", ""])
+    markdown.extend(["", "## 其他挂载证据", ""])
     markdown.extend(_table(excluded_headers, excluded_rows))
-    details.append("<h3>未纳入趋势的挂载</h3>" + _html_table(excluded_headers, excluded_rows))
+    details.append("<h3>其他挂载证据</h3>" + _html_table(excluded_headers, excluded_rows))
 
     business_headers = [
         "尝试ID",
@@ -1260,7 +1278,7 @@ def _render_data_report(
         row = attempt["row"]
         rx_value = attempt.get("rx_value")
         finished_at = _float_or_none(row.get("finished_at"))
-        status = _neutral_status(str(row["status"]))
+        status = _neutral_status(str(attempt["status"]))
         if attempt["late_observation"]:
             if finished_at is not None and finished_at > window_end:
                 time_note = f"截止后确认：{_iso(finished_at)}"
@@ -1572,8 +1590,20 @@ def _build_report(
     else:
         report_verdict = "pass"
 
+    validated_trend_rows = []
+    for row in trend_rows:
+        validated = dict(row)
+        stats = mount_stats.get(str(row.get("report_mount_id") or ""))
+        if stats is not None:
+            observed_at = _float_or_none(row.get("report_observed_at"))
+            observed_at = float(row["ts"]) if observed_at is None else observed_at
+            rate_valid = stats.rate_validity.get((str(row.get("iface") or ""), observed_at), False)
+            if not rate_valid:
+                validated["rx_bps"] = None
+                validated["tx_bps"] = None
+        validated_trend_rows.append(validated)
     trend_data = build_trend_report(
-        trend_rows,
+        validated_trend_rows,
         [
             dict(
                 mount,
@@ -1586,7 +1616,46 @@ def _build_report(
         window_start=window_start,
         window_end=window_end,
         expected_interval_s=request.expected_interval_s,
+        device_ids=request.device_ids,
+        device_names=request.device_names,
     )
+    data_events = list(trend_data.events)
+    for mount_id, stats in mount_stats.items():
+        mount = stats.mount
+        if mount.get("ended_at") is None or float(mount["ended_at"]) > window_end:
+            data_events.append(
+                ChartEvent(
+                    max(stats.observable_start, window_start),
+                    "mount_unconfirmed",
+                    "挂载尚未确认结束",
+                    str(mount.get("device_id") or ""),
+                    mount_id,
+                )
+            )
+        if stats.sample_gaps:
+            data_events.append(
+                ChartEvent(
+                    stats.last_sample if stats.last_sample is not None else stats.observable_start,
+                    "sample_gap",
+                    f"采样空档 {stats.sample_gaps} 次",
+                    str(mount.get("device_id") or ""),
+                    mount_id,
+                )
+            )
+    for attempt in attempts:
+        row = attempt["row"]
+        attempt_id = str(row["attempt_id"])
+        device_id = str(row["device_id"])
+        mount_id = str(row.get("mount_id") or "") or None
+        for value, text in (
+            (row.get("queued_at"), f"业务排队 {attempt_id}"),
+            (row.get("started_at"), f"业务开始 {attempt_id}"),
+            (row.get("finished_at") or row.get("observed_at"), f"业务结束 {attempt_id}"),
+        ):
+            timestamp = _float_or_none(value)
+            if timestamp is not None and window_start <= timestamp < window_end:
+                data_events.append(ChartEvent(timestamp, "business", text, device_id, mount_id))
+    trend_data = replace(trend_data, events=tuple(sorted(data_events, key=lambda event: event.at)))
     markdown, details_html = _render_data_report(
         request=request,
         window_start=window_start,
@@ -1626,8 +1695,10 @@ def _build_report(
     html = render_html_report(
         title="监控报告",
         metadata_html=(
-            f"{_iso(window_start)} 至 {_iso(window_end)} · "
-            f"{escape(scope_names or '—')} · {type_name}"
+            f"请求时间 {_iso(request.start)} 至 {_iso(request.end)} · "
+            f"实际覆盖 {_iso(window_start)} 至 {_iso(window_end)} · "
+            f"{escape(scope_names or '—')} · {type_name} · "
+            f"挂载 {len(client_report_rows) + len(historical_mounts)} · 原始采样 {raw_count}"
         ),
         readouts=readouts,
         trend_data=trend_data,
@@ -1635,8 +1706,8 @@ def _build_report(
         markdown_filename="同目录 Markdown 证据文件",
     )
     return ReportBuild(
-        markdown=markdown,
-        html=html,
+        markdown=_neutralize_text(markdown),
+        html=_neutralize_text(html),
         trend_data=trend_data,
         readouts=tuple({"label": label, "value": value} for label, value in readouts),
         dut_verdicts=dut_verdicts,
@@ -1657,25 +1728,16 @@ def _reserve_destination(directory: Path) -> Path:
     stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
     while True:
         candidate = directory / f"fleet-monitor-report-{stamp}-{uuid4().hex[:8]}.md"
-        try:
-            descriptor = os.open(candidate, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-        except FileExistsError:
-            continue
-        os.close(descriptor)
-        return candidate
+        if not candidate.exists():
+            return candidate
 
 
 def _reserve_destination_pair(directory: Path) -> tuple[Path, Path]:
     while True:
         markdown = _reserve_destination(directory)
         html = markdown.with_suffix(".html")
-        try:
-            descriptor = os.open(html, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-        except FileExistsError:
-            markdown.unlink()
-            continue
-        os.close(descriptor)
-        return markdown, html
+        if not html.exists():
+            return markdown, html
 
 
 def _open_text(path: Path):
@@ -1724,7 +1786,11 @@ def write_monitor_report(
         if cancelled():
             raise JobCancelledError()
         os.replace(html_temporary_path, html_destination)
+        if cancelled():
+            raise JobCancelledError()
         os.replace(temporary_path, destination)
+        if cancelled():
+            raise JobCancelledError()
         published_all = True
         return ReportResult(
             path=str(destination),

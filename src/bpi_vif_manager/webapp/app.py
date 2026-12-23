@@ -13,6 +13,7 @@ import asyncio
 import math
 import threading
 import time
+import webbrowser
 from collections.abc import Iterator
 from dataclasses import asdict
 from pathlib import Path
@@ -677,8 +678,10 @@ def create_app(fleet: FleetManager) -> FastAPI:
             raw = body.path.strip()
             if not raw:
                 raise ValueError("invalid report path")
-            open_local_report(Path(raw))
-        except (OSError, ValueError) as error:
+            opened = open_local_report(Path(raw))
+            if not opened:
+                return err("could not open report", code="open_failed", status_code=400)
+        except (OSError, ValueError, webbrowser.Error) as error:
             return err(str(error), code="invalid_report_path", status_code=400)
         return ok({"opened": True})
 

@@ -205,7 +205,7 @@ def test_excluded_mount_preserves_historical_failure_metrics(tmp_path):
         )
         text = open(result.path, encoding="utf-8").read()
         assert result.verdict == "pass"
-        assert old in text and "历史证据" in text
+        assert old in text and "精确归属（已纳入趋势）" in text
         assert "未关联 7" in text
         assert "DUT 成功 0 / 有效 7" in text
         assert "平均丢包率 100%" in text

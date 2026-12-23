@@ -76,7 +76,7 @@ def list_dirs(path: str) -> dict[str, Any]:
     return {"path": str(p), "parent": parent, "dirs": dirs}
 
 
-def open_local_report(path: Path) -> None:
+def open_local_report(path: Path) -> bool:
     """Open one generated HTML report in the local default browser."""
     candidate = Path(path)
     if not candidate.is_absolute():
@@ -88,5 +88,5 @@ def open_local_report(path: Path) -> None:
         raise ValueError("invalid report path")
     if os.name == "nt":
         os.startfile(str(resolved))
-    else:
-        webbrowser.open(resolved.as_uri())
+        return True
+    return bool(webbrowser.open(resolved.as_uri(), new=2))

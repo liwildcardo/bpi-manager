@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import json
+import re
 import sqlite3
 
 import pytest
@@ -95,6 +97,12 @@ def _report(tmp_path):
         return result, markdown, html
     finally:
         store.close()
+
+
+def _report_data(html: str) -> dict:
+    match = re.search(r"const reportData = (\{.*?\});", html)
+    assert match is not None
+    return json.loads(match.group(1))
 
 
 def test_reports_are_data_only_and_allow_success_rate_labels(tmp_path):
@@ -209,7 +217,10 @@ def test_created_discovered_and_old_generations_are_selectable(tmp_path):
             cancelled=lambda: False,
         )
         html = open(result.html_path, encoding="utf-8").read()
-        assert old in html and new in html
+        data = _report_data(html)
+        mount_ids = {item["mountId"] for item in data["clientSelections"]}
+        assert {old, new} <= mount_ids
+        assert f'value="{old}"' in html and f'value="{new}"' in html
         assert '<select id="client-select">' in html
     finally:
         store.close()
@@ -253,6 +264,13 @@ def test_events_and_chart_values_are_consistent_with_samples(tmp_path):
             cancelled=lambda: False,
         )
         html = open(result.html_path, encoding="utf-8").read()
+        data = _report_data(html)
+        readouts = {item["label"]: item["value"] for item in data["dutSelections"][0]["readouts"]}
+        events = data["dutSelections"][0]["events"]
+        assert readouts["DUT 网关成功率"] == "100%"
+        assert readouts["WAN 平均 RTT"] == "20 ms"
+        assert readouts["接收平均速率"] == "10 Mbps"
+        assert any(event["kind"] == "disconnect" and event["at"] == 45.0 for event in events)
         assert "关联断开" in html
         assert "100%" in html and "10 ms" in html and "20 ms" in html
         assert "10 Mbps" in html and "5 Mbps" in html

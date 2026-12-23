@@ -1575,11 +1575,13 @@ def test_open_report_rejects_paths_outside_export_html_allowlist(api, tmp_path, 
     non_html.write_text("markdown", encoding="utf-8")
     opened = []
     monkeypatch.setattr(app_module.localfs, "data_dir", lambda: tmp_path)
+    monkeypatch.setattr(app_module.localfs.os, "startfile", lambda path: None)
     real_open = app_module.localfs.open_local_report
 
     def open_and_record(path):
-        real_open(path)
+        result = real_open(path)
         opened.append(str(path))
+        return result
 
     monkeypatch.setattr(app_module, "open_local_report", open_and_record, raising=False)
 
@@ -1597,3 +1599,25 @@ def test_open_report_rejects_paths_outside_export_html_allowlist(api, tmp_path, 
     body = api.client.post("/api/fleet/monitor-report/open", json={"path": str(valid)}).json()
     assert body["ok"] is True and body["data"] == {"opened": True}
     assert opened == [str(valid)]
+
+
+def test_open_report_false_or_browser_error_is_reported(api, tmp_path, monkeypatch):
+    from bpi_vif_manager.webapp import app as app_module
+
+    export_dir = api.export_dir
+    export_dir.mkdir(parents=True, exist_ok=True)
+    valid = export_dir / "fleet-monitor-report-valid.html"
+    valid.write_text("report", encoding="utf-8")
+    monkeypatch.setattr(app_module.localfs, "data_dir", lambda: tmp_path)
+    monkeypatch.setattr(app_module, "open_local_report", lambda path: False, raising=False)
+    body = api.client.post("/api/fleet/monitor-report/open", json={"path": str(valid)}).json()
+    assert body["ok"] is False
+
+    import webbrowser
+
+    def broken_browser(path):
+        raise webbrowser.Error("no browser")
+
+    monkeypatch.setattr(app_module, "open_local_report", broken_browser, raising=False)
+    body = api.client.post("/api/fleet/monitor-report/open", json={"path": str(valid)}).json()
+    assert body["ok"] is False

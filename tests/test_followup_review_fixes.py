@@ -346,7 +346,7 @@ def test_delayed_queue_is_projected_as_of_cutoff(monkeypatch, tmp_path):
         )
         text = open(result.path, encoding="utf-8").read()
         line = next(line for line in text.splitlines() if second["attempt_id"] in line)
-        assert "运行中" in line and "截止后才观测到结果" in line
+        assert "排队中" in line and "截止后才观测到结果" in line
         assert "1970-01-01T00:03:30Z" not in line
     finally:
         store.close()
@@ -672,7 +672,7 @@ def test_blocked_initial_launch_is_running_in_report(monkeypatch, tmp_path):
         worker.join(timeout=2)
         assert not worker.is_alive() and not errors
         text = open(result.path, encoding="utf-8").read()
-        line = next(line for line in text.splitlines() if attempt_id in line)
+        line = next(line for line in text.splitlines() if attempt_id in line and "wireless" in line)
         assert "运行中" in line and "排队中" not in line
     finally:
         store.close()

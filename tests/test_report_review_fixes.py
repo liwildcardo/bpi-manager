@@ -476,7 +476,9 @@ def test_business_window_cutoff_and_rx_visibility(tmp_path):
         )
         text = open(result.path, encoding="utf-8").read()
         assert "12345" not in text
-        clipped_line = next(line for line in text.splitlines() if "clipped-queued" in line)
+        clipped_line = next(
+            line for line in text.splitlines() if "clipped-queued" in line and "wireless" in line
+        )
         assert "窗口裁切" in clipped_line
         assert "boundary-finished" not in text
         assert "接口 RX 增量" in text

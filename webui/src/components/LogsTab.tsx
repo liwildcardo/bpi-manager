@@ -1,5 +1,5 @@
 /**
- * Monitoring Report page (internal `logs` key) — scope-aware Markdown reports.
+ * Monitoring Report page (internal `logs` key) — scope-aware HTML and Markdown reports.
  *
  * The backend snapshots scope, display names and the effective range when it
  * accepts the request. The last successful report stays visible when a later

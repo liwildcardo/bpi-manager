@@ -704,7 +704,7 @@ export interface MonitorReportReadout {
   value: string;
 }
 
-/** Generate one lifetime monitoring Markdown report for the accepted scope. */
+/** Generate one white-theme HTML report and Markdown evidence file for the accepted scope. */
 export function apiMonitorReport(
   payload: MonitorReportPayload,
   onProgress?: (job: JobInfo) => void

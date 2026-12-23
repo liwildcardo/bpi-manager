@@ -6,9 +6,11 @@ from __future__ import annotations
 
 import json
 from collections.abc import Sequence
+from datetime import datetime, timezone
 from html import escape
 
 from bpi_vif_manager.webapp.report_charts import (
+    ChartEvent,
     TrendCharts,
     TrendReportData,
     TrendSelection,
@@ -19,6 +21,10 @@ from bpi_vif_manager.webapp.report_charts import (
 def _average(values: Sequence[float | None]) -> float | None:
     present = [value for value in values if value is not None]
     return sum(present) / len(present) if present else None
+
+
+def _iso_text(value: float) -> str:
+    return datetime.fromtimestamp(value, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def _number(value: float | None, suffix: str = "") -> str:
@@ -67,20 +73,36 @@ def _selection_readouts(charts: TrendCharts) -> list[dict[str, str]]:
     ]
 
 
-def _selection_payload(selection: TrendSelection, window_start: float, window_end: float) -> dict:
+def _events_for_selection(
+    selection: TrendSelection, events: Sequence[ChartEvent]
+) -> tuple[ChartEvent, ...]:
+    if selection.mount_id is not None:
+        return tuple(event for event in events if event.mount_id == selection.mount_id)
+    if selection.device_id is not None:
+        return tuple(event for event in events if event.device_id == selection.device_id)
+    return tuple(events)
+
+
+def _selection_payload(
+    selection: TrendSelection,
+    window_start: float,
+    window_end: float,
+    events: Sequence[ChartEvent],
+) -> dict:
     charts = selection.charts
+    selection_events = _events_for_selection(selection, events)
     return {
         "key": selection.key,
         "label": selection.label,
         "deviceId": selection.device_id,
         "mountId": selection.mount_id,
-        "readouts": list(selection.readouts) if selection.readouts else _selection_readouts(charts),
+        "readouts": list(selection.readouts),
         "successSvg": render_line_chart_svg(
             "连接成功率",
             charts.success_rate,
             y_min=0,
             y_max=100,
-            events=charts.events,
+            events=selection_events,
             window_start=window_start,
             window_end=window_end,
         ),
@@ -106,7 +128,7 @@ def _selection_payload(selection: TrendSelection, window_start: float, window_en
                 "kind": event.kind,
                 "text": event.text,
             }
-            for event in charts.events
+            for event in selection_events
         ],
     }
 
@@ -122,11 +144,15 @@ def render_html_report(
 ) -> str:
     payload = {
         "dutSelections": [
-            _selection_payload(item, trend_data.window_start, trend_data.window_end)
+            _selection_payload(
+                item, trend_data.window_start, trend_data.window_end, trend_data.events
+            )
             for item in trend_data.dut_selections
         ],
         "clientSelections": [
-            _selection_payload(item, trend_data.window_start, trend_data.window_end)
+            _selection_payload(
+                item, trend_data.window_start, trend_data.window_end, trend_data.events
+            )
             for item in trend_data.client_selections
         ],
         "events": [
@@ -146,7 +172,10 @@ def render_html_report(
         for label, value in readouts
     )
     initial_events = (
-        "".join(f"<li>{escape(event.text)}</li>" for event in trend_data.events)
+        "".join(
+            f"<li>{escape(_iso_text(event.at))}：{escape(event.text)}</li>"
+            for event in trend_data.events
+        )
         or "<li>无数据事件</li>"
     )
     initial_dut_options = "".join(
@@ -286,7 +315,6 @@ function render() {{
     : '<li>无数据事件</li>';
 }}
 
-reportData.dutSelections.forEach(item => dutSelect.appendChild(option(item.key, item.label)));
 fillClients('all');
 dutSelect.addEventListener('change', () => {{
   fillClients(dutSelect.value);

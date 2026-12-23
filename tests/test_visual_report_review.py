@@ -1,8 +1,14 @@
 from __future__ import annotations
 
+import json
 import re
+import shutil
 import sqlite3
+import subprocess
 import threading
+from types import SimpleNamespace
+
+import pytest
 
 from bpi_vif_manager.webapp.jobs import JobCancelledError
 from bpi_vif_manager.webapp.monitor import MonitorStore
@@ -11,6 +17,7 @@ from bpi_vif_manager.webapp.report_charts import (
     ChartEvent,
     TrendPoint,
     TrendSeries,
+    build_trend_report,
     render_line_chart_svg,
 )
 from bpi_vif_manager.webapp.report_model import BusinessAttempt, ClientIdentity
@@ -100,7 +107,11 @@ def test_mismatched_mac_sample_does_not_contaminate_exact_trends(tmp_path):
         readouts = {item["label"]: item["value"] for item in result.readouts}
         assert "未归属 1" in open(result.path, encoding="utf-8").read()
         assert readouts["DUT 网关成功率"] == "100%"
-        assert '"value": "100%"' in html
+        data = json.loads(re.search(r"const reportData = (\{.*?\});", html).group(1))
+        selection_readouts = {
+            item["label"]: item["value"] for item in data["dutSelections"][0]["readouts"]
+        }
+        assert selection_readouts["DUT 网关成功率"] == "100%"
     finally:
         store.close()
 
@@ -181,6 +192,397 @@ def test_missing_period_uses_frozen_interval_and_keeps_window_boundaries():
     )
     assert svg.count("<path") == 0
     assert "01-02" in svg
+
+
+def test_normal_adjacent_buckets_remain_connected():
+    mount = {
+        "mount_id": "m1",
+        "device_id": "A",
+        "device_name": "设备A",
+        "client_type": "wireless",
+        "index": 0,
+        "mac": MAC,
+        "started_at": 0.0,
+        "ended_at": 600.0,
+    }
+    rows = [_row("m1", value) for value in (10.0, 15.0, 70.0, 75.0)]
+    data = build_trend_report(
+        rows,
+        [mount],
+        window_start=0.0,
+        window_end=600.0,
+        expected_interval_s=5.0,
+    )
+    series = data.dut_selections[0].charts.success_rate[0]
+    assert series.gap_limit_s is not None and series.gap_limit_s >= 60.0
+    svg = render_line_chart_svg("连接成功率", [series])
+    assert svg.count("<path") == 1
+
+
+def test_long_observed_gap_breaks_even_when_bucket_starts_are_adjacent():
+    mount = {
+        "mount_id": "m1",
+        "device_id": "A",
+        "device_name": "设备A",
+        "client_type": "wireless",
+        "index": 0,
+        "mac": MAC,
+        "started_at": 0.0,
+        "ended_at": 10800.0,
+    }
+    rows = [_row("m1", 10.0), _row("m1", 370.0)]
+    data = build_trend_report(
+        rows,
+        [mount],
+        window_start=0.0,
+        window_end=10800.0,
+        expected_interval_s=60.0,
+    )
+    series = data.dut_selections[0].charts.success_rate[0]
+    svg = render_line_chart_svg("连接成功率", [series])
+    assert svg.count("<path") == 0
+
+
+@pytest.mark.parametrize(
+    ("expected", "samples", "window_end", "paths"),
+    [
+        (5.0, (10.0, 15.0, 70.0, 75.0), 600.0, 1),
+        (60.0, (10.0, 370.0), 10800.0, 0),
+        (60.0, (10.0, 310.0), 10800.0, 1),
+        (5.0, (10.0, 100.0), 600.0, 0),
+    ],
+)
+def test_bucket_resolution_gap_boundaries(expected, samples, window_end, paths):
+    mount = {
+        "mount_id": "m1",
+        "device_id": "A",
+        "device_name": "设备A",
+        "client_type": "wireless",
+        "index": 0,
+        "mac": MAC,
+        "started_at": 0.0,
+        "ended_at": window_end,
+    }
+    rows = [_row("m1", value) for value in samples]
+    data = build_trend_report(
+        rows,
+        [mount],
+        window_start=0.0,
+        window_end=window_end,
+        expected_interval_s=expected,
+    )
+    series = data.dut_selections[0].charts.success_rate[0]
+    svg = render_line_chart_svg("连接成功率", [series])
+    assert svg.count("<path") == paths
+
+
+def test_global_events_are_available_to_javascript_selection(tmp_path):
+    store = MonitorStore(tmp_path / "monitor.sqlite")
+    try:
+        mount_id = _mount(store, started=0.0, ended=None)
+        store.insert([_row(mount_id, 0.0), _row(mount_id, 25.0)])
+        store.write_business_attempts(
+            [
+                BusinessAttempt(
+                    attempt_id="running-1",
+                    run_id="run-1",
+                    device_id="A",
+                    client_type="wireless",
+                    index=0,
+                    mac=MAC,
+                    mount_id=mount_id,
+                    target_host="example.com",
+                    queued_at=10.0,
+                    started_at=20.0,
+                    finished_at=None,
+                    observed_at=30.0,
+                    status="running",
+                )
+            ]
+        )
+        result = write_monitor_report(
+            store,
+            _request(start=0.0, end=100.0, accepted_at=2000.0),
+            tmp_path / "reports",
+            cancelled=lambda: False,
+        )
+        html = open(result.html_path, encoding="utf-8").read()
+        data = __import__("json").loads(re.search(r"const reportData = (\{.*?\});", html).group(1))
+        kinds = {event["kind"] for event in data["dutSelections"][0]["events"]}
+        assert {"mount_unconfirmed", "sample_gap", "business"} <= kinds
+        assert "business_unconfirmed" in kinds
+        assert "业务尚未确认 running-1" in html
+        assert "业务结束 running-1" not in html
+    finally:
+        store.close()
+
+
+def test_business_statuses_are_neutral_and_not_blank(tmp_path):
+    store = MonitorStore(tmp_path / "monitor.sqlite")
+    try:
+        mount_id = _mount(store)
+        store.insert([_row(mount_id, 20.0)])
+        attempts = [
+            BusinessAttempt(
+                attempt_id="done-1",
+                run_id="run-1",
+                device_id="A",
+                client_type="wireless",
+                index=0,
+                mac=MAC,
+                mount_id=mount_id,
+                target_host="example.com",
+                queued_at=10.0,
+                started_at=15.0,
+                finished_at=20.0,
+                observed_at=20.0,
+                status="success",
+                exit_code=0,
+                rx_bytes_delta=10,
+            ),
+            BusinessAttempt(
+                attempt_id="stopped-1",
+                run_id="run-1",
+                device_id="A",
+                client_type="wireless",
+                index=0,
+                mac=MAC,
+                mount_id=mount_id,
+                target_host="example.com",
+                queued_at=10.0,
+                started_at=15.0,
+                finished_at=21.0,
+                observed_at=21.0,
+                status="failed",
+                exit_code=1,
+                rx_bytes_delta=0,
+            ),
+        ]
+        store.write_business_attempts(attempts)
+        result = write_monitor_report(
+            store, _request(), tmp_path / "reports", cancelled=lambda: False
+        )
+        text = open(result.path, encoding="utf-8").read()
+        assert "已完成" in text and "已停止" in text
+        business_lines = [
+            line for line in text.splitlines() if "done-1" in line or "stopped-1" in line
+        ]
+        assert all("成功" not in line and "失败" not in line for line in business_lines)
+    finally:
+        store.close()
+
+
+def test_mac_punctuation_variants_have_identical_attribution(tmp_path):
+    store = MonitorStore(tmp_path / "monitor.sqlite")
+    try:
+        mount_id = _mount(store, mac="02:00:00:00:00:01")
+        store.insert([_row(mount_id, 20.0, mac="02-00-00-00-00-01")])
+        result = write_monitor_report(
+            store, _request(), tmp_path / "reports", cancelled=lambda: False
+        )
+        html = open(result.html_path, encoding="utf-8").read()
+        assert "已归属 1，历史 0，未归属 0" in open(result.path, encoding="utf-8").read()
+        data = json.loads(re.search(r"const reportData = (\{.*?\});", html).group(1))
+        selection_readouts = {
+            item["label"]: item["value"] for item in data["dutSelections"][0]["readouts"]
+        }
+        assert selection_readouts["DUT 网关成功率"] == "100%"
+    finally:
+        store.close()
+
+
+def test_concurrent_same_uuid_generation_does_not_overwrite(tmp_path, monkeypatch):
+    store = MonitorStore(tmp_path / "monitor.sqlite")
+    try:
+        mount_id = _mount(store)
+        store.insert([_row(mount_id, 20.0)])
+        from bpi_vif_manager.webapp import monitor_report
+
+        monkeypatch.setattr(monitor_report, "uuid4", lambda: SimpleNamespace(hex="deadbeef"))
+        barrier = threading.Barrier(2)
+        original_build = monitor_report._build_report
+
+        def synchronized_build(*args, **kwargs):
+            barrier.wait(2)
+            return original_build(*args, **kwargs)
+
+        monkeypatch.setattr(monitor_report, "_build_report", synchronized_build)
+        results = []
+
+        def generate():
+            results.append(
+                write_monitor_report(
+                    store, _request(), tmp_path / "reports", cancelled=lambda: False
+                )
+            )
+
+        first = threading.Thread(target=generate)
+        second = threading.Thread(target=generate)
+        first.start()
+        second.start()
+        first.join(5)
+        second.join(5)
+        assert len(results) == 2
+        assert len({result.path for result in results}) == 2
+        assert len({result.html_path for result in results}) == 2
+        for result in results:
+            assert open(result.path, encoding="utf-8").read()
+            assert open(result.html_path, encoding="utf-8").read()
+    finally:
+        store.close()
+
+
+def test_partial_first_bucket_is_clipped_to_window():
+    mount = {
+        "mount_id": "m1",
+        "device_id": "A",
+        "device_name": "设备A",
+        "client_type": "wireless",
+        "index": 0,
+        "mac": MAC,
+        "started_at": 0.0,
+        "ended_at": 600.0,
+    }
+    rows = [_row("m1", value) for value in (140.0, 145.0, 200.0, 205.0)]
+    data = build_trend_report(
+        rows,
+        [mount],
+        window_start=130.0,
+        window_end=600.0,
+        expected_interval_s=5.0,
+    )
+    series = data.dut_selections[0].charts.success_rate[0]
+    assert series.points[0].x == 130.0
+    svg = render_line_chart_svg("连接成功率", [series], window_start=130.0, window_end=600.0)
+    assert "M55.0" in svg
+
+
+def test_default_renderer_window_does_not_divide_by_zero():
+    series = [
+        TrendSeries(
+            "dut_success",
+            "DUT 网关成功率",
+            "%",
+            "#a45f00",
+            (TrendPoint(0.0, 100.0), TrendPoint(100.0, 99.0)),
+        )
+    ]
+    assert "<svg" in render_line_chart_svg("连接成功率", series, window_start=0.0, window_end=0.0)
+
+
+def test_readouts_strip_state_whitespace():
+    mount = {
+        "mount_id": "m1",
+        "device_id": "A",
+        "device_name": "设备A",
+        "client_type": "wireless",
+        "index": 0,
+        "mac": MAC,
+        "started_at": 0.0,
+        "ended_at": 600.0,
+    }
+    row = _row("m1", 10.0, state=" online ")
+    data = build_trend_report(
+        [row], [mount], window_start=0.0, window_end=600.0, expected_interval_s=5.0
+    )
+    readouts = {item["label"]: item["value"] for item in data.dut_selections[0].readouts}
+    assert readouts["关联/DHCP 在线比例"] == "100%"
+
+
+def test_javascript_replaces_initial_dut_options_instead_of_duplicating(tmp_path):
+    store = MonitorStore(tmp_path / "monitor.sqlite")
+    try:
+        mount_id = _mount(store)
+        store.insert([_row(mount_id, 20.0)])
+        result = write_monitor_report(
+            store, _request(), tmp_path / "reports", cancelled=lambda: False
+        )
+        html = open(result.html_path, encoding="utf-8").read()
+        initial_options = re.findall(
+            r'<option value="([^"]+)">([^<]*)</option>',
+            re.search(r'<select id="dut-select">(.*?)</select>', html).group(1),
+        )
+        assert [value for value, _label in initial_options] == ["all", "A"]
+        script = re.search(r"<script>(.*?)</script>", html, re.S).group(1)
+        harness = r"""
+const vm = require('node:vm');
+const fs = require('node:fs');
+const script = fs.readFileSync(process.argv[2], 'utf8');
+const initialOptions = JSON.parse(fs.readFileSync(process.argv[3], 'utf8'));
+function element(id) {
+  return {
+    id, value: 'all', innerHTML: '', children: [], listeners: {},
+    appendChild(node) { this.children.push(node); },
+    addEventListener(name, handler) { this.listeners[name] = handler; },
+  };
+}
+const ids = [
+  'dut-select','client-select','readouts','chart-success',
+  'chart-probe','chart-throughput','event-list'
+];
+const elements = Object.fromEntries(ids.map(id => [id, element(id)]));
+elements['dut-select'].children = initialOptions;
+elements['dut-select'].value = 'all';
+elements['client-select'].value = 'all';
+const document = {
+  getElementById(id) { return elements[id]; },
+  createElement() { return { value: '', textContent: '' }; },
+};
+vm.runInNewContext(script, { document, console, Date, JSON, String });
+if (elements['dut-select'].children.length !== initialOptions.length) {
+  throw new Error('DUT options changed');
+}
+if (elements['dut-select'].value !== 'all') throw new Error('DUT selection lost');
+if (!elements['chart-success'].innerHTML.includes('<svg')) throw new Error('chart missing');
+elements['chart-success'].innerHTML = 'sentinel';
+elements['dut-select'].value = 'A';
+elements['dut-select'].listeners.change();
+if (elements['dut-select'].children.length !== initialOptions.length) {
+  throw new Error('DUT options lost on change');
+}
+if (elements['chart-success'].innerHTML === 'sentinel') {
+  throw new Error('DUT change did not update chart');
+}
+console.log('OK');
+"""
+        node = shutil.which("node")
+        if node is None:
+            pytest.skip("node unavailable")
+        script_path = tmp_path / "report-script.js"
+        options_path = tmp_path / "initial-options.json"
+        harness_path = tmp_path / "dom-harness.js"
+        script_path.write_text(script, encoding="utf-8")
+        options_path.write_text(json.dumps(initial_options), encoding="utf-8")
+        harness_path.write_text(harness, encoding="utf-8")
+        completed = subprocess.run(
+            [node, str(harness_path), str(script_path), str(options_path)],
+            check=False,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+        )
+        assert completed.returncode == 0, completed.stderr
+        assert completed.stdout.strip() == "OK"
+    finally:
+        store.close()
+
+
+def test_sample_gap_events_use_actual_intervals(tmp_path):
+    store = MonitorStore(tmp_path / "monitor.sqlite")
+    try:
+        mount_id = _mount(store, started=0.0, ended=100.0)
+        store.insert([_row(mount_id, value) for value in (10.0, 30.0, 60.0)])
+        result = write_monitor_report(
+            store,
+            _request(start=0.0, end=100.0, accepted_at=2000.0),
+            tmp_path / "reports",
+            cancelled=lambda: False,
+        )
+        html = open(result.html_path, encoding="utf-8").read()
+        assert "1970-01-01T00:00:10Z 至 1970-01-01T00:00:30Z" in html
+        assert "1970-01-01T00:00:30Z 至 1970-01-01T00:01:00Z" in html
+    finally:
+        store.close()
 
 
 def test_empty_scoped_dut_and_generation_labels_are_complete(tmp_path):

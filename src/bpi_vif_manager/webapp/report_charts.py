@@ -3,17 +3,21 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from html import escape
 from statistics import median
 from typing import Any, Literal
+
+from bpi_vif_manager.webapp.report_model import normalize_mac
 
 
 @dataclass(frozen=True)
 class TrendPoint:
     x: float
     y: float | None
+    first_observed: float | None = None
+    last_observed: float | None = None
 
 
 @dataclass(frozen=True)
@@ -26,6 +30,7 @@ class TrendSeries:
     axis: Literal["left", "right"] = "left"
     dashed: bool = False
     gap_limit_s: float | None = None
+    bucket_s: float | None = None
 
 
 @dataclass(frozen=True)
@@ -86,26 +91,34 @@ class _BucketStats:
     rx_count: int = 0
     tx_total: float = 0.0
     tx_count: int = 0
+    observed: dict[str, list[float]] = field(default_factory=dict)
 
-    def add(self, row: Mapping[str, Any]) -> None:
+    def _observe(self, key: str, observed_at: float) -> None:
+        self.observed.setdefault(key, []).append(observed_at)
+
+    def add(self, row: Mapping[str, Any], observed_at: float) -> None:
         self._add_probe(
             row.get("ping_dut_loss"),
             row.get("ping_dut_rtt"),
             "dut",
+            observed_at,
         )
         self._add_probe(
             row.get("ping_wan_loss"),
             row.get("ping_wan_rtt"),
             "wan",
+            observed_at,
         )
         dns_ok = row.get("dns_ok")
         if dns_ok is not None:
             self.dns_valid += 1
             self.dns_success += 1 if bool(dns_ok) else 0
+            self._observe("dns_success", observed_at)
         http_code = _float_or_none(row.get("http_code"))
         http_ms = _float_or_none(row.get("http_ms"))
         if http_code is not None or http_ms is not None:
             self.http_valid += 1
+            self._observe("http_success", observed_at)
         if http_code is not None and http_code > 0:
             self.http_success += 1
         rx_bps = _float_or_none(row.get("rx_bps"))
@@ -113,11 +126,13 @@ class _BucketStats:
         if rx_bps is not None:
             self.rx_total += rx_bps * 8 / 1_000_000
             self.rx_count += 1
+            self._observe("rx_mbps", observed_at)
         if tx_bps is not None:
             self.tx_total += tx_bps * 8 / 1_000_000
             self.tx_count += 1
+            self._observe("tx_mbps", observed_at)
 
-    def _add_probe(self, loss_value: Any, rtt_value: Any, prefix: str) -> None:
+    def _add_probe(self, loss_value: Any, rtt_value: Any, prefix: str, observed_at: float) -> None:
         loss = _float_or_none(loss_value)
         rtt = _float_or_none(rtt_value)
         if loss is not None and not 0 <= loss <= 1:
@@ -126,6 +141,7 @@ class _BucketStats:
             return
         valid = getattr(self, f"{prefix}_valid")
         setattr(self, f"{prefix}_valid", valid + 1)
+        self._observe(f"{prefix}_success", observed_at)
         successful = (loss is not None and loss < 1) or (loss is None and rtt is not None)
         if successful:
             success = getattr(self, f"{prefix}_success")
@@ -135,11 +151,13 @@ class _BucketStats:
                 count = getattr(self, f"{prefix}_rtt_count")
                 setattr(self, f"{prefix}_rtt_total", total + rtt)
                 setattr(self, f"{prefix}_rtt_count", count + 1)
+                self._observe(f"{prefix}_rtt", observed_at)
         if loss is not None:
             loss_total = getattr(self, f"{prefix}_loss_total")
             loss_count = getattr(self, f"{prefix}_loss_count")
             setattr(self, f"{prefix}_loss_total", loss_total + loss * 100)
             setattr(self, f"{prefix}_loss_count", loss_count + 1)
+            self._observe(f"{prefix}_loss", observed_at)
 
 
 @dataclass(frozen=True)
@@ -216,7 +234,7 @@ def _attributed_rows(
             continue
         if str(row.get("index") or "") != str(mount.get("index") or ""):
             continue
-        if str(row.get("mac") or "").lower() != str(mount.get("mac") or "").lower():
+        if normalize_mac(row.get("mac")) != normalize_mac(mount.get("mac")):
             continue
         attributed.append(_AttributedRow(row, mount, observed_at))
     return sorted(attributed, key=lambda item: item.observed_at)
@@ -256,12 +274,14 @@ def _build_charts(
     expected_interval_s: float,
 ) -> TrendCharts:
     bucket_s = _bucket_size(window_start, window_end)
-    starts = _bucket_starts(window_start, window_end, bucket_s)
+    starts = [
+        max(start, window_start) for start in _bucket_starts(window_start, window_end, bucket_s)
+    ]
     aggregates = {start: _BucketStats() for start in starts}
     for item in rows:
-        bucket = (item.observed_at // bucket_s) * bucket_s
+        bucket = max((item.observed_at // bucket_s) * bucket_s, window_start)
         if bucket in aggregates:
-            aggregates[bucket].add(item.row)
+            aggregates[bucket].add(item.row, item.observed_at)
 
     def series(
         key: str,
@@ -273,15 +293,28 @@ def _build_charts(
         axis: Literal["left", "right"] = "left",
         dashed: bool = False,
     ) -> TrendSeries:
+        points = []
+        for start in starts:
+            stats = aggregates[start]
+            observed = stats.observed.get(key, [])
+            points.append(
+                TrendPoint(
+                    start,
+                    value(stats),
+                    min(observed) if observed else None,
+                    max(observed) if observed else None,
+                )
+            )
         return TrendSeries(
             key,
             label,
             unit,
             color,
-            tuple(TrendPoint(start, value(aggregates[start])) for start in starts),
+            tuple(points),
             axis,
             dashed,
-            2 * expected_interval_s,
+            max(2 * expected_interval_s, bucket_s),
+            bucket_s,
         )
 
     return TrendCharts(
@@ -372,7 +405,7 @@ def _format_value(value: float | None, suffix: str = "") -> str:
 def _readouts_for_rows(rows: Sequence[_AttributedRow]) -> tuple[dict[str, str], ...]:
     sample_count = len(rows)
     online_samples = sum(
-        str(item.row.get("state") or "").lower() == "online"
+        str(item.row.get("state") or "").strip().lower() == "online"
         and bool(str(item.row.get("ip") or "").strip())
         for item in rows
     )
@@ -624,9 +657,16 @@ def _segments(
                 segments.append(current)
                 current = []
             continue
-        if current and gap_limit is not None and point.x - current[-1].x > gap_limit:
-            segments.append(current)
-            current = []
+        if current:
+            previous = current[-1]
+            if previous.last_observed is not None and point.first_observed is not None:
+                actual_gap = point.first_observed - previous.last_observed
+                if gap_limit_s is not None and actual_gap > gap_limit_s:
+                    segments.append(current)
+                    current = []
+            elif gap_limit is not None and point.x - previous.x > gap_limit:
+                segments.append(current)
+                current = []
         current.append(point)
     if current:
         segments.append(current)
@@ -656,7 +696,7 @@ def render_line_chart_svg(
     if not x_values:
         x_values = [point.x for item in series for point in item.points]
     x_min, x_max = _domain(x_values, None, None)
-    if window_start is not None and window_end is not None:
+    if window_start is not None and window_end is not None and window_end > window_start:
         x_min, x_max = window_start, window_end
     if window_start is None and x_values and len(set(x_values)) == 1:
         x_min, x_max = x_min - 0.5, x_max + 0.5

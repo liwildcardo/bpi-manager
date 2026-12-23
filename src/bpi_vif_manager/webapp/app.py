@@ -681,7 +681,9 @@ def create_app(fleet: FleetManager) -> FastAPI:
             opened = open_local_report(Path(raw))
             if not opened:
                 return err("could not open report", code="open_failed", status_code=400)
-        except (OSError, ValueError, webbrowser.Error) as error:
+        except webbrowser.Error as error:
+            return err(str(error), code="open_failed", status_code=400)
+        except (OSError, ValueError) as error:
             return err(str(error), code="invalid_report_path", status_code=400)
         return ok({"opened": True})
 

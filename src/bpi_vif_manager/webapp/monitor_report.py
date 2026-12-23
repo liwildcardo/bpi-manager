@@ -11,7 +11,7 @@ from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
-from html import escape
+from html import escape, unescape
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Literal
@@ -398,6 +398,7 @@ class MountStats:
     has_counter_pair: bool = False
     counter_gaps: int = 0
     sample_gaps: int = 0
+    gap_intervals: list[tuple[float, float]] = field(default_factory=list)
 
     def add_sample(
         self, row: dict, observed_at: float, bucket_start: float, interval: float
@@ -406,6 +407,7 @@ class MountStats:
         previous_sample_at = self.last_sample
         if self.last_sample is not None and observed_at - self.last_sample > 2 * interval:
             self.sample_gaps += 1
+            self.gap_intervals.append((self.last_sample, observed_at))
         self.first_sample = (
             observed_at if self.first_sample is None else min(self.first_sample, observed_at)
         )
@@ -869,11 +871,17 @@ def _neutral_status(status: str) -> str:
         "stopped": "已停止",
         "running": "运行中",
         "queued": "排队中",
+        "成功": "已完成",
+        "失败": "已停止",
+        "已停止": "已停止",
+        "运行中": "运行中",
+        "排队中": "排队中",
     }.get(status, status)
 
 
 def _html_escape(value: Any) -> str:
-    plain = re.sub(r"\\([\\`*_{}\[\]()#+\-.!|>])", r"\1", str(value if value is not None else "—"))
+    decoded = unescape(str(value if value is not None else "—"))
+    plain = re.sub(r"\\([\\`*_{}\[\]()#+\-.!|>])", r"\1", decoded)
     return escape(_neutralize_text(plain), quote=True)
 
 
@@ -1632,12 +1640,12 @@ def _build_report(
                     mount_id,
                 )
             )
-        if stats.sample_gaps:
+        for gap_start, gap_end in stats.gap_intervals:
             data_events.append(
                 ChartEvent(
-                    stats.last_sample if stats.last_sample is not None else stats.observable_start,
+                    gap_end,
                     "sample_gap",
-                    f"采样空档 {stats.sample_gaps} 次",
+                    f"采样空档：{_iso(gap_start)} 至 {_iso(gap_end)}",
                     str(mount.get("device_id") or ""),
                     mount_id,
                 )
@@ -1650,11 +1658,23 @@ def _build_report(
         for value, text in (
             (row.get("queued_at"), f"业务排队 {attempt_id}"),
             (row.get("started_at"), f"业务开始 {attempt_id}"),
-            (row.get("finished_at") or row.get("observed_at"), f"业务结束 {attempt_id}"),
+            (row.get("finished_at"), f"业务结束 {attempt_id}"),
         ):
             timestamp = _float_or_none(value)
             if timestamp is not None and window_start <= timestamp < window_end:
                 data_events.append(ChartEvent(timestamp, "business", text, device_id, mount_id))
+        if not attempt["confirmed"]:
+            observed_at = _float_or_none(row.get("observed_at"))
+            if observed_at is not None and window_start <= observed_at < window_end:
+                data_events.append(
+                    ChartEvent(
+                        observed_at,
+                        "business_unconfirmed",
+                        f"业务尚未确认 {attempt_id}",
+                        device_id,
+                        mount_id,
+                    )
+                )
     trend_data = replace(trend_data, events=tuple(sorted(data_events, key=lambda event: event.at)))
     markdown, details_html = _render_data_report(
         request=request,
@@ -1724,20 +1744,30 @@ def _build_report(
     )
 
 
-def _reserve_destination(directory: Path) -> Path:
+def _reserve_destination(directory: Path, attempt: int = 0) -> Path:
     stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+    suffix = uuid4().hex[:8] + (f"-{attempt}" if attempt else "")
     while True:
-        candidate = directory / f"fleet-monitor-report-{stamp}-{uuid4().hex[:8]}.md"
+        candidate = directory / f"fleet-monitor-report-{stamp}-{suffix}.md"
         if not candidate.exists():
             return candidate
+        suffix = uuid4().hex[:8] + (f"-{attempt}" if attempt else "")
 
 
-def _reserve_destination_pair(directory: Path) -> tuple[Path, Path]:
-    while True:
-        markdown = _reserve_destination(directory)
+def _reserve_destination_pair(directory: Path) -> tuple[Path, Path, Path]:
+    for attempt in range(1000):
+        markdown = _reserve_destination(directory, attempt)
         html = markdown.with_suffix(".html")
-        if not html.exists():
-            return markdown, html
+        lock = directory / f".{markdown.stem}.lock"
+        if html.exists():
+            continue
+        try:
+            descriptor = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        except FileExistsError:
+            continue
+        os.close(descriptor)
+        return markdown, html, lock
+    raise RuntimeError("unable to allocate report destination")
 
 
 def _open_text(path: Path):
@@ -1760,9 +1790,10 @@ def write_monitor_report(
     html_destination: Path | None = None
     temporary_path: Path | None = None
     html_temporary_path: Path | None = None
+    lock_path: Path | None = None
     published_all = False
     try:
-        destination, html_destination = _reserve_destination_pair(target_directory)
+        destination, html_destination, lock_path = _reserve_destination_pair(target_directory)
         descriptor, temporary_name = tempfile.mkstemp(
             prefix=".fleet-monitor-report-", suffix=".md.tmp", dir=target_directory
         )
@@ -1823,6 +1854,8 @@ def write_monitor_report(
             temporary_path.unlink()
         if html_temporary_path is not None and html_temporary_path.exists():
             html_temporary_path.unlink()
+        if lock_path is not None and lock_path.exists():
+            lock_path.unlink()
         if not published_all:
             for path in (destination, html_destination):
                 if path is not None and path.exists():

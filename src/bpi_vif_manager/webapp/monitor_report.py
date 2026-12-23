@@ -25,7 +25,7 @@ from bpi_vif_manager.webapp.monitor import (
     MonitorStore,
 )
 from bpi_vif_manager.webapp.probes import ProbeTargets
-from bpi_vif_manager.webapp.report_charts import ChartEvent, TrendReportData, build_trend_report
+from bpi_vif_manager.webapp.report_charts import ChartEvent, TrendAccumulator, TrendReportData
 from bpi_vif_manager.webapp.report_html import render_html_report
 from bpi_vif_manager.webapp.report_model import normalize_mac
 from bpi_vif_manager.webapp.report_verdict import (
@@ -383,7 +383,6 @@ class MountStats:
     observable_start: float
     observable_end: float
     stats: SampleStats = field(default_factory=SampleStats)
-    buckets: dict[float, SampleStats] = field(default_factory=dict)
     raw_count: int = 0
     first_sample: float | None = None
     last_sample: float | None = None
@@ -391,7 +390,6 @@ class MountStats:
     last_state_at: float | None = None
     disconnects: int = 0
     counter_previous: dict[str, tuple[float, int, int]] = field(default_factory=dict)
-    rate_validity: dict[tuple[str, float], bool] = field(default_factory=dict)
     last_counter_iface: str | None = None
     rx_delta: int = 0
     tx_delta: int = 0
@@ -400,9 +398,7 @@ class MountStats:
     sample_gaps: int = 0
     gap_intervals: list[tuple[float, float]] = field(default_factory=list)
 
-    def add_sample(
-        self, row: dict, observed_at: float, bucket_start: float, interval: float
-    ) -> None:
+    def add_sample(self, row: dict, observed_at: float, interval: float) -> dict:
         self.raw_count += 1
         previous_sample_at = self.last_sample
         if self.last_sample is not None and observed_at - self.last_sample > 2 * interval:
@@ -443,13 +439,8 @@ class MountStats:
         rates_valid = _rates_are_valid(
             previous_sample_at, previous_counter, observed_at, rx_bytes, tx_bytes, interval
         )
-        self.rate_validity[(str(row.get("iface") or ""), observed_at)] = rates_valid
-        row_for_stats = dict(row)
-        if not rates_valid:
-            row_for_stats["rx_bps"] = None
-            row_for_stats["tx_bps"] = None
+        row_for_stats = row if rates_valid else dict(row, rx_bps=None, tx_bps=None)
         self.stats.add_raw(row_for_stats)
-        self.buckets.setdefault(bucket_start, SampleStats()).add_raw(row_for_stats)
         if iface and rx_bytes is not None and tx_bytes is not None:
             if previous is not None:
                 previous_at, previous_rx, previous_tx = previous
@@ -468,6 +459,7 @@ class MountStats:
                 self.counter_previous.pop(iface, None)
             else:
                 self.counter_previous.clear()
+        return row_for_stats
 
 
 @dataclass
@@ -481,14 +473,11 @@ class ObservationGroup:
     last_observed: float | None = None
     sample_count: int = 0
     stats: SampleStats = field(default_factory=SampleStats)
-    buckets: dict[float, SampleStats] = field(default_factory=dict)
     markers: Counter[str] = field(default_factory=Counter)
     counter_previous: dict[str, tuple[float, int, int]] = field(default_factory=dict)
     last_counter_iface: str | None = None
 
-    def add_sample(
-        self, row: dict, observed_at: float, bucket_start: float, interval: float = 5.0
-    ) -> None:
+    def add_sample(self, row: dict, observed_at: float, interval: float) -> None:
         previous_sample_at = self.last_observed
         self.sample_count += 1
         self.first_observed = (
@@ -516,7 +505,6 @@ class ObservationGroup:
             row_for_stats["rx_bps"] = None
             row_for_stats["tx_bps"] = None
         self.stats.add_raw(row_for_stats)
-        self.buckets.setdefault(bucket_start, SampleStats()).add_raw(row_for_stats)
         if iface and rx_bytes is not None and tx_bytes is not None:
             self.counter_previous[iface] = (observed_at, rx_bytes, tx_bytes)
         elif iface:
@@ -638,29 +626,16 @@ class RollupGroup:
     first_minute: float | None = None
     last_minute: float | None = None
     stats: SampleStats = field(default_factory=SampleStats)
-    buckets: dict[float, SampleStats] = field(default_factory=dict)
     device_name: str = ""
 
-    def add_minute(self, row: dict, bucket_start: float) -> None:
+    def add_minute(self, row: dict) -> None:
         minute = float(row["ts"])
         self.minute_count += 1
         self.first_minute = minute if self.first_minute is None else min(self.first_minute, minute)
         self.last_minute = minute if self.last_minute is None else max(self.last_minute, minute)
         self.stats.add_raw(row)
-        self.buckets.setdefault(bucket_start, SampleStats()).add_raw(row)
         if not self.device_name:
             self.device_name = str(row.get("device_name") or "")
-
-
-def _bucket_size(window_start: float, window_end: float) -> float:
-    length = window_end - window_start
-    if length <= 2 * 3600:
-        return 60.0
-    if length <= 24 * 3600:
-        return 300.0
-    if length <= 7 * 86400:
-        return 3600.0
-    return 86400.0
 
 
 def _client_filter(client_type: str) -> tuple[str, tuple[Any, ...]]:
@@ -898,95 +873,6 @@ def _percent_value(value: float | None) -> str:
     return "—" if value is None else _number(value) + "%"
 
 
-def _average_value(metric) -> float | None:
-    return metric.average if metric is not None else None
-
-
-def _aggregate_readouts(rows: Sequence[ClientReportRow]) -> list[tuple[str, str]]:
-    sample_count = sum(row.evidence.sample_count for row in rows)
-    online_samples = sum(row.evidence.online_samples for row in rows)
-
-    def ratio(success: int, valid: int) -> float | None:
-        return success / valid * 100 if valid else None
-
-    def metric_value(stats, path: str):
-        value = stats
-        for part in path.split("."):
-            value = getattr(value, part)
-        return value
-
-    def weighted(metric: str) -> float | None:
-        total = sum(metric_value(row.stats.stats, metric).total for row in rows)
-        count = sum(metric_value(row.stats.stats, metric).count for row in rows)
-        return total / count if count else None
-
-    return [
-        ("关联/DHCP 在线比例", _percent_value(ratio(online_samples, sample_count))),
-        (
-            "DUT 网关成功率",
-            _percent_value(
-                ratio(
-                    sum(row.stats.stats.dut.success for row in rows),
-                    sum(row.stats.stats.dut.valid for row in rows),
-                )
-            ),
-        ),
-        (
-            "WAN 公网成功率",
-            _percent_value(
-                ratio(
-                    sum(row.stats.stats.wan.success for row in rows),
-                    sum(row.stats.stats.wan.valid for row in rows),
-                )
-            ),
-        ),
-        (
-            "DNS 成功率",
-            _percent_value(
-                ratio(
-                    sum(row.stats.stats.dns_ok for row in rows),
-                    sum(row.stats.stats.dns_valid for row in rows),
-                )
-            ),
-        ),
-        (
-            "HTTP 可达率",
-            _percent_value(
-                ratio(
-                    sum(row.stats.stats.http_reachable for row in rows),
-                    sum(row.stats.stats.http_valid for row in rows),
-                )
-            ),
-        ),
-        (
-            "DUT 平均 RTT",
-            _value_unit(weighted("dut.success_rtt"), "ms"),
-        ),
-        (
-            "WAN 平均 RTT",
-            _value_unit(weighted("wan.success_rtt"), "ms"),
-        ),
-        (
-            "DUT 平均丢包率",
-            _percent_value(
-                (weighted("dut.loss") or 0) * 100
-                if sum(row.stats.stats.dut.loss.count for row in rows)
-                else None
-            ),
-        ),
-        (
-            "WAN 平均丢包率",
-            _percent_value(
-                (weighted("wan.loss") or 0) * 100
-                if sum(row.stats.stats.wan.loss.count for row in rows)
-                else None
-            ),
-        ),
-        ("接收平均速率", _value_unit(weighted("rx_mbps"), "Mbps")),
-        ("发送平均速率", _value_unit(weighted("tx_mbps"), "Mbps")),
-    ]
-
-
 def _client_metric_values(row: ClientReportRow, request: ReportRequest) -> list[str]:
     evidence = row.evidence
     stats = row.stats.stats
@@ -1032,6 +918,7 @@ def _render_data_report(
     request: ReportRequest,
     window_start: float,
     window_end: float,
+    readouts: Sequence[tuple[str, str]],
     client_rows: Sequence[ClientReportRow],
     historical_mounts: Sequence[tuple[dict[str, Any], MountStats]],
     attempts: Sequence[dict],
@@ -1072,7 +959,6 @@ def _render_data_report(
         "",
     ]
     details = []
-    readouts = _aggregate_readouts(client_rows)
     readout_rows = [[label, value] for label, value in readouts]
     markdown.extend(_table(["指标", "数值"], readout_rows))
     details.append("<h3>关键指标</h3>" + _html_table(["指标", "数值"], readout_rows))
@@ -1362,7 +1248,7 @@ def _build_report(
     window_end = min(request.end, request.accepted_at)
     if not window_start < window_end:
         raise ValueError("invalid_report_range")
-    bucket_s = _bucket_size(window_start, window_end)
+    trends = TrendAccumulator(window_start, window_end, request.expected_interval_s)
     ids = list(request.device_ids)
     placeholders = ", ".join("?" for _ in ids)
     client_sql, client_params = _client_filter(request.client_type)
@@ -1414,7 +1300,6 @@ def _build_report(
     unassigned_groups: dict[tuple[str, str, int, str], ObservationGroup] = {}
     rollup_groups: dict[tuple[str, str, int, str], RollupGroup] = {}
     rollup_count = 0
-    trend_rows: list[dict[str, Any]] = []
     if ids and rollup_start + 60 <= history_end and rollup_start + 60 <= window_end:
         rollup_sql = (
             'SELECT "ts", device_id, device_name, client_type, "index", iface, mac, state, '
@@ -1435,7 +1320,6 @@ def _build_report(
                 break
             for raw_row in batch:
                 row = dict(raw_row)
-                trend_rows.append(row)
                 rollup_count += 1
                 key = (
                     str(row["device_id"]),
@@ -1444,8 +1328,7 @@ def _build_report(
                     normalize_mac(row.get("mac")),
                 )
                 group = rollup_groups.setdefault(key, RollupGroup(*key))
-                bucket_start = math.floor(float(row["ts"]) / bucket_s) * bucket_s
-                group.add_minute(row, bucket_start)
+                group.add_minute(row)
             if cancelled():
                 raise JobCancelledError()
 
@@ -1458,7 +1341,7 @@ def _build_report(
             'AND COALESCE(samples.report_observed_at, samples."ts") >= ? '
             'AND COALESCE(samples.report_observed_at, samples."ts") < ? '
             f'AND samples."ts" <= ?{client_sql} '
-            'ORDER BY device_id, client_type, "index", mac, '
+            'ORDER BY device_id, client_type, "index", '
             'COALESCE(samples.report_observed_at, samples."ts"), samples."ts", samples.rowid'
         )
         cursor = conn.execute(
@@ -1471,13 +1354,11 @@ def _build_report(
                 break
             for raw_row in batch:
                 row = dict(raw_row)
-                trend_rows.append(row)
                 observed_at = _float_or_none(row.get("report_observed_at"))
                 is_legacy = observed_at is None
                 observed_at = float(row["ts"]) if is_legacy else observed_at
                 assert observed_at is not None
                 raw_count += 1
-                bucket_start = math.floor(observed_at / bucket_s) * bucket_s
                 marker = row.get("report_mount_id")
                 mount = None if marker is None else mounts_by_id.get(str(marker))
                 if (
@@ -1485,9 +1366,11 @@ def _build_report(
                     and mount is not None
                     and _mount_identity_matches(row, mount, observed_at)
                 ):
-                    mount_stats[str(mount["mount_id"])].add_sample(
-                        row, observed_at, bucket_start, request.expected_interval_s
+                    mount_id = str(mount["mount_id"])
+                    sample = mount_stats[mount_id].add_sample(
+                        row, observed_at, request.expected_interval_s
                     )
+                    trends.add_sample(mount_id, sample, observed_at)
                     assigned_count += 1
                 else:
                     key = (
@@ -1498,7 +1381,7 @@ def _build_report(
                     )
                     groups = legacy_groups if is_legacy else unassigned_groups
                     group = groups.setdefault(key, ObservationGroup(*key))
-                    group.add_sample(row, observed_at, bucket_start, request.expected_interval_s)
+                    group.add_sample(row, observed_at, request.expected_interval_s)
                     if is_legacy:
                         legacy_count += 1
                     else:
@@ -1598,20 +1481,7 @@ def _build_report(
     else:
         report_verdict = "pass"
 
-    validated_trend_rows = []
-    for row in trend_rows:
-        validated = dict(row)
-        stats = mount_stats.get(str(row.get("report_mount_id") or ""))
-        if stats is not None:
-            observed_at = _float_or_none(row.get("report_observed_at"))
-            observed_at = float(row["ts"]) if observed_at is None else observed_at
-            rate_valid = stats.rate_validity.get((str(row.get("iface") or ""), observed_at), False)
-            if not rate_valid:
-                validated["rx_bps"] = None
-                validated["tx_bps"] = None
-        validated_trend_rows.append(validated)
-    trend_data = build_trend_report(
-        validated_trend_rows,
+    trend_data = trends.build(
         [
             dict(
                 mount,
@@ -1621,9 +1491,6 @@ def _build_report(
             )
             for mount in mount_rows
         ],
-        window_start=window_start,
-        window_end=window_end,
-        expected_interval_s=request.expected_interval_s,
         device_ids=request.device_ids,
         device_names=request.device_names,
     )
@@ -1676,10 +1543,13 @@ def _build_report(
                     )
                 )
     trend_data = replace(trend_data, events=tuple(sorted(data_events, key=lambda event: event.at)))
+    default_readouts = trend_data.dut_selections[0].readouts
+    readouts = [(item["label"], item["value"]) for item in default_readouts]
     markdown, details_html = _render_data_report(
         request=request,
         window_start=window_start,
         window_end=window_end,
+        readouts=readouts,
         client_rows=client_report_rows,
         historical_mounts=historical_mounts,
         attempts=attempts,
@@ -1695,19 +1565,6 @@ def _build_report(
         raw_cutoff=raw_cutoff,
         raw_start=raw_start,
     )
-    readout_rows = list(client_report_rows)
-    for mount, stats in historical_mounts:
-        mount_id = str(mount["mount_id"])
-        evidence = build_client_evidence(
-            mount,
-            stats,
-            business_by_mount.get(mount_id, ()),
-            request,
-            stats.observable_start,
-            stats.observable_end,
-        )
-        readout_rows.append(ClientReportRow(mount, stats, evidence, evaluate_client(evidence)))
-    readouts = _aggregate_readouts(readout_rows)
     scope_names = ", ".join(
         request.device_names.get(device_id, device_id) for device_id in request.device_ids
     )
@@ -1729,7 +1586,7 @@ def _build_report(
         markdown=_neutralize_text(markdown),
         html=_neutralize_text(html),
         trend_data=trend_data,
-        readouts=tuple({"label": label, "value": value} for label, value in readouts),
+        readouts=default_readouts,
         dut_verdicts=dut_verdicts,
         mounts=len(mount_stats),
         raw_samples=raw_count,
@@ -1744,29 +1601,27 @@ def _build_report(
     )
 
 
-def _reserve_destination(directory: Path, attempt: int = 0) -> Path:
-    stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
-    suffix = uuid4().hex[:8] + (f"-{attempt}" if attempt else "")
-    while True:
-        candidate = directory / f"fleet-monitor-report-{stamp}-{suffix}.md"
-        if not candidate.exists():
-            return candidate
-        suffix = uuid4().hex[:8] + (f"-{attempt}" if attempt else "")
-
-
 def _reserve_destination_pair(directory: Path) -> tuple[Path, Path, Path]:
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
     for attempt in range(1000):
-        markdown = _reserve_destination(directory, attempt)
+        suffix = uuid4().hex[:8] + (f"-{attempt}" if attempt else "")
+        markdown = directory / f"fleet-monitor-report-{stamp}-{suffix}.md"
         html = markdown.with_suffix(".html")
         lock = directory / f".{markdown.stem}.lock"
-        if html.exists():
-            continue
         try:
             descriptor = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
         except FileExistsError:
             continue
-        os.close(descriptor)
-        return markdown, html, lock
+        keep_lock = False
+        try:
+            os.close(descriptor)
+            # A previous writer may have published this name before we acquired the lock.
+            if not os.path.lexists(markdown) and not os.path.lexists(html):
+                keep_lock = True
+                return markdown, html, lock
+        finally:
+            if not keep_lock:
+                lock.unlink()
     raise RuntimeError("unable to allocate report destination")
 
 
@@ -1791,19 +1646,20 @@ def write_monitor_report(
     temporary_path: Path | None = None
     html_temporary_path: Path | None = None
     lock_path: Path | None = None
-    published_all = False
+    published: list[Path] = []
+    completed = False
     try:
         destination, html_destination, lock_path = _reserve_destination_pair(target_directory)
         descriptor, temporary_name = tempfile.mkstemp(
             prefix=".fleet-monitor-report-", suffix=".md.tmp", dir=target_directory
         )
-        os.close(descriptor)
         temporary_path = Path(temporary_name)
+        os.close(descriptor)
         descriptor, html_temporary_name = tempfile.mkstemp(
             prefix=".fleet-monitor-report-", suffix=".html.tmp", dir=target_directory
         )
-        os.close(descriptor)
         html_temporary_path = Path(html_temporary_name)
+        os.close(descriptor)
         with store.report_snapshot() as conn:
             build = _build_report(conn, request, cancelled)
         if cancelled():
@@ -1817,13 +1673,14 @@ def write_monitor_report(
         if cancelled():
             raise JobCancelledError()
         os.replace(html_temporary_path, html_destination)
+        published.append(html_destination)
         if cancelled():
             raise JobCancelledError()
         os.replace(temporary_path, destination)
+        published.append(destination)
         if cancelled():
             raise JobCancelledError()
-        published_all = True
-        return ReportResult(
+        result = ReportResult(
             path=str(destination),
             html_path=str(html_destination),
             readouts=build.readouts,
@@ -1849,14 +1706,16 @@ def write_monitor_report(
                 for verdict in build.dut_verdicts
             ),
         )
+        completed = True
+        return result
     finally:
-        if temporary_path is not None and temporary_path.exists():
-            temporary_path.unlink()
-        if html_temporary_path is not None and html_temporary_path.exists():
-            html_temporary_path.unlink()
-        if lock_path is not None and lock_path.exists():
-            lock_path.unlink()
-        if not published_all:
-            for path in (destination, html_destination):
-                if path is not None and path.exists():
-                    path.unlink()
+        try:
+            if not completed:
+                for path in reversed(published):
+                    path.unlink(missing_ok=True)
+            for path in (temporary_path, html_temporary_path):
+                if path is not None:
+                    path.unlink(missing_ok=True)
+        finally:
+            if lock_path is not None:
+                lock_path.unlink(missing_ok=True)

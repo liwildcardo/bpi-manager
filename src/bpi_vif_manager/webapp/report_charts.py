@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+from collections import defaultdict
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields, replace
 from datetime import datetime, timezone
 from html import escape
 from statistics import median
@@ -69,8 +70,10 @@ class TrendReportData:
     window_end: float = 0.0
 
 
-@dataclass
+@dataclass(slots=True)
 class _BucketStats:
+    samples: int = 0
+    online: int = 0
     dut_success: int = 0
     dut_valid: int = 0
     dut_rtt_total: float = 0.0
@@ -91,12 +94,29 @@ class _BucketStats:
     rx_count: int = 0
     tx_total: float = 0.0
     tx_count: int = 0
-    observed: dict[str, list[float]] = field(default_factory=dict)
+    observed: dict[str, tuple[float, float]] = field(default_factory=dict[str, tuple[float, float]])
 
     def _observe(self, key: str, observed_at: float) -> None:
-        self.observed.setdefault(key, []).append(observed_at)
+        previous = self.observed.get(key)
+        self.observed[key] = (observed_at if previous is None else previous[0], observed_at)
+
+    def _observe_range(self, key: str, first: float, last: float) -> None:
+        previous = self.observed.get(key)
+        if previous is not None:
+            first, last = min(previous[0], first), max(previous[1], last)
+        self.observed[key] = (first, last)
+
+    def merge(self, other: _BucketStats) -> None:
+        for name in _BUCKET_COUNTERS:
+            setattr(self, name, getattr(self, name) + getattr(other, name))
+        for key, (first, last) in other.observed.items():
+            self._observe_range(key, first, last)
 
     def add(self, row: Mapping[str, Any], observed_at: float) -> None:
+        self.samples += 1
+        state = str(row.get("state") or "").strip().lower()
+        if state == "online" and str(row.get("ip") or "").strip():
+            self.online += 1
         self._add_probe(
             row.get("ping_dut_loss"),
             row.get("ping_dut_rtt"),
@@ -160,6 +180,9 @@ class _BucketStats:
             self._observe(f"{prefix}_loss", observed_at)
 
 
+_BUCKET_COUNTERS = tuple(item.name for item in fields(_BucketStats) if item.name != "observed")
+
+
 @dataclass(frozen=True)
 class _AttributedRow:
     row: Mapping[str, Any]
@@ -190,7 +213,7 @@ def _bucket_size(window_start: float, window_end: float) -> float:
 
 def _bucket_starts(window_start: float, window_end: float, bucket_s: float) -> list[float]:
     first = (window_start // bucket_s) * bucket_s
-    result = []
+    result: list[float] = []
     current = first
     while current < window_end:
         result.append(current)
@@ -213,7 +236,7 @@ def _attributed_rows(
     window_end: float,
 ) -> list[_AttributedRow]:
     mounts_by_id = {str(mount["mount_id"]): mount for mount in mounts}
-    attributed = []
+    attributed: list[_AttributedRow] = []
     for row in rows:
         mount_id = str(row.get("report_mount_id") or "")
         observed_at = _float_or_none(row.get("report_observed_at"))
@@ -240,49 +263,14 @@ def _attributed_rows(
     return sorted(attributed, key=lambda item: item.observed_at)
 
 
-def _disconnect_events(
-    rows: Sequence[_AttributedRow], expected_interval_s: float
-) -> tuple[ChartEvent, ...]:
-    events: list[ChartEvent] = []
-    last_by_mount: dict[str, float] = {}
-    for item in rows:
-        if str(item.row.get("state") or "").lower() != "disconnect":
-            continue
-        mount_id = str(item.mount["mount_id"])
-        previous = last_by_mount.get(mount_id)
-        if previous is not None and item.observed_at - previous <= 2 * expected_interval_s:
-            last_by_mount[mount_id] = item.observed_at
-            continue
-        events.append(
-            ChartEvent(
-                item.observed_at,
-                "disconnect",
-                "关联断开",
-                str(item.mount.get("device_id") or ""),
-                str(item.mount.get("mount_id") or ""),
-            )
-        )
-        last_by_mount[mount_id] = item.observed_at
-    return tuple(events)
-
-
 def _build_charts(
-    rows: Sequence[_AttributedRow],
+    aggregates: Mapping[float, _BucketStats],
     *,
-    window_start: float,
-    window_end: float,
+    starts: Sequence[float],
+    bucket_s: float,
     expected_interval_s: float,
+    events: tuple[ChartEvent, ...],
 ) -> TrendCharts:
-    bucket_s = _bucket_size(window_start, window_end)
-    starts = [
-        max(start, window_start) for start in _bucket_starts(window_start, window_end, bucket_s)
-    ]
-    aggregates = {start: _BucketStats() for start in starts}
-    for item in rows:
-        bucket = max((item.observed_at // bucket_s) * bucket_s, window_start)
-        if bucket in aggregates:
-            aggregates[bucket].add(item.row, item.observed_at)
-
     def series(
         key: str,
         label: str,
@@ -293,18 +281,14 @@ def _build_charts(
         axis: Literal["left", "right"] = "left",
         dashed: bool = False,
     ) -> TrendSeries:
-        points = []
+        points: list[TrendPoint] = []
         for start in starts:
-            stats = aggregates[start]
-            observed = stats.observed.get(key, [])
-            points.append(
-                TrendPoint(
-                    start,
-                    value(stats),
-                    min(observed) if observed else None,
-                    max(observed) if observed else None,
-                )
-            )
+            stats = aggregates.get(start)
+            if stats is None:
+                points.append(TrendPoint(start, None))
+            else:
+                first, last = stats.observed.get(key, (None, None))
+                points.append(TrendPoint(start, value(stats), first, last))
         return TrendSeries(
             key,
             label,
@@ -313,7 +297,7 @@ def _build_charts(
             tuple(points),
             axis,
             dashed,
-            max(2 * expected_interval_s, bucket_s),
+            2 * expected_interval_s,
             bucket_s,
         )
 
@@ -392,7 +376,7 @@ def _build_charts(
                 "tx_mbps", "发送速率", "Mbps", "#167a96", lambda s: _average(s.tx_total, s.tx_count)
             ),
         ),
-        events=_disconnect_events(rows, expected_interval_s),
+        events=events,
     )
 
 
@@ -402,96 +386,171 @@ def _format_value(value: float | None, suffix: str = "") -> str:
     return f"{value:.2f}".rstrip("0").rstrip(".") + suffix
 
 
-def _readouts_for_rows(rows: Sequence[_AttributedRow]) -> tuple[dict[str, str], ...]:
-    sample_count = len(rows)
-    online_samples = sum(
-        str(item.row.get("state") or "").strip().lower() == "online"
-        and bool(str(item.row.get("ip") or "").strip())
-        for item in rows
+def _readouts(buckets: Mapping[float, _BucketStats]) -> tuple[dict[str, str], ...]:
+    total = _BucketStats()
+    for stats in buckets.values():
+        total.merge(stats)
+    values = (
+        ("关联/DHCP 在线比例", _rate(total.online, total.samples), "%"),
+        ("DUT 网关成功率", _rate(total.dut_success, total.dut_valid), "%"),
+        ("WAN 公网成功率", _rate(total.wan_success, total.wan_valid), "%"),
+        ("DNS 成功率", _rate(total.dns_success, total.dns_valid), "%"),
+        ("HTTP 可达率", _rate(total.http_success, total.http_valid), "%"),
+        ("DUT 平均 RTT", _average(total.dut_rtt_total, total.dut_rtt_count), " ms"),
+        ("WAN 平均 RTT", _average(total.wan_rtt_total, total.wan_rtt_count), " ms"),
+        ("DUT 平均丢包率", _average(total.dut_loss_total, total.dut_loss_count), "%"),
+        ("WAN 平均丢包率", _average(total.wan_loss_total, total.wan_loss_count), "%"),
+        ("接收平均速率", _average(total.rx_total, total.rx_count), " Mbps"),
+        ("发送平均速率", _average(total.tx_total, total.tx_count), " Mbps"),
+    )
+    return tuple(
+        {"label": label, "value": _format_value(value, unit)} for label, value, unit in values
     )
 
-    def rate(success: int, valid: int) -> float | None:
-        return success / valid * 100 if valid else None
 
-    def probe(prefix: str) -> tuple[int, int, float, int, float, int]:
-        success = 0
-        valid = 0
-        rtt_total = 0.0
-        rtt_count = 0
-        loss_total = 0.0
-        loss_count = 0
-        for item in rows:
-            loss = _float_or_none(item.row.get(f"ping_{prefix}_loss"))
-            rtt = _float_or_none(item.row.get(f"ping_{prefix}_rtt"))
-            if loss is not None and not 0 <= loss <= 1:
-                loss = None
-            if loss is None and rtt is None:
-                continue
-            valid += 1
-            if (loss is not None and loss < 1) or (loss is None and rtt is not None):
-                success += 1
-                if rtt is not None:
-                    rtt_total += rtt
-                    rtt_count += 1
-            if loss is not None:
-                loss_total += loss * 100
-                loss_count += 1
-        return success, valid, rtt_total, rtt_count, loss_total, loss_count
+class TrendAccumulator:
+    """Summarize validated samples in observation order without retaining raw rows."""
 
-    dut_success, dut_valid, dut_rtt, dut_rtt_count, dut_loss, dut_loss_count = probe("dut")
-    wan_success, wan_valid, wan_rtt, wan_rtt_count, wan_loss, wan_loss_count = probe("wan")
-    dns_rows = [item for item in rows if item.row.get("dns_ok") is not None]
-    http_rows = [
-        item
-        for item in rows
-        if item.row.get("http_code") is not None or item.row.get("http_ms") is not None
-    ]
-    rx_values = [_float_or_none(item.row.get("rx_bps")) for item in rows]
-    tx_values = [_float_or_none(item.row.get("tx_bps")) for item in rows]
-    rx_mbps = [value * 8 / 1_000_000 for value in rx_values if value is not None]
-    tx_mbps = [value * 8 / 1_000_000 for value in tx_values if value is not None]
-    return (
-        {
-            "label": "关联/DHCP 在线比例",
-            "value": _format_value(rate(online_samples, sample_count), "%"),
-        },
-        {"label": "DUT 网关成功率", "value": _format_value(rate(dut_success, dut_valid), "%")},
-        {"label": "WAN 公网成功率", "value": _format_value(rate(wan_success, wan_valid), "%")},
-        {
-            "label": "DNS 成功率",
-            "value": _format_value(
-                rate(sum(bool(item.row.get("dns_ok")) for item in dns_rows), len(dns_rows)), "%"
+    def __init__(self, window_start: float, window_end: float, expected_interval_s: float) -> None:
+        self.window_start = window_start
+        self.window_end = window_end
+        self.expected_interval_s = expected_interval_s
+        self.bucket_s = _bucket_size(window_start, window_end)
+        self.starts = [
+            max(start, window_start)
+            for start in _bucket_starts(window_start, window_end, self.bucket_s)
+        ]
+        self.mount_buckets: defaultdict[str, defaultdict[float, _BucketStats]] = defaultdict(
+            lambda: defaultdict(_BucketStats)
+        )
+        self.last_state: dict[str, tuple[str, float]] = {}
+        self.disconnects: defaultdict[str, list[ChartEvent]] = defaultdict(list)
+
+    def add_sample(self, mount_id: str, row: Mapping[str, Any], observed_at: float) -> None:
+        bucket = max((observed_at // self.bucket_s) * self.bucket_s, self.window_start)
+        self.mount_buckets[mount_id][bucket].add(row, observed_at)
+
+        state = str(row.get("state") or "").strip().lower()
+        if state not in ("online", "offline", "disconnect"):
+            return
+        previous = self.last_state.get(mount_id)
+        self.last_state[mount_id] = (state, observed_at)
+        if state == "disconnect" and (
+            previous is None
+            or previous[0] != "disconnect"
+            or observed_at - previous[1] > 2 * self.expected_interval_s
+        ):
+            self.disconnects[mount_id].append(
+                ChartEvent(observed_at, "disconnect", "关联断开", str(row["device_id"]), mount_id)
+            )
+
+    def _selection(
+        self,
+        key: str,
+        label: str,
+        buckets: Mapping[float, _BucketStats],
+        events: Sequence[ChartEvent],
+        *,
+        device_id: str | None = None,
+        mount_id: str | None = None,
+    ) -> TrendSelection:
+        return TrendSelection(
+            key,
+            label,
+            device_id,
+            mount_id,
+            _build_charts(
+                buckets,
+                starts=self.starts,
+                bucket_s=self.bucket_s,
+                expected_interval_s=self.expected_interval_s,
+                events=tuple(sorted(events, key=lambda event: event.at)),
             ),
-        },
-        {
-            "label": "HTTP 可达率",
-            "value": _format_value(
-                rate(
-                    sum((_float_or_none(item.row.get("http_code")) or 0) > 0 for item in http_rows),
-                    len(http_rows),
-                ),
-                "%",
+            _readouts(buckets),
+        )
+
+    def build(
+        self,
+        mounts: Sequence[Mapping[str, Any]],
+        *,
+        device_ids: Sequence[str] | None = None,
+        device_names: Mapping[str, str] | None = None,
+    ) -> TrendReportData:
+        names = device_names or {}
+        sorted_mounts = sorted(
+            mounts,
+            key=lambda mount: (
+                str(mount.get("device_name") or mount.get("device_id") or ""),
+                str(mount.get("client_type") or ""),
+                int(mount.get("index") or 0),
+                float(mount.get("started_at") or 0),
+                str(mount.get("mount_id") or ""),
             ),
-        },
-        {"label": "DUT 平均 RTT", "value": _format_value(_average(dut_rtt, dut_rtt_count), " ms")},
-        {"label": "WAN 平均 RTT", "value": _format_value(_average(wan_rtt, wan_rtt_count), " ms")},
-        {
-            "label": "DUT 平均丢包率",
-            "value": _format_value(_average(dut_loss, dut_loss_count), "%"),
-        },
-        {
-            "label": "WAN 平均丢包率",
-            "value": _format_value(_average(wan_loss, wan_loss_count), "%"),
-        },
-        {
-            "label": "接收平均速率",
-            "value": _format_value(_average(sum(rx_mbps), len(rx_mbps)), " Mbps"),
-        },
-        {
-            "label": "发送平均速率",
-            "value": _format_value(_average(sum(tx_mbps), len(tx_mbps)), " Mbps"),
-        },
-    )
+        )
+        dut_selections: list[TrendSelection] = []
+        client_selections: list[TrendSelection] = []
+        dut_buckets: defaultdict[str, defaultdict[float, _BucketStats]] = defaultdict(
+            lambda: defaultdict(_BucketStats)
+        )
+        dut_events: defaultdict[str, list[ChartEvent]] = defaultdict(list)
+        all_buckets: defaultdict[float, _BucketStats] = defaultdict(_BucketStats)
+        all_events: list[ChartEvent] = []
+        fallback_names: dict[str, str] = {}
+        empty_buckets: dict[float, _BucketStats] = {}
+
+        for mount in sorted_mounts:
+            mount_id = str(mount["mount_id"])
+            device_id = str(mount.get("device_id") or "")
+            device_name = str(mount.get("device_name") or device_id)
+            fallback_names.setdefault(device_id, device_name)
+            buckets = self.mount_buckets.get(mount_id, empty_buckets)
+            for start, stats in buckets.items():
+                dut_buckets[device_id][start].merge(stats)
+                all_buckets[start].merge(stats)
+            events = self.disconnects.get(mount_id, ())
+            dut_events[device_id].extend(events)
+            all_events.extend(events)
+
+            started_at = float(mount.get("started_at") or 0)
+            ended_at = _float_or_none(mount.get("ended_at"))
+            started_text = datetime.fromtimestamp(started_at, timezone.utc).strftime(
+                "%Y-%m-%dT%H:%M:%SZ"
+            )
+            ended_text = (
+                datetime.fromtimestamp(ended_at, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                if ended_at is not None
+                else "进行中"
+            )
+            label = (
+                f"{device_name} {mount.get('client_type')} #{mount.get('index')} "
+                f"{mount.get('mac')} "
+                f"（{started_text} 至 {ended_text}）"
+            )
+            client_selections.append(
+                self._selection(
+                    mount_id, label, buckets, events, device_id=device_id, mount_id=mount_id
+                )
+            )
+
+        default = self._selection("all", "全部 DUT", all_buckets, all_events)
+        dut_selections.append(default)
+        for device_id in device_ids if device_ids is not None else sorted(fallback_names):
+            dut_selections.append(
+                self._selection(
+                    device_id,
+                    names.get(device_id) or fallback_names.get(device_id, device_id),
+                    dut_buckets.get(device_id, empty_buckets),
+                    dut_events.get(device_id, ()),
+                    device_id=device_id,
+                )
+            )
+        return TrendReportData(
+            tuple(dut_selections),
+            (replace(default, label="全部客户端"), *client_selections),
+            default.charts.events,
+            self.window_start,
+            self.window_end,
+        )
 
 
 def build_trend_report(
@@ -504,124 +563,10 @@ def build_trend_report(
     device_ids: Sequence[str] | None = None,
     device_names: Mapping[str, str] | None = None,
 ) -> TrendReportData:
-    attributed = _attributed_rows(rows, mounts, window_start, window_end)
-    sorted_mounts = sorted(
-        mounts,
-        key=lambda mount: (
-            str(mount.get("device_name") or mount.get("device_id") or ""),
-            str(mount.get("client_type") or ""),
-            int(mount.get("index") or 0),
-            float(mount.get("started_at") or 0),
-            str(mount.get("mount_id") or ""),
-        ),
-    )
-    dut_ids = (
-        list(device_ids)
-        if device_ids is not None
-        else sorted({str(mount.get("device_id") or "") for mount in sorted_mounts})
-    )
-    dut_selections = [
-        TrendSelection(
-            "all",
-            "全部 DUT",
-            None,
-            None,
-            _build_charts(
-                attributed,
-                window_start=window_start,
-                window_end=window_end,
-                expected_interval_s=expected_interval_s,
-            ),
-            _readouts_for_rows(attributed),
-        )
-    ]
-    for device_id in dut_ids:
-        device_mounts = [
-            mount for mount in sorted_mounts if str(mount.get("device_id") or "") == device_id
-        ]
-        device_rows = [
-            item for item in attributed if str(item.mount.get("device_id") or "") == device_id
-        ]
-        device_name = (
-            str(device_names.get(device_id) or device_mounts[0].get("device_name") or device_id)
-            if device_names and device_mounts
-            else str(device_names.get(device_id) or device_id)
-            if device_names
-            else str(device_mounts[0].get("device_name") or device_id)
-            if device_mounts
-            else device_id
-        )
-        dut_selections.append(
-            TrendSelection(
-                device_id,
-                device_name,
-                device_id,
-                None,
-                _build_charts(
-                    device_rows,
-                    window_start=window_start,
-                    window_end=window_end,
-                    expected_interval_s=expected_interval_s,
-                ),
-                _readouts_for_rows(device_rows),
-            )
-        )
-    client_selections = [
-        TrendSelection(
-            "all",
-            "全部客户端",
-            None,
-            None,
-            _build_charts(
-                attributed,
-                window_start=window_start,
-                window_end=window_end,
-                expected_interval_s=expected_interval_s,
-            ),
-            _readouts_for_rows(attributed),
-        )
-    ]
-    for mount in sorted_mounts:
-        mount_id = str(mount["mount_id"])
-        mount_rows = [item for item in attributed if str(item.mount["mount_id"]) == mount_id]
-        device_id = str(mount.get("device_id") or "")
-        device_name = str(mount.get("device_name") or device_id)
-        started_at = float(mount.get("started_at") or 0)
-        ended_at = _float_or_none(mount.get("ended_at"))
-        started_text = datetime.fromtimestamp(started_at, timezone.utc).strftime(
-            "%Y-%m-%dT%H:%M:%SZ"
-        )
-        ended_text = (
-            datetime.fromtimestamp(ended_at, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-            if ended_at is not None
-            else "进行中"
-        )
-        label = (
-            f"{device_name} {mount.get('client_type')} #{mount.get('index')} {mount.get('mac')} "
-            f"（{started_text} 至 {ended_text}）"
-        )
-        client_selections.append(
-            TrendSelection(
-                mount_id,
-                label,
-                device_id,
-                mount_id,
-                _build_charts(
-                    mount_rows,
-                    window_start=window_start,
-                    window_end=window_end,
-                    expected_interval_s=expected_interval_s,
-                ),
-                _readouts_for_rows(mount_rows),
-            )
-        )
-    return TrendReportData(
-        tuple(dut_selections),
-        tuple(client_selections),
-        _disconnect_events(attributed, expected_interval_s),
-        window_start,
-        window_end,
-    )
+    accumulator = TrendAccumulator(window_start, window_end, expected_interval_s)
+    for item in _attributed_rows(rows, mounts, window_start, window_end):
+        accumulator.add_sample(str(item.mount["mount_id"]), item.row, item.observed_at)
+    return accumulator.build(mounts, device_ids=device_ids, device_names=device_names)
 
 
 def _domain(
@@ -757,7 +702,11 @@ def render_line_chart_svg(
             )
     for item in series:
         for segment in _segments(item.points, item.gap_limit_s):
-            pixels = [(x_of(point.x), y_of(float(point.y), item.axis)) for point in segment]
+            pixels = [
+                (x_of(point.x), y_of(point.y, item.axis))
+                for point in segment
+                if point.y is not None
+            ]
             dash = ' stroke-dasharray="5 3"' if item.dashed else ""
             if len(pixels) == 1:
                 x, y = pixels[0]

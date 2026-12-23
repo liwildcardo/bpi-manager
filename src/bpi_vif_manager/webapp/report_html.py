@@ -217,30 +217,30 @@ def render_html_report(
 <style>
 :root {{ color-scheme: light; }}
 * {{ box-sizing: border-box; }}
-body {{ margin: 0; background: #f3f6f7; color: #183038; font-family: 'Microsoft YaHei','PingFang SC',Arial,sans-serif; line-height: 1.5; }}  # noqa: E501
+body {{ margin: 0; background: #f3f6f7; color: #183038; font-family: 'Microsoft YaHei','PingFang SC',Arial,sans-serif; line-height: 1.5; }}
 main {{ max-width: 1180px; margin: 0 auto; padding: 28px; background: #ffffff; min-height: 100vh; }}
 header {{ border-bottom: 1px solid #d8e2e5; padding-bottom: 18px; }}
 h1 {{ margin: 0 0 8px; font-size: 27px; }}
 h2 {{ font-size: 19px; margin: 26px 0 12px; }}
 h3 {{ font-size: 16px; }}
 .meta {{ color: #5e7479; font-size: 13px; }}
-.readouts {{ display: grid; grid-template-columns: repeat(4,minmax(0,1fr)); gap: 10px; margin: 20px 0; }}  # noqa: E501
+.readouts {{ display: grid; grid-template-columns: repeat(4,minmax(0,1fr)); gap: 10px; margin: 20px 0; }}
 .readout {{ background: #f5f8f8; border: 1px solid #d8e2e5; padding: 12px; }}
 .readout span {{ display: block; color: #5e7479; font-size: 12px; }}
 .readout strong {{ display: block; color: #167a96; font-size: 21px; margin-top: 4px; }}
 .selectors {{ display: flex; flex-wrap: wrap; gap: 12px; margin: 18px 0; }}
 label {{ color: #425b61; font-size: 13px; }}
-select {{ margin-left: 6px; min-width: 220px; padding: 7px; border: 1px solid #b5c6c9; background: #ffffff; color: #183038; }}  # noqa: E501
+select {{ margin-left: 6px; min-width: 220px; padding: 7px; border: 1px solid #b5c6c9; background: #ffffff; color: #183038; }}
 .chart {{ border: 1px solid #d8e2e5; padding: 12px; margin: 14px 0; background: #ffffff; }}
 .chart svg {{ display: block; width: 100%; height: auto; }}
 .events {{ margin: 10px 0 20px; padding-left: 22px; color: #425b61; }}
 .details {{ overflow-x: auto; }}
 .details table {{ width: 100%; border-collapse: collapse; font-size: 12px; margin: 10px 0 22px; }}
-.details th, .details td {{ border: 1px solid #d8e2e5; padding: 7px; text-align: left; vertical-align: top; }}  # noqa: E501
+.details th, .details td {{ border: 1px solid #d8e2e5; padding: 7px; text-align: left; vertical-align: top; }}
 .details th {{ background: #eef3f4; }}
 .file-note {{ margin-top: 26px; padding-top: 14px; border-top: 1px solid #d8e2e5; color: #5e7479; }}
-@media (max-width: 800px) {{ .readouts {{ grid-template-columns: repeat(2,minmax(0,1fr)); }} main {{ padding: 16px; }} }}  # noqa: E501
-@media print {{ body, main {{ background: #ffffff; }} main {{ max-width: none; padding: 0; }} select {{ border: 0; }} .chart {{ break-inside: avoid; }} }}  # noqa: E501
+@media (max-width: 800px) {{ .readouts {{ grid-template-columns: repeat(2,minmax(0,1fr)); }} main {{ padding: 16px; }} }}
+@media print {{ body, main {{ background: #ffffff; }} main {{ max-width: none; padding: 0; }} select {{ border: 0; }} .chart {{ break-inside: avoid; }} }}
 </style>
 </head>
 <body>

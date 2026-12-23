@@ -6,6 +6,10 @@ import shutil
 import sqlite3
 import subprocess
 import threading
+import tracemalloc
+from contextlib import closing
+from datetime import datetime, timezone
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -205,7 +209,7 @@ def test_normal_adjacent_buckets_remain_connected():
         "started_at": 0.0,
         "ended_at": 600.0,
     }
-    rows = [_row("m1", value) for value in (10.0, 15.0, 70.0, 75.0)]
+    rows = [_row("m1", value) for value in (50.0, 55.0, 60.0, 65.0)]
     data = build_trend_report(
         rows,
         [mount],
@@ -214,7 +218,7 @@ def test_normal_adjacent_buckets_remain_connected():
         expected_interval_s=5.0,
     )
     series = data.dut_selections[0].charts.success_rate[0]
-    assert series.gap_limit_s is not None and series.gap_limit_s >= 60.0
+    assert series.gap_limit_s == 10.0
     svg = render_line_chart_svg("连接成功率", [series])
     assert svg.count("<path") == 1
 
@@ -243,12 +247,36 @@ def test_long_observed_gap_breaks_even_when_bucket_starts_are_adjacent():
     assert svg.count("<path") == 0
 
 
+def test_reconnect_before_second_disconnect_preserves_both_events(tmp_path):
+    with closing(MonitorStore(tmp_path / "monitor.sqlite")) as store:
+        mount_id = _mount(store)
+        store.insert(
+            [
+                _row(mount_id, 15.0),
+                _row(mount_id, 20.0, state="disconnect"),
+                _row(mount_id, 25.0),
+                _row(mount_id, 30.0, state="disconnect"),
+                _row(mount_id, 35.0, state="disconnect"),
+            ]
+        )
+        result = write_monitor_report(
+            store, _request(), tmp_path / "reports", cancelled=lambda: False
+        )
+        html = Path(result.html_path).read_text(encoding="utf-8")
+        payload = json.loads(re.search(r"const reportData = (\{.*?\});", html).group(1))
+        assert [event["at"] for event in payload["events"] if event["kind"] == "disconnect"] == [
+            20.0,
+            30.0,
+        ]
+
+
 @pytest.mark.parametrize(
     ("expected", "samples", "window_end", "paths"),
     [
-        (5.0, (10.0, 15.0, 70.0, 75.0), 600.0, 1),
+        (5.0, (10.0, 15.0, 70.0, 75.0), 600.0, 0),
+        (5.0, (55.0, 65.0), 600.0, 1),
         (60.0, (10.0, 370.0), 10800.0, 0),
-        (60.0, (10.0, 310.0), 10800.0, 1),
+        (60.0, (10.0, 310.0), 10800.0, 0),
         (5.0, (10.0, 100.0), 600.0, 0),
     ],
 )
@@ -432,6 +460,61 @@ def test_concurrent_same_uuid_generation_does_not_overwrite(tmp_path, monkeypatc
         store.close()
 
 
+def test_delayed_lock_acquisition_preserves_first_report_on_cancel(tmp_path, monkeypatch):
+    from bpi_vif_manager.webapp import monitor_report
+
+    class FixedDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime(2026, 12, 23, tzinfo=timezone.utc).astimezone(tz)
+
+    monkeypatch.setattr(monitor_report, "datetime", FixedDateTime)
+    monkeypatch.setattr(monitor_report, "uuid4", lambda: SimpleNamespace(hex="deadbeef"))
+    directory = tmp_path / "reports"
+    with closing(MonitorStore(tmp_path / "monitor.sqlite")) as store:
+        first_report = {}
+        real_open = monitor_report.os.open
+        first_acquisition = True
+
+        def acquire(path, flags, *args, **kwargs):
+            nonlocal first_acquisition
+            if Path(path).suffix == ".lock" and first_acquisition:
+                first_acquisition = False
+                result = write_monitor_report(store, _request(), directory, cancelled=lambda: False)
+                first_report.update(
+                    {
+                        Path(name): Path(name).read_bytes()
+                        for name in (result.path, result.html_path)
+                    }
+                )
+            return real_open(path, flags, *args, **kwargs)
+
+        monkeypatch.setattr(monitor_report.os, "open", acquire)
+        with pytest.raises(JobCancelledError):
+            write_monitor_report(store, _request(), directory, cancelled=lambda: bool(first_report))
+        assert {path: path.read_bytes() for path in directory.iterdir()} == first_report
+        assert len(first_report) == 2
+
+
+def test_report_aggregates_samples_without_holding_every_row(tmp_path):
+    with closing(MonitorStore(tmp_path / "monitor.sqlite")) as store:
+        mount_id = _mount(store, started=0.0, ended=None)
+        sample_count = 6000
+        for offset in range(0, sample_count, 500):
+            store.insert([_row(mount_id, i * 5.0) for i in range(offset, offset + 500)])
+        request = _request(end=sample_count * 5.0, accepted_at=sample_count * 5.0)
+        tracemalloc.start()
+        try:
+            result = write_monitor_report(
+                store, request, tmp_path / "reports", cancelled=lambda: False
+            )
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        assert result.raw_samples == sample_count
+        assert peak < 8 * 1024 * 1024
+
+
 def test_partial_first_bucket_is_clipped_to_window():
     mount = {
         "mount_id": "m1",
@@ -443,7 +526,7 @@ def test_partial_first_bucket_is_clipped_to_window():
         "started_at": 0.0,
         "ended_at": 600.0,
     }
-    rows = [_row("m1", value) for value in (140.0, 145.0, 200.0, 205.0)]
+    rows = [_row("m1", value) for value in (170.0, 175.0, 180.0, 185.0)]
     data = build_trend_report(
         rows,
         [mount],
@@ -700,11 +783,26 @@ def test_html_metadata_and_exact_provenance_are_complete(tmp_path):
         assert "请求时间" in html and "挂载 1" in html and "原始采样 1" in html
         assert "精确归属（已纳入趋势）" in html
         assert "主要 IP" in html and "采样空档" in html and "计数器空档" in html
+        markdown = Path(result.path).read_text(encoding="utf-8")
+        assert "| DUT 网关成功率 | 100% |" in markdown
+        assert "<td>DUT 网关成功率</td><td>100%</td>" in html
+        payload = json.loads(re.search(r"const reportData = (\{.*?\});", html).group(1))
+        assert payload["dutSelections"][0]["readouts"] == list(result.readouts)
     finally:
         store.close()
 
 
-def test_official_reports_are_not_visible_during_generation(tmp_path):
+def test_report_stylesheet_contains_only_css(tmp_path):
+    with closing(MonitorStore(tmp_path / "monitor.sqlite")) as store:
+        result = write_monitor_report(
+            store, _request(), tmp_path / "reports", cancelled=lambda: False
+        )
+        html = Path(result.html_path).read_text(encoding="utf-8")
+        style = html.split("<style>", 1)[1].split("</style>", 1)[0]
+        assert "# noqa" not in style and "@media print" in style
+
+
+def test_official_reports_are_not_visible_during_generation(tmp_path, monkeypatch):
     store = MonitorStore(tmp_path / "monitor.sqlite")
     try:
         mount_id = _mount(store)
@@ -720,7 +818,7 @@ def test_official_reports_are_not_visible_during_generation(tmp_path):
             release.wait(2)
             return original(*args, **kwargs)
 
-        monitor_report._build_report = blocked_build
+        monkeypatch.setattr(monitor_report, "_build_report", blocked_build)
         errors = []
 
         def generate():

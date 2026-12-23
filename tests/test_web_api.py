@@ -430,6 +430,33 @@ def _swap_guard(client, grace: float = 0.05):
     return fired, guard
 
 
+def _install_blocking_shutdown(client, monkeypatch):
+    from threading import Event
+
+    cleanup_started = Event()
+    duplicate_cleanup = Event()
+    release_cleanup = Event()
+    stopped = Event()
+    cleanup_calls: list[str] = []
+    stop_calls: list[str] = []
+
+    def shutdown_all():
+        cleanup_calls.append("cleanup")
+        if len(cleanup_calls) == 1:
+            cleanup_started.set()
+            assert release_cleanup.wait(timeout=2.0)
+        else:
+            duplicate_cleanup.set()
+
+    def stop_hook():
+        stop_calls.append("stop")
+        stopped.set()
+
+    monkeypatch.setattr(client.app.state.fleet, "shutdown_all", shutdown_all)
+    client.app.state.on_shutdown_hook = stop_hook
+    return cleanup_started, duplicate_cleanup, release_cleanup, stopped, cleanup_calls, stop_calls
+
+
 def test_ping_identity_cancels_pending(monkeypatch, tmp_path):
     from bpi_vif_manager.webapp.single_instance import APP_ID
 
@@ -513,3 +540,49 @@ def test_shutdown_route_marks_stopping(monkeypatch, tmp_path):
         time.sleep(0.02)
     assert guard.stopping is True
     assert stopped.wait(timeout=2)
+
+
+def test_duplicate_shutdown_waits_for_first_cleanup(monkeypatch, tmp_path):
+    client = make_client(monkeypatch, tmp_path)
+    cleanup_started, duplicate_cleanup, release_cleanup, stopped, cleanup_calls, stop_calls = (
+        _install_blocking_shutdown(client, monkeypatch)
+    )
+
+    try:
+        assert client.post("/api/shutdown").json() == {"ok": True, "data": {"stopping": True}}
+        assert cleanup_started.wait(timeout=1.0)
+        assert client.post("/api/shutdown").json() == {"ok": True, "data": {"stopping": True}}
+
+        assert not duplicate_cleanup.wait(timeout=0.1), "second request started another cleanup"
+        assert cleanup_calls == ["cleanup"]
+        assert stop_calls == []
+    finally:
+        release_cleanup.set()
+
+    assert stopped.wait(timeout=1.0)
+    assert cleanup_calls == ["cleanup"]
+    assert stop_calls == ["stop"]
+
+
+def test_goodbye_and_shutdown_share_one_cleanup(monkeypatch, tmp_path):
+    client = make_client(monkeypatch, tmp_path)
+    guard = client.app.state.shutdown_guard
+    guard._grace = 0.01
+    cleanup_started, duplicate_cleanup, release_cleanup, stopped, cleanup_calls, stop_calls = (
+        _install_blocking_shutdown(client, monkeypatch)
+    )
+
+    try:
+        assert client.post("/api/goodbye").json() == {"ok": True, "data": {"scheduled": True}}
+        assert cleanup_started.wait(timeout=1.0), "automatic shutdown did not start cleanup"
+        assert client.post("/api/shutdown").json() == {"ok": True, "data": {"stopping": True}}
+
+        assert not stopped.wait(timeout=0.1), "stop hook ran before the first cleanup finished"
+        assert not duplicate_cleanup.is_set()
+        assert cleanup_calls == ["cleanup"]
+    finally:
+        release_cleanup.set()
+
+    assert stopped.wait(timeout=1.0)
+    assert cleanup_calls == ["cleanup"]
+    assert stop_calls == ["stop"]

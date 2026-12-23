@@ -77,6 +77,10 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "en": "Another VIF operation is in progress.",
         "zh": "另一个 VIF 操作正在进行中。",
     },
+    "wired_op_in_progress": {
+        "en": "Another wired operation is in progress.",
+        "zh": "另一个有线操作正在进行中。",
+    },
     "creating_vif": {
         "en": "Creating VIF-{index} -> {ssid} ({bssid})...",
         "zh": "正在创建 VIF-{index} -> {ssid} ({bssid})...",
@@ -260,6 +264,10 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
     "device_removal_in_progress": {
         "en": "Device {id} is already being removed.",
         "zh": "设备 {id} 正在移除中。",
+    },
+    "device_removed": {
+        "en": "Device {id} has been removed.",
+        "zh": "设备 {id} 已移除。",
     },
     # Tabs
     "tab_scan_create": {"en": "Virtual Wireless Clients", "zh": "虚拟无线客户端"},
@@ -483,6 +491,14 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
     "cap_create_monitor_failed": {
         "en": "Failed to create monitor {iface}",
         "zh": "创建 monitor {iface} 失败",
+    },
+    "cap_set_channel_failed": {
+        "en": "Failed to set capture channel on {iface}: {error}",
+        "zh": "设置 {iface} 的抓包信道失败：{error}",
+    },
+    "cap_run_failed": {
+        "en": "Capture run failed on {iface}: {error}",
+        "zh": "{iface} 的抓包运行失败：{error}",
     },
     "cap_started_msg": {
         "en": "Capture started: {iface} ch{channel} {bandwidth}",

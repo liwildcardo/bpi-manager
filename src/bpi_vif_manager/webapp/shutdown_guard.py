@@ -24,6 +24,8 @@ class ShutdownGuard:
         self._timer: threading.Timer | None = None
         self._clients = 0
         self._stopping = False
+        self._auto_claimed = False
+        self._cleanup_dispatched = False
 
     @property
     def active_clients(self) -> int:
@@ -36,10 +38,24 @@ class ShutdownGuard:
         with self._lock:
             return self._stopping
 
-    def begin_stopping(self) -> None:
-        """Mark the instance as shutting down (idempotent)."""
+    def begin_stopping(self) -> bool:
+        """Claim shutdown ownership, canceling a pending auto-shutdown once.
+
+        The caller receiving ``True`` owns the single cleanup attempt. Later
+        callers receive ``False`` and must not start another cleanup.
+        """
         with self._lock:
+            if self._cleanup_dispatched:
+                return False
+            if self._stopping and not self._auto_claimed:
+                return False
             self._stopping = True
+            self._cleanup_dispatched = True
+            self._auto_claimed = False
+            timer, self._timer = self._timer, None
+            if timer is not None:
+                timer.cancel()
+            return True
 
     def client_connected(self) -> None:
         with self._lock:
@@ -53,6 +69,8 @@ class ShutdownGuard:
     def schedule(self) -> None:
         """(Re)start the grace countdown toward auto-shutdown."""
         with self._lock:
+            if self._stopping:
+                return
             if self._timer is not None:
                 self._timer.cancel()
             timer = threading.Timer(self._grace, lambda: self._fire(timer))
@@ -72,6 +90,8 @@ class ShutdownGuard:
             if self._timer is not timer:
                 return  # superseded by a newer schedule() or cancelled
             self._timer = None
-            if self._clients > 0:
+            if self._clients > 0 or self._stopping:
                 return
+            self._stopping = True
+            self._auto_claimed = True
         self._on_shutdown()

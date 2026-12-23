@@ -77,3 +77,39 @@ def test_stopping_state_after_begin_stopping():
     guard.begin_stopping()
 
     assert guard.stopping is True
+
+
+def test_begin_stopping_claims_once_and_cancels_timer():
+    calls: list[int] = []
+    fired = Event()
+    guard = ShutdownGuard(lambda: (calls.append(1), fired.set()), grace=0.05)
+    guard.schedule()
+
+    first_claim = guard.begin_stopping()
+    second_claim = guard.begin_stopping()
+
+    try:
+        assert not fired.wait(timeout=0.2), "grace callback ran after shutdown was claimed"
+    finally:
+        guard.cancel()
+
+    assert first_claim is True
+    assert second_claim is False
+    assert calls == []
+    assert guard.stopping is True
+
+
+def test_auto_shutdown_is_claimed_before_callback():
+    observed = []
+    callback_called = Event()
+    guard = None
+
+    def on_shutdown():
+        observed.append((guard.active_clients, guard.stopping))
+        callback_called.set()
+
+    guard = ShutdownGuard(on_shutdown, grace=0.05)
+    guard.schedule()
+
+    assert callback_called.wait(timeout=1.0)
+    assert observed == [(0, True)]

@@ -19,6 +19,7 @@ class TrendPoint:
     y: float | None
     first_observed: float | None = None
     last_observed: float | None = None
+    gap_inside_bucket: bool = False
 
 
 @dataclass(frozen=True)
@@ -71,6 +72,35 @@ class TrendReportData:
 
 
 @dataclass(slots=True)
+class _MetricObservation:
+    first: float
+    last: float
+    previous: float | None = None
+    gap_inside_bucket: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class _ProbeSample:
+    loss: float | None
+    rtt: float | None
+    success: bool
+
+
+@dataclass(frozen=True, slots=True)
+class _Sample:
+    state: str
+    online: bool
+    dut: _ProbeSample
+    wan: _ProbeSample
+    dns_ok: bool | None
+    http_code: float | None
+    http_ms: float | None
+    rx_mbps: float | None
+    tx_mbps: float | None
+    valid_metrics: frozenset[str]
+
+
+@dataclass(slots=True)
 class _BucketStats:
     samples: int = 0
     online: int = 0
@@ -94,90 +124,61 @@ class _BucketStats:
     rx_count: int = 0
     tx_total: float = 0.0
     tx_count: int = 0
-    observed: dict[str, tuple[float, float]] = field(default_factory=dict[str, tuple[float, float]])
-
-    def _observe(self, key: str, observed_at: float) -> None:
-        previous = self.observed.get(key)
-        self.observed[key] = (observed_at if previous is None else previous[0], observed_at)
-
-    def _observe_range(self, key: str, first: float, last: float) -> None:
-        previous = self.observed.get(key)
-        if previous is not None:
-            first, last = min(previous[0], first), max(previous[1], last)
-        self.observed[key] = (first, last)
+    observed: dict[str, _MetricObservation] = field(default_factory=dict)
 
     def merge(self, other: _BucketStats) -> None:
         for name in _BUCKET_COUNTERS:
             setattr(self, name, getattr(self, name) + getattr(other, name))
-        for key, (first, last) in other.observed.items():
-            self._observe_range(key, first, last)
+        # This merge only supplies aggregate readouts. Chart continuity is
+        # accumulated from actual observations for each scope, never inferred
+        # by combining per-mount gap flags.
+        for key, observation in other.observed.items():
+            current = self.observed.get(key)
+            if current is None:
+                self.observed[key] = _MetricObservation(observation.first, observation.last)
+            else:
+                current.first = min(current.first, observation.first)
+                current.last = max(current.last, observation.last)
 
-    def add(self, row: Mapping[str, Any], observed_at: float) -> None:
+    def add(self, sample: _Sample) -> None:
         self.samples += 1
-        state = str(row.get("state") or "").strip().lower()
-        if state == "online" and str(row.get("ip") or "").strip():
+        if sample.online:
             self.online += 1
-        self._add_probe(
-            row.get("ping_dut_loss"),
-            row.get("ping_dut_rtt"),
-            "dut",
-            observed_at,
-        )
-        self._add_probe(
-            row.get("ping_wan_loss"),
-            row.get("ping_wan_rtt"),
-            "wan",
-            observed_at,
-        )
-        dns_ok = row.get("dns_ok")
-        if dns_ok is not None:
+        self._add_probe(sample.dut, "dut", sample.valid_metrics)
+        self._add_probe(sample.wan, "wan", sample.valid_metrics)
+        if "dns_success" in sample.valid_metrics:
             self.dns_valid += 1
-            self.dns_success += 1 if bool(dns_ok) else 0
-            self._observe("dns_success", observed_at)
-        http_code = _float_or_none(row.get("http_code"))
-        http_ms = _float_or_none(row.get("http_ms"))
-        if http_code is not None or http_ms is not None:
+            self.dns_success += 1 if bool(sample.dns_ok) else 0
+        if "http_success" in sample.valid_metrics:
             self.http_valid += 1
-            self._observe("http_success", observed_at)
-        if http_code is not None and http_code > 0:
+        if sample.http_code is not None and sample.http_code > 0:
             self.http_success += 1
-        rx_bps = _float_or_none(row.get("rx_bps"))
-        tx_bps = _float_or_none(row.get("tx_bps"))
-        if rx_bps is not None:
-            self.rx_total += rx_bps * 8 / 1_000_000
+        if "rx_mbps" in sample.valid_metrics and sample.rx_mbps is not None:
+            self.rx_total += sample.rx_mbps
             self.rx_count += 1
-            self._observe("rx_mbps", observed_at)
-        if tx_bps is not None:
-            self.tx_total += tx_bps * 8 / 1_000_000
+        if "tx_mbps" in sample.valid_metrics and sample.tx_mbps is not None:
+            self.tx_total += sample.tx_mbps
             self.tx_count += 1
-            self._observe("tx_mbps", observed_at)
 
-    def _add_probe(self, loss_value: Any, rtt_value: Any, prefix: str, observed_at: float) -> None:
-        loss = _float_or_none(loss_value)
-        rtt = _float_or_none(rtt_value)
-        if loss is not None and not 0 <= loss <= 1:
-            loss = None
-        if loss is None and rtt is None:
-            return
-        valid = getattr(self, f"{prefix}_valid")
-        setattr(self, f"{prefix}_valid", valid + 1)
-        self._observe(f"{prefix}_success", observed_at)
-        successful = (loss is not None and loss < 1) or (loss is None and rtt is not None)
-        if successful:
-            success = getattr(self, f"{prefix}_success")
-            setattr(self, f"{prefix}_success", success + 1)
-            if rtt is not None:
-                total = getattr(self, f"{prefix}_rtt_total")
-                count = getattr(self, f"{prefix}_rtt_count")
-                setattr(self, f"{prefix}_rtt_total", total + rtt)
-                setattr(self, f"{prefix}_rtt_count", count + 1)
-                self._observe(f"{prefix}_rtt", observed_at)
-        if loss is not None:
+    def _add_probe(
+        self, probe: _ProbeSample, prefix: str, valid_metrics: frozenset[str]
+    ) -> None:
+        if f"{prefix}_success" in valid_metrics:
+            valid = getattr(self, f"{prefix}_valid")
+            setattr(self, f"{prefix}_valid", valid + 1)
+            if probe.success:
+                success = getattr(self, f"{prefix}_success")
+                setattr(self, f"{prefix}_success", success + 1)
+        if f"{prefix}_rtt" in valid_metrics and probe.rtt is not None:
+            total = getattr(self, f"{prefix}_rtt_total")
+            count = getattr(self, f"{prefix}_rtt_count")
+            setattr(self, f"{prefix}_rtt_total", total + probe.rtt)
+            setattr(self, f"{prefix}_rtt_count", count + 1)
+        if f"{prefix}_loss" in valid_metrics and probe.loss is not None:
             loss_total = getattr(self, f"{prefix}_loss_total")
             loss_count = getattr(self, f"{prefix}_loss_count")
-            setattr(self, f"{prefix}_loss_total", loss_total + loss * 100)
+            setattr(self, f"{prefix}_loss_total", loss_total + probe.loss * 100)
             setattr(self, f"{prefix}_loss_count", loss_count + 1)
-            self._observe(f"{prefix}_loss", observed_at)
 
 
 _BUCKET_COUNTERS = tuple(item.name for item in fields(_BucketStats) if item.name != "observed")
@@ -198,6 +199,58 @@ def _float_or_none(value: Any) -> float | None:
     except (TypeError, ValueError):
         return None
     return result
+
+
+def _probe_sample(
+    loss_value: Any, rtt_value: Any, prefix: str, valid_metrics: set[str]
+) -> _ProbeSample:
+    loss = _float_or_none(loss_value)
+    rtt = _float_or_none(rtt_value)
+    if loss is not None and not 0 <= loss <= 1:
+        loss = None
+    valid = loss is not None or rtt is not None
+    successful = (loss is not None and loss < 1) or (loss is None and rtt is not None)
+    if valid:
+        valid_metrics.add(f"{prefix}_success")
+    if successful and rtt is not None:
+        valid_metrics.add(f"{prefix}_rtt")
+    if loss is not None:
+        valid_metrics.add(f"{prefix}_loss")
+    return _ProbeSample(loss, rtt, successful)
+
+
+def _sample_from_row(row: Mapping[str, Any]) -> _Sample:
+    valid_metrics: set[str] = set()
+    dut = _probe_sample(row.get("ping_dut_loss"), row.get("ping_dut_rtt"), "dut", valid_metrics)
+    wan = _probe_sample(row.get("ping_wan_loss"), row.get("ping_wan_rtt"), "wan", valid_metrics)
+    dns_ok = row.get("dns_ok")
+    if dns_ok is not None:
+        valid_metrics.add("dns_success")
+    http_code = _float_or_none(row.get("http_code"))
+    http_ms = _float_or_none(row.get("http_ms"))
+    if http_code is not None or http_ms is not None:
+        valid_metrics.add("http_success")
+    rx_bps = _float_or_none(row.get("rx_bps"))
+    tx_bps = _float_or_none(row.get("tx_bps"))
+    rx_mbps = None if rx_bps is None else rx_bps * 8 / 1_000_000
+    tx_mbps = None if tx_bps is None else tx_bps * 8 / 1_000_000
+    if rx_mbps is not None:
+        valid_metrics.add("rx_mbps")
+    if tx_mbps is not None:
+        valid_metrics.add("tx_mbps")
+    state = str(row.get("state") or "").strip().lower()
+    return _Sample(
+        state=state,
+        online=state == "online" and bool(str(row.get("ip") or "").strip()),
+        dut=dut,
+        wan=wan,
+        dns_ok=dns_ok,
+        http_code=http_code,
+        http_ms=http_ms,
+        rx_mbps=rx_mbps,
+        tx_mbps=tx_mbps,
+        valid_metrics=frozenset(valid_metrics),
+    )
 
 
 def _bucket_size(window_start: float, window_end: float) -> float:
@@ -287,8 +340,19 @@ def _build_charts(
             if stats is None:
                 points.append(TrendPoint(start, None))
             else:
-                first, last = stats.observed.get(key, (None, None))
-                points.append(TrendPoint(start, value(stats), first, last))
+                observation = stats.observed.get(key)
+                if observation is None:
+                    points.append(TrendPoint(start, value(stats)))
+                else:
+                    points.append(
+                        TrendPoint(
+                            start,
+                            value(stats),
+                            observation.first,
+                            observation.last,
+                            observation.gap_inside_bucket,
+                        )
+                    )
         return TrendSeries(
             key,
             label,
@@ -423,14 +487,69 @@ class TrendAccumulator:
         self.mount_buckets: defaultdict[str, defaultdict[float, _BucketStats]] = defaultdict(
             lambda: defaultdict(_BucketStats)
         )
+        self.dut_buckets: defaultdict[str, defaultdict[float, _BucketStats]] = defaultdict(
+            lambda: defaultdict(_BucketStats)
+        )
+        self.all_buckets: defaultdict[float, _BucketStats] = defaultdict(_BucketStats)
+        self._mount_last_valid: defaultdict[str, dict[str, float]] = defaultdict(dict)
+        self._dut_last_valid: defaultdict[str, dict[str, float]] = defaultdict(dict)
+        self._all_last_valid: dict[str, float] = {}
+        self._mount_device_ids: dict[str, str] = {}
+        self._unscoped_mounts: set[str] = set()
         self.last_state: dict[str, tuple[str, float]] = {}
         self.disconnects: defaultdict[str, list[ChartEvent]] = defaultdict(list)
 
-    def add_sample(self, mount_id: str, row: Mapping[str, Any], observed_at: float) -> None:
-        bucket = max((observed_at // self.bucket_s) * self.bucket_s, self.window_start)
-        self.mount_buckets[mount_id][bucket].add(row, observed_at)
+    def _bucket_at(self, observed_at: float) -> float:
+        return max((observed_at // self.bucket_s) * self.bucket_s, self.window_start)
 
-        state = str(row.get("state") or "").strip().lower()
+    def _register_mounts(self, mounts: Sequence[Mapping[str, Any]]) -> None:
+        for mount in mounts:
+            self._mount_device_ids[str(mount["mount_id"])] = str(mount.get("device_id") or "")
+
+    def _observe_valid_metrics(
+        self,
+        stats: _BucketStats,
+        bucket: float,
+        sample: _Sample,
+        observed_at: float,
+        last_valid: dict[str, float],
+    ) -> None:
+        for key in sample.valid_metrics:
+            previous = last_valid.get(key)
+            observation = stats.observed.get(key)
+            if observation is None:
+                observation = _MetricObservation(observed_at, observed_at, previous)
+                stats.observed[key] = observation
+            else:
+                observation.previous = previous
+                observation.last = observed_at
+            if (
+                previous is not None
+                and self._bucket_at(previous) == bucket
+                and observed_at - previous > 2 * self.expected_interval_s
+            ):
+                observation.gap_inside_bucket = True
+            last_valid[key] = observed_at
+
+    def add_sample(self, mount_id: str, row: Mapping[str, Any], observed_at: float) -> None:
+        bucket = self._bucket_at(observed_at)
+        sample = _sample_from_row(row)
+        device_id = str(row.get("device_id") or self._mount_device_ids.get(mount_id) or "")
+        scopes = [(self.mount_buckets[mount_id][bucket], self._mount_last_valid[mount_id])]
+        if device_id:
+            scopes.extend(
+                (
+                    (self.dut_buckets[device_id][bucket], self._dut_last_valid[device_id]),
+                    (self.all_buckets[bucket], self._all_last_valid),
+                )
+            )
+        else:
+            self._unscoped_mounts.add(mount_id)
+        for stats, last_valid in scopes:
+            stats.add(sample)
+            self._observe_valid_metrics(stats, bucket, sample, observed_at, last_valid)
+
+        state = sample.state
         if state not in ("online", "offline", "disconnect"):
             return
         previous = self.last_state.get(mount_id)
@@ -477,6 +596,7 @@ class TrendAccumulator:
         device_names: Mapping[str, str] | None = None,
     ) -> TrendReportData:
         names = device_names or {}
+        self._register_mounts(mounts)
         sorted_mounts = sorted(
             mounts,
             key=lambda mount: (
@@ -489,11 +609,7 @@ class TrendAccumulator:
         )
         dut_selections: list[TrendSelection] = []
         client_selections: list[TrendSelection] = []
-        dut_buckets: defaultdict[str, defaultdict[float, _BucketStats]] = defaultdict(
-            lambda: defaultdict(_BucketStats)
-        )
         dut_events: defaultdict[str, list[ChartEvent]] = defaultdict(list)
-        all_buckets: defaultdict[float, _BucketStats] = defaultdict(_BucketStats)
         all_events: list[ChartEvent] = []
         fallback_names: dict[str, str] = {}
         empty_buckets: dict[float, _BucketStats] = {}
@@ -504,9 +620,11 @@ class TrendAccumulator:
             device_name = str(mount.get("device_name") or device_id)
             fallback_names.setdefault(device_id, device_name)
             buckets = self.mount_buckets.get(mount_id, empty_buckets)
-            for start, stats in buckets.items():
-                dut_buckets[device_id][start].merge(stats)
-                all_buckets[start].merge(stats)
+            if mount_id in self._unscoped_mounts:
+                for start, stats in buckets.items():
+                    self.dut_buckets[device_id][start].merge(stats)
+                    self.all_buckets[start].merge(stats)
+                self._unscoped_mounts.discard(mount_id)
             events = self.disconnects.get(mount_id, ())
             dut_events[device_id].extend(events)
             all_events.extend(events)
@@ -532,14 +650,14 @@ class TrendAccumulator:
                 )
             )
 
-        default = self._selection("all", "全部 DUT", all_buckets, all_events)
+        default = self._selection("all", "全部 DUT", self.all_buckets, all_events)
         dut_selections.append(default)
         for device_id in device_ids if device_ids is not None else sorted(fallback_names):
             dut_selections.append(
                 self._selection(
                     device_id,
                     names.get(device_id) or fallback_names.get(device_id, device_id),
-                    dut_buckets.get(device_id, empty_buckets),
+                    self.dut_buckets.get(device_id, empty_buckets),
                     dut_events.get(device_id, ()),
                     device_id=device_id,
                 )
@@ -564,6 +682,7 @@ def build_trend_report(
     device_names: Mapping[str, str] | None = None,
 ) -> TrendReportData:
     accumulator = TrendAccumulator(window_start, window_end, expected_interval_s)
+    accumulator._register_mounts(mounts)
     for item in _attributed_rows(rows, mounts, window_start, window_end):
         accumulator.add_sample(str(item.mount["mount_id"]), item.row, item.observed_at)
     return accumulator.build(mounts, device_ids=device_ids, device_names=device_names)
@@ -604,7 +723,10 @@ def _segments(
             continue
         if current:
             previous = current[-1]
-            if previous.last_observed is not None and point.first_observed is not None:
+            if previous.gap_inside_bucket or point.gap_inside_bucket:
+                segments.append(current)
+                current = []
+            elif previous.last_observed is not None and point.first_observed is not None:
                 actual_gap = point.first_observed - previous.last_observed
                 if gap_limit_s is not None and actual_gap > gap_limit_s:
                     segments.append(current)

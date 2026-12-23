@@ -9,7 +9,7 @@ import pytest
 
 import bpi_vif_manager.webapp.monitor_report as monitor_report
 from bpi_vif_manager.webapp.jobs import JobCancelledError
-from bpi_vif_manager.webapp.monitor import MonitorStore
+from bpi_vif_manager.webapp.monitor import RAW_RETENTION_S, MonitorStore
 from bpi_vif_manager.webapp.monitor_report import ReportRequest, write_monitor_report
 from bpi_vif_manager.webapp.report_model import BusinessAttempt, ClientIdentity
 
@@ -51,6 +51,169 @@ def _request(**overrides) -> ReportRequest:
 
 def _mount_section(text: str, mount_id: str) -> str:
     return [line for line in text.splitlines() if mount_id in line][-1]
+
+
+def _build_in_snapshot(store: MonitorStore, request: ReportRequest):
+    with store.report_snapshot() as conn:
+        return monitor_report._build_report(
+            conn,
+            request,
+            lambda: False,
+            markdown_filename="report.md",
+        )
+
+
+def _dut_point(build, mount_id: str):
+    selection = next(
+        item for item in build.trend_data.client_selections if item.mount_id == mount_id
+    )
+    series = next(item for item in selection.charts.success_rate if item.key == "dut_success")
+    return next(point for point in series.points if point.y is not None)
+
+
+def test_report_keeps_raw_samples_in_partial_retention_boundary_minute(tmp_path):
+    store = MonitorStore(tmp_path / "monitor.sqlite")
+    try:
+        base = 1_800_000_000.0
+        accepted_at = base + 30 + RAW_RETENTION_S
+        mount = store.observe_mounts(
+            "A",
+            "wireless",
+            [ClientIdentity(0, MAC_A, radio="radio0", ssid="lab")],
+            observed_at=base,
+            source="created",
+            complete=False,
+        )[0]
+        store.insert(
+            [
+                _sample(
+                    base + 35,
+                    base + 35,
+                    mount,
+                    ping_dut_loss=0.0,
+                    ping_dut_rtt=10.0,
+                ),
+                _sample(
+                    base + 45,
+                    base + 45,
+                    mount,
+                    ping_dut_loss=0.0,
+                    ping_dut_rtt=12.0,
+                ),
+            ]
+        )
+        request = _request(
+            start=base + 31,
+            end=base + 55,
+            accepted_at=accepted_at,
+        )
+
+        build = _build_in_snapshot(store, request)
+
+        assert build.raw_samples == 2
+        assert build.rollup_rows == 0
+        point = _dut_point(build, mount)
+        assert point.first_observed == base + 35
+        assert point.last_observed == base + 45
+        assert "边界分钟" in build.markdown and "原始采样" in build.markdown
+    finally:
+        store.close()
+
+
+def test_report_counts_full_retention_boundary_minute_once(tmp_path):
+    base = 1_800_000_000.0
+    accepted_at = base + 30 + RAW_RETENTION_S
+    request = _request(start=base, end=base + 60, accepted_at=accepted_at)
+    store = MonitorStore(tmp_path / "full-minute.sqlite")
+    try:
+        mount = store.observe_mounts(
+            "A",
+            "wireless",
+            [ClientIdentity(0, MAC_A, radio="radio0", ssid="lab")],
+            observed_at=base,
+            source="created",
+            complete=False,
+        )[0]
+        store.insert(
+            [
+                _sample(
+                    base + 35,
+                    base + 35,
+                    mount,
+                    ping_dut_loss=0.0,
+                    ping_dut_rtt=10.0,
+                ),
+                _sample(
+                    base + 45,
+                    base + 45,
+                    mount,
+                    ping_dut_loss=0.0,
+                    ping_dut_rtt=12.0,
+                ),
+            ]
+        )
+
+        build = _build_in_snapshot(store, request)
+
+        assert build.raw_samples == 0
+        assert build.rollup_rows == 1
+    finally:
+        store.close()
+
+    second_store = MonitorStore(tmp_path / "per-key.sqlite")
+    try:
+        mount0 = second_store.observe_mounts(
+            "A",
+            "wireless",
+            [ClientIdentity(0, MAC_A, radio="radio0", ssid="lab")],
+            observed_at=base,
+            source="created",
+            complete=False,
+        )[0]
+        mount1 = second_store.observe_mounts(
+            "A",
+            "wireless",
+            [ClientIdentity(1, "02:00:00:00:00:0b", radio="radio0", ssid="lab")],
+            observed_at=base,
+            source="created",
+            complete=False,
+        )[1]
+        second_store.insert(
+            [
+                _sample(
+                    base + 35,
+                    base + 35,
+                    mount0,
+                    ping_dut_loss=0.0,
+                    ping_dut_rtt=10.0,
+                ),
+                _sample(
+                    base + 35,
+                    base + 35,
+                    mount1,
+                    index=1,
+                    mac="02:00:00:00:00:0b",
+                    ping_dut_loss=0.0,
+                    ping_dut_rtt=12.0,
+                ),
+            ]
+        )
+        import sqlite3
+
+        conn = sqlite3.connect(tmp_path / "per-key.sqlite")
+        try:
+            conn.execute('DELETE FROM samples_1m WHERE "index" = 1')
+            conn.commit()
+        finally:
+            conn.close()
+
+        build = _build_in_snapshot(second_store, request)
+
+        assert build.rollup_rows == 1
+        assert build.raw_samples == 1
+        assert _dut_point(build, mount1).first_observed == base + 35
+    finally:
+        second_store.close()
 
 
 def test_report_splits_mounts_and_labels_legacy_samples(tmp_path):

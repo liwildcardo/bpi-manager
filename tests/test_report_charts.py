@@ -2,8 +2,10 @@ from __future__ import annotations
 
 from bpi_vif_manager.webapp.report_charts import (
     ChartEvent,
+    TrendAccumulator,
     TrendPoint,
     TrendSeries,
+    _segments,
     build_trend_report,
     render_line_chart_svg,
 )
@@ -215,3 +217,57 @@ def test_long_range_x_axis_includes_dates():
     svg = render_line_chart_svg("连接成功率", series)
     assert "01-02" in svg
     assert "01-01" in svg
+
+
+def test_gap_inside_bucket_breaks_both_connectors():
+    mount = _mount(
+        "mount-1", index=0, mac="02:00:00:00:00:01", started_at=0.0, ended_at=180.0
+    )
+
+    def success_series(observed_times):
+        data = build_trend_report(
+            [_row("mount-1", value) for value in observed_times],
+            [mount],
+            window_start=0.0,
+            window_end=180.0,
+            expected_interval_s=5.0,
+        )
+        return data.client_selections[1].charts.success_rate[0]
+
+    gapped = success_series((50.0, 55.0, 60.0, 110.0, 115.0, 120.0, 125.0))
+
+    assert [point.x for point in gapped.points if point.y is not None] == [0.0, 60.0, 120.0]
+    assert [len(segment) for segment in _segments(gapped.points, gapped.gap_limit_s)] == [
+        1,
+        1,
+        1,
+    ]
+    middle = [point for point in gapped.points if point.y is not None][1]
+    assert middle.gap_inside_bucket is True
+    svg = render_line_chart_svg("连接成功率", [gapped])
+    assert svg.count("<path") == 0
+    assert svg.count("<circle") == 3
+
+    continuous = success_series((50.0, 55.0, 60.0, 70.0, 80.0, 90.0, 100.0, 110.0, 120.0))
+    assert [len(segment) for segment in _segments(continuous.points, continuous.gap_limit_s)] == [
+        3
+    ]
+
+
+def test_add_sample_keeps_mount_device_fallback_without_row_device_id():
+    mount = _mount(
+        "mount-1", index=0, mac="02:00:00:00:00:01", started_at=0.0, ended_at=100.0
+    )
+    row = _row("mount-1", 10.0)
+    row.pop("device_id")
+    accumulator = TrendAccumulator(0.0, 100.0, 5.0)
+
+    accumulator.add_sample("mount-1", row, 10.0)
+    data = accumulator.build([mount], device_ids=["A"])
+
+    client_series = data.client_selections[1].charts.success_rate[0]
+    dut_series = next(
+        selection for selection in data.dut_selections if selection.key == "A"
+    ).charts.success_rate[0]
+    assert [point.y for point in client_series.points if point.y is not None] == [100.0]
+    assert [point.y for point in dut_series.points if point.y is not None] == [100.0]

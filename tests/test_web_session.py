@@ -548,9 +548,314 @@ def test_wired_probe_failure_degrades(monkeypatch):
     assert any("probe failed" in t for t in log_texts(s))
 
 
+class _AllocatingWiredManager(FakeWiredManager):
+    def create_client(self, index: int, vlan_id, macaddr: str) -> None:
+        super().create_client(index, vlan_id, macaddr)
+        self.residuals[index] = {"macaddr": macaddr, "vlan_id": vlan_id}
+
+
+def _make_allocating_connected(monkeypatch, residuals=None):
+    s = make_session(monkeypatch)
+    wired = _AllocatingWiredManager()
+    if residuals:
+        wired.residuals = residuals
+    monkeypatch.setattr(session_mod, "WiredManager", lambda client: wired)
+    s._on_connected(FakeWirelessManager(), [], "h", "root", "pw")
+    s._stop_wired_polling()
+    return s, wired
+
+
+def _start_blocked_wired_create(s, monkeypatch):
+    wired = s.wired_manager
+    assert wired is not None
+    entered = threading.Event()
+    release = threading.Event()
+    first_probe = [True]
+    probe_calls: list[int] = []
+    original_discover = wired.discover_existing
+
+    def discover_existing():
+        probe_calls.append(1)
+        existing = original_discover()
+        if first_probe[0]:
+            first_probe[0] = False
+            entered.set()
+            assert release.wait(timeout=2.0)
+        return existing
+
+    monkeypatch.setattr(wired, "discover_existing", discover_existing)
+    job = s.create_wired(1, "")
+    assert entered.wait(timeout=1.0)
+    return job, release, wired, probe_calls
+
+
+def test_overlapping_wired_creates_do_not_allocate_same_index(monkeypatch, no_sleep):
+    s, wired = _make_allocating_connected(monkeypatch)
+    blocked_job, release, _, _ = _start_blocked_wired_create(s, monkeypatch)
+    try:
+        second_job = s.create_wired(1, "")
+        second = wait_job(second_job)
+        assert second.state == "error"
+        assert second.error == {"message": "Another wired operation is in progress."}
+        assert wired.created == []
+    finally:
+        release.set()
+        first = wait_job(blocked_job)
+
+    assert first.state == "done"
+    assert [entry[0] for entry in wired.created] == [0]
+    third = wait_job(s.create_wired(1, ""))
+    assert third.state == "done"
+    assert [entry[0] for entry in wired.created] == [0, 1]
+    s._stop_wired_polling()
+
+
+def test_wired_create_failure_releases_busy_state(monkeypatch, no_sleep):
+    s, wired = _make_allocating_connected(monkeypatch)
+    original_stop = s._stop_simulation
+    failed_once = [False]
+
+    def fail_first_preparation(client_type: str, **kwargs) -> None:
+        if client_type == "wired" and not failed_once[0]:
+            failed_once[0] = True
+            raise session_mod.SessionError("preparation failed")
+        original_stop(client_type, **kwargs)
+
+    monkeypatch.setattr(s, "_stop_simulation", fail_first_preparation)
+
+    failed = wait_job(s.create_wired(1, ""))
+
+    assert failed.state == "error"
+    assert failed.error == {"message": "preparation failed"}
+    assert s.wired_op_in_progress is False
+    succeeded = wait_job(s.create_wired(1, ""))
+    assert succeeded.state == "done"
+    assert len(wired.created) == 1
+    s._stop_wired_polling()
+
+
+def test_wired_delete_all_uses_same_guard(monkeypatch, no_sleep):
+    s, wired = _make_allocating_connected(monkeypatch, {
+        0: {"macaddr": "02:00:00:00:00:00", "vlan_id": None},
+        1: {"macaddr": "02:00:00:00:00:01", "vlan_id": None},
+    })
+    initial_apply_calls = wired.apply_calls
+    blocked_job, release, _, probe_calls = _start_blocked_wired_create(s, monkeypatch)
+    try:
+        result = wait_job(s.delete_all_wired())
+        assert result.state == "error"
+        assert result.error == {"message": "Another wired operation is in progress."}
+        assert probe_calls == [1], "delete-all read the old wired index list"
+        assert wired.deleted == []
+        assert wired.apply_calls == initial_apply_calls
+    finally:
+        release.set()
+        created = wait_job(blocked_job)
+    assert created.state == "done"
+    s._stop_wired_polling()
+
+
+def test_disconnect_during_wired_create_does_not_refresh_new_connection(monkeypatch, no_sleep):
+    s, _old_wired = _make_allocating_connected(monkeypatch)
+    blocked_job, release, old_wired, _ = _start_blocked_wired_create(s, monkeypatch)
+    new_wired = _AllocatingWiredManager()
+    try:
+        s.disconnect()
+        monkeypatch.setattr(session_mod, "WiredManager", lambda client: new_wired)
+        s._on_connected(FakeWirelessManager(), [], "new-h", "root", "pw")
+        s._stop_wired_polling()
+        restores_after_connect = new_wired.restore_calls
+        new_discover_calls: list[int] = []
+        original_discover = new_wired.discover_existing
+
+        def discover_existing():
+            new_discover_calls.append(1)
+            return original_discover()
+
+        monkeypatch.setattr(new_wired, "discover_existing", discover_existing)
+    finally:
+        release.set()
+        result = wait_job(blocked_job)
+
+    assert result.state == "done"
+    assert old_wired.created and old_wired.created[0][0] == 0
+    assert new_discover_calls == []
+    assert new_wired.restore_calls == restores_after_connect
+    s._stop_wired_polling()
+
+
+def test_shutdown_waits_for_wired_operation_before_cleanup(monkeypatch, no_sleep):
+    s, wired = _make_allocating_connected(
+        monkeypatch, {0: {"macaddr": "02:00:00:00:00:00", "vlan_id": None}}
+    )
+    blocked_job, release, _, _ = _start_blocked_wired_create(s, monkeypatch)
+    cleanup_started = threading.Event()
+    cleanup_calls: list[int] = []
+    original_cleanup = wired.cleanup_all
+
+    def cleanup_all() -> None:
+        cleanup_calls.append(1)
+        cleanup_started.set()
+        original_cleanup()
+
+    monkeypatch.setattr(wired, "cleanup_all", cleanup_all)
+    shutdown_finished = threading.Event()
+    shutdown_thread = threading.Thread(target=lambda: (s.shutdown(), shutdown_finished.set()))
+    try:
+        shutdown_thread.start()
+        deadline = time.time() + 1.0
+        while not s._shutdown_done and time.time() < deadline:
+            time.sleep(0.005)
+        assert s._shutdown_done is True
+        assert not cleanup_started.wait(timeout=0.1), (
+            "cleanup ran while wired create still owned the device"
+        )
+        assert not shutdown_finished.is_set()
+        assert cleanup_calls == []
+    finally:
+        release.set()
+        first = wait_job(blocked_job)
+        shutdown_thread.join(timeout=2.0)
+
+    assert first.state == "done"
+    assert not shutdown_thread.is_alive()
+    assert shutdown_finished.is_set()
+    assert cleanup_calls == [1]
+
+
+def test_removal_waits_for_inflight_wired_mutation(monkeypatch, no_sleep):
+    s, _wired = _make_allocating_connected(monkeypatch)
+    blocked_job, release, wired, _ = _start_blocked_wired_create(s, monkeypatch)
+    removal_finished = threading.Event()
+    removal_errors = []
+
+    def remove():
+        try:
+            s.cleanup_for_removal()
+        except Exception as error:  # noqa: BLE001 - returned to the test thread
+            removal_errors.append(error)
+        finally:
+            removal_finished.set()
+
+    removal = threading.Thread(target=remove)
+    removal.start()
+    try:
+        with pytest.raises(session_mod.SessionError):
+            s.capture_start("", {})
+        assert not removal_finished.wait(timeout=0.1), (
+            "removal finished before the wired mutation released the device"
+        )
+    finally:
+        release.set()
+        created = wait_job(blocked_job)
+        removal.join(timeout=2.0)
+
+    assert created.state == "done"
+    assert not removal.is_alive()
+    assert removal_errors == []
+    assert [entry[0] for entry in wired.created] == [0]
+
+
+def test_successful_removal_blocks_new_configuration(monkeypatch, no_sleep):
+    s, wired = _make_allocating_connected(monkeypatch)
+
+    s.cleanup_for_removal()
+
+    result = wait_job(s.create_wired(1, ""))
+    assert result.state == "error"
+    assert wired.created == []
+    with pytest.raises(session_mod.SessionError):
+        s.capture_start("", {})
+
+
+@pytest.mark.parametrize("action", ["create", "delete", "delete_all"])
+def test_wired_mutations_refuse_configuration_when_shutting_down(monkeypatch, no_sleep, action):
+    s, wired = _make_allocating_connected(
+        monkeypatch, {0: {"macaddr": "02:00:00:00:00:00", "vlan_id": None}}
+    )
+    s._shutdown_done = True
+
+    if action == "create":
+        job = s.create_wired(1, "")
+    elif action == "delete":
+        job = s.delete_wired([0])
+    else:
+        job = s.delete_all_wired()
+    result = wait_job(job)
+
+    assert result.state == "error"
+    assert result.error == {"message": "Shutting down: cleaning up device..."}
+    assert wired.created == []
+    assert wired.deleted == []
+    assert wired.apply_calls == 0
+
+
 # ---------------------------------------------------------------------------
 # LAN IP change & shutdown
 # ---------------------------------------------------------------------------
+
+
+def test_lan_ip_changes_are_exclusive(monkeypatch):
+    s = make_connected(monkeypatch)
+    submitted = []
+    monkeypatch.setattr(
+        s.jobs,
+        "submit",
+        lambda kind, fn, device_id="": submitted.append((kind, fn))
+        or SimpleNamespace(state="queued", cancel=lambda: None),
+    )
+
+    s.apply_lan_ip("192.168.1.2")
+    with pytest.raises(session_mod.SessionError, match="LAN IP change is in progress"):
+        s.apply_lan_ip("192.168.1.3")
+
+    assert len(submitted) == 1
+
+
+def test_lan_ip_refused_after_shutdown_claim(monkeypatch):
+    s = make_connected(monkeypatch)
+    s._shutdown_done = True
+    submitted = []
+    monkeypatch.setattr(
+        s.jobs,
+        "submit",
+        lambda kind, fn, device_id="": submitted.append((kind, fn))
+        or SimpleNamespace(state="queued", cancel=lambda: None),
+    )
+
+    with pytest.raises(session_mod.SessionError, match="Shutting down"):
+        s.apply_lan_ip("192.168.1.2")
+
+    assert submitted == []
+
+
+def test_lan_ip_active_until_reconnect_commit_finishes(monkeypatch):
+    s = make_connected(monkeypatch)
+    new_manager = FakeWirelessManager()
+    monkeypatch.setattr(
+        ops,
+        "run_lan_ip_change",
+        lambda *args, **kwargs: (new_manager, new_manager.get_radios()),
+    )
+    commit_entered = threading.Event()
+    release_commit = threading.Event()
+    original_on_connected = s._on_connected
+
+    def blocking_on_connected(*args, **kwargs):
+        commit_entered.set()
+        assert release_commit.wait(timeout=2.0)
+        original_on_connected(*args, **kwargs)
+
+    monkeypatch.setattr(s, "_on_connected", blocking_on_connected)
+    job = s.apply_lan_ip("192.168.1.2")
+    try:
+        assert commit_entered.wait(timeout=1.0)
+        assert s._lan_ip_active is True
+    finally:
+        release_commit.set()
+        wait_job(job)
+        s._stop_polling()
+        s._stop_wired_polling()
 
 
 def test_lan_ip_invalid_rejected(monkeypatch):
@@ -585,6 +890,27 @@ def test_shutdown_cleans_wireless_after_session_disconnect(monkeypatch):
     s.shutdown()
 
     assert manager.cleanup_calls == 1
+
+
+@pytest.mark.parametrize(("has_clients", "has_wan_marker"), [(True, True), (False, True)])
+def test_shutdown_cleans_wired_after_session_disconnect(monkeypatch, has_clients, has_wan_marker):
+    s = make_session(monkeypatch)
+    manager = FakeWirelessManager()
+    s._on_connected(manager, manager.get_radios(), "h", "root", "pw")
+    wired = s.wired_manager
+    assert wired is not None
+    if has_clients:
+        wired.residuals = {0: {"macaddr": "02:00:00:00:00:01", "vlan_id": None}}
+    if has_wan_marker:
+        monkeypatch.setattr(wired, "has_wan_marker", lambda: True)
+
+    s.disconnect()
+    assert wired.cleanup_calls == 0
+    assert s.wired_manager is None
+
+    s.shutdown()
+
+    assert wired.cleanup_calls == 1
 
 
 def test_shutdown_skips_cleanup_during_lan_change(monkeypatch):
@@ -1149,6 +1475,414 @@ def test_capture_stats_event_without_live_run_omits_channel_and_bandwidth(monkey
     assert "channel" not in event and "bandwidth" not in event
 
 
+def _install_capture_run_doubles(monkeypatch, fail_ifaces=()):
+    runs = []
+    start_calls = []
+    failures = set(fail_ifaces)
+
+    class CaptureRunDouble:
+        def __init__(
+            self,
+            capture_mgr,
+            iface,
+            phy,
+            channel,
+            bandwidth,
+            local_path,
+            log,
+            on_stats,
+            on_done,
+        ):
+            self.capture_mgr = capture_mgr
+            self.iface = iface
+            self.phy = phy
+            self.channel = channel
+            self.bandwidth = bandwidth
+            self.local_path = local_path
+            self.on_stats = on_stats
+            self.on_done = on_done
+            self.ui_state = "capturing"
+            self.ui_packets = 0
+            self.ui_bytes = 0
+            self.cancel_calls = 0
+            runs.append(self)
+
+        def start(self):
+            start_calls.append((getattr(self.capture_mgr, "host", ""), self.iface))
+            if self.iface in failures:
+                raise RuntimeError(f"start failed for {self.iface}")
+
+        def cancel(self):
+            self.cancel_calls += 1
+
+    monkeypatch.setattr(session_mod.ops, "CaptureRun", CaptureRunDouble)
+    monkeypatch.setattr(
+        session_mod,
+        "CaptureManager",
+        lambda host, username="root": SimpleNamespace(host=host, username=username),
+    )
+    return runs, start_calls, failures
+
+
+def _capture_session(monkeypatch, tmp_path, device_id):
+    from bpi_vif_manager.webapp import localfs
+
+    s = make_session(monkeypatch)
+    s.device_id = device_id
+    s.host = device_id
+    s.manager = object()
+    monkeypatch.setattr(localfs, "tool_folder", lambda: tmp_path)
+    return s
+
+
+def test_concurrent_capture_starts_only_open_one_run(monkeypatch, tmp_path):
+    from bpi_vif_manager.webapp import localfs
+
+    _install_capture_run_doubles(monkeypatch)
+    first_session = _capture_session(monkeypatch, tmp_path, "device-a")
+    second_session = _capture_session(monkeypatch, tmp_path, "device-b")
+    entered = threading.Event()
+    release = threading.Event()
+    blocked_once = [False]
+    original_resolve = localfs.resolve_save_dir
+
+    def blocking_resolve(save_dir):
+        if not blocked_once[0]:
+            blocked_once[0] = True
+            entered.set()
+            assert release.wait(timeout=2.0)
+        return original_resolve(save_dir)
+
+    monkeypatch.setattr(localfs, "resolve_save_dir", blocking_resolve)
+    first_result = []
+    first_errors = []
+
+    def start_first():
+        try:
+            first_result.append(
+                first_session.capture_start("", {"2g": {"channel": 1, "bandwidth": "HT20"}})
+            )
+        except Exception as error:  # noqa: BLE001 - reported to the test thread
+            first_errors.append(error)
+
+    first_thread = threading.Thread(target=start_first)
+    first_thread.start()
+    try:
+        assert entered.wait(timeout=1.0)
+        with pytest.raises(session_mod.SessionError, match="Capture already in progress"):
+            first_session.capture_start("", {"2g": {"channel": 1, "bandwidth": "HT20"}})
+
+        other = second_session.capture_start(
+            "", {"2g": {"channel": 1, "bandwidth": "HT20"}}
+        )
+        assert other["ifaces"] == ["mon0"]
+    finally:
+        release.set()
+        first_thread.join(timeout=2.0)
+
+    assert not first_thread.is_alive()
+    assert first_errors == []
+    assert first_result and first_result[0]["ifaces"] == ["mon0"]
+    first_session.capture_stop(stop_all=True)
+    second_session.capture_stop(stop_all=True)
+
+
+def test_stale_capture_stats_keeps_current_owner(monkeypatch, tmp_path):
+    s = _capture_session(monkeypatch, tmp_path, "device-a")
+    runs, _, _ = _install_capture_run_doubles(monkeypatch)
+    cfg = {"channel": 1, "bandwidth": "HT20"}
+    s._spawn_capture(object(), "mon0", "phy0", cfg, "old.pcap")
+    s._spawn_capture(object(), "mon0", "phy0", cfg, "new.pcap")
+    old_run, new_run = runs
+    new_run.ui_packets = 9
+    new_run.ui_bytes = 1800
+
+    old_run.on_stats("mon0", "capturing", 1, 100)
+
+    assert new_run.ui_packets == 9
+    assert new_run.ui_bytes == 1800
+    assert s.captures["mon0"] is new_run
+
+
+def test_stale_capture_done_keeps_current_owner(monkeypatch, tmp_path):
+    s = _capture_session(monkeypatch, tmp_path, "device-a")
+    runs, _, _ = _install_capture_run_doubles(monkeypatch)
+    cfg = {"channel": 1, "bandwidth": "HT20"}
+    s._spawn_capture(object(), "mon0", "phy0", cfg, "old.pcap")
+    s._spawn_capture(object(), "mon0", "phy0", cfg, "new.pcap")
+    old_run, new_run = runs
+
+    old_run.on_done("mon0")
+
+    assert s.captures["mon0"] is new_run
+
+
+def test_capture_stats_publish_order_matches_owner_changes(monkeypatch, tmp_path):
+    s = _capture_session(monkeypatch, tmp_path, "device-a")
+    runs, _, _ = _install_capture_run_doubles(monkeypatch)
+    cfg = {"channel": 1, "bandwidth": "HT20"}
+    s._spawn_capture(object(), "mon0", "phy0", cfg, "old.pcap")
+    old_run = runs[0]
+    old_publish_entered = threading.Event()
+    release_old_publish = threading.Event()
+    old_blocked = [False]
+    seen = []
+    original_publish = s.events.publish
+
+    def recording_publish(event):
+        if (
+            event.get("type") == "capture-stats"
+            and event.get("packets") == 1
+            and not old_blocked[0]
+        ):
+            old_blocked[0] = True
+            old_publish_entered.set()
+            assert release_old_publish.wait(timeout=2.0)
+        seen.append(event)
+        original_publish(event)
+
+    monkeypatch.setattr(s.events, "publish", recording_publish)
+    old_thread = threading.Thread(target=old_run.on_stats, args=("mon0", "capturing", 1, 100))
+    new_done = threading.Event()
+    new_errors = []
+
+    def install_new_and_publish():
+        try:
+            new_run = s._spawn_capture(object(), "mon0", "phy0", cfg, "new.pcap")
+            new_run.on_stats("mon0", "capturing", 9, 1800)
+        except Exception as error:  # noqa: BLE001 - returned to the test thread
+            new_errors.append(error)
+        finally:
+            new_done.set()
+
+    new_thread = threading.Thread(target=install_new_and_publish)
+    old_thread.start()
+    try:
+        assert old_publish_entered.wait(timeout=1.0)
+        new_thread.start()
+        new_finished_before_release = new_done.wait(timeout=0.1)
+    finally:
+        release_old_publish.set()
+        old_thread.join(timeout=2.0)
+        if new_thread.ident is not None:
+            new_thread.join(timeout=2.0)
+
+    assert not old_thread.is_alive() and not new_thread.is_alive()
+    assert new_errors == []
+    assert not new_finished_before_release
+    packets = [event["packets"] for event in seen if event.get("type") == "capture-stats"]
+    assert packets == [1, 9]
+
+
+def test_second_band_start_failure_releases_capture_reservation(monkeypatch, tmp_path):
+    s = _capture_session(monkeypatch, tmp_path, "device-a")
+    runs, _, failures = _install_capture_run_doubles(monkeypatch, fail_ifaces={"mon1"})
+    bands = {
+        "2g": {"channel": 1, "bandwidth": "HT20"},
+        "5g": {"channel": 36, "bandwidth": "HT80"},
+    }
+
+    with pytest.raises(RuntimeError, match="start failed for mon1"):
+        s.capture_start("", bands)
+
+    first_run, failed_run = runs
+    assert first_run.cancel_calls == 1
+    assert failed_run.cancel_calls == 1
+    assert s.captures == {}
+
+    failures.clear()
+    result = s.capture_start("", bands)
+    assert result["ifaces"] == ["mon0", "mon1"]
+    new_first = s.captures["mon0"]
+    assert new_first is not first_run
+    new_first.ui_packets = 7
+    new_first.ui_bytes = 1400
+    first_run.on_stats("mon0", "capturing", 1, 100)
+    first_run.on_done("mon0")
+    assert s.captures["mon0"] is new_first
+    assert new_first.ui_packets == 7
+    assert new_first.ui_bytes == 1400
+    s.capture_stop(stop_all=True)
+
+
+def test_capture_stop_only_cancels_requested_interface(monkeypatch, tmp_path):
+    s = _capture_session(monkeypatch, tmp_path, "device-a")
+    runs, _, _ = _install_capture_run_doubles(monkeypatch)
+    cfg = {"channel": 1, "bandwidth": "HT20"}
+    s._spawn_capture(object(), "mon0", "phy0", cfg, "one.pcap")
+    s._spawn_capture(object(), "mon1", "phy1", cfg, "two.pcap")
+    mon0, mon1 = runs
+
+    assert s.capture_stop(iface="mon0") == {"stopped": ["mon0"]}
+    assert mon0.cancel_calls == 1
+    assert mon1.cancel_calls == 0
+    s.captures.pop("mon0")
+    assert s.capture_stop(stop_all=True) == {"stopped": ["mon1"]}
+    assert mon1.cancel_calls == 1
+
+
+def test_capture_stop_removes_dead_run(monkeypatch):
+    s = make_session(monkeypatch)
+
+    class DeadRun:
+        def __init__(self):
+            self.cancel_calls = 0
+
+        def cancel(self):
+            self.cancel_calls += 1
+
+        def is_alive(self):
+            return False
+
+    run = DeadRun()
+    s.captures["mon0"] = run
+
+    assert s.capture_stop(stop_all=True) == {"stopped": ["mon0"]}
+    assert run.cancel_calls == 1
+    assert s.captures == {}
+
+
+def test_capture_start_reservation_blocks_lan_ip_change(monkeypatch, tmp_path):
+    s = _capture_session(monkeypatch, tmp_path, "device-a")
+    s.manager = FakeWirelessManager()
+    _install_capture_run_doubles(monkeypatch)
+    entered = threading.Event()
+    release = threading.Event()
+    submitted = []
+    original_manager_factory = session_mod.CaptureManager
+
+    def blocking_capture_manager(host, username="root"):
+        entered.set()
+        assert release.wait(timeout=2.0)
+        return original_manager_factory(host, username)
+
+    monkeypatch.setattr(session_mod, "CaptureManager", blocking_capture_manager)
+    monkeypatch.setattr(
+        s.jobs,
+        "submit",
+        lambda kind, fn, device_id="": submitted.append(kind) or SimpleNamespace(
+            state="done", cancel=lambda: None
+        ),
+    )
+    started = threading.Thread(
+        target=lambda: s.capture_start("", {"2g": {"channel": 1, "bandwidth": "HT20"}})
+    )
+    started.start()
+    try:
+        assert entered.wait(timeout=1.0)
+        with pytest.raises(session_mod.SessionError, match="Stop capture"):
+            s.apply_lan_ip("192.168.1.2")
+        assert submitted == []
+    finally:
+        release.set()
+        started.join(timeout=2.0)
+        s.capture_stop(stop_all=True)
+
+    assert not started.is_alive()
+
+
+def test_second_band_failure_drains_old_capture_before_new_start(monkeypatch, tmp_path):
+    from bpi_vif_manager.webapp import localfs
+
+    s = _capture_session(monkeypatch, tmp_path, "device-a")
+    first_channel_entered = threading.Event()
+    release_first_channel = threading.Event()
+    old_delete_entered = threading.Event()
+    release_old_delete = threading.Event()
+    new_start_entered = threading.Event()
+    release_new_start = threading.Event()
+    set_channel_calls = [0]
+    delete_calls = [0]
+    first_runs = []
+    original_capture_run = ops.CaptureRun
+
+    class FakeCaptureManager:
+        def create_monitor(self, phy: str, iface: str) -> bool:
+            return True
+
+        def set_channel(self, iface: str, channel: int, bandwidth: str) -> bool:
+            set_channel_calls[0] += 1
+            if set_channel_calls[0] == 1:
+                first_channel_entered.set()
+                assert release_first_channel.wait(timeout=2.0)
+            return True
+
+        def start_capture(self, iface: str):
+            new_start_entered.set()
+            assert release_new_start.wait(timeout=2.0)
+            return None
+
+        def delete_monitor(self, iface: str) -> None:
+            delete_calls[0] += 1
+            if delete_calls[0] == 1:
+                old_delete_entered.set()
+                assert release_old_delete.wait(timeout=2.0)
+
+    class FailingStartRun:
+        def __init__(self, *args):
+            self.iface = args[1]
+            self.ui_state = "capturing"
+            self.ui_packets = 0
+            self.ui_bytes = 0
+            self.cancel_calls = 0
+
+        def start(self):
+            raise RuntimeError("second band failed")
+
+        def cancel(self):
+            self.cancel_calls += 1
+
+    def run_factory(*args):
+        if args[1] == "mon0":
+            run = original_capture_run(*args)
+            first_runs.append(run)
+            return run
+        return FailingStartRun(*args)
+
+    manager = FakeCaptureManager()
+    monkeypatch.setattr(localfs, "resolve_save_dir", lambda value: tmp_path)
+    monkeypatch.setattr(session_mod, "CaptureManager", lambda host, username="root": manager)
+    monkeypatch.setattr(ops, "CaptureRun", run_factory)
+    bands = {
+        "2g": {"channel": 1, "bandwidth": "HT20"},
+        "5g": {"channel": 36, "bandwidth": "HT80"},
+    }
+
+    with pytest.raises(RuntimeError, match="second band failed"):
+        s.capture_start("", bands)
+    assert first_channel_entered.wait(timeout=1.0)
+    release_first_channel.set()
+    assert old_delete_entered.wait(timeout=1.0)
+
+    new_start_errors = []
+    new_start_thread = threading.Thread(
+        target=lambda: _capture_start_result(
+            s, new_start_errors, {"2g": {"channel": 1, "bandwidth": "HT20"}}
+        )
+    )
+    new_start_thread.start()
+    try:
+        assert not new_start_entered.wait(timeout=0.2), (
+            "new capture started before the old thread finished remote cleanup"
+        )
+    finally:
+        release_old_delete.set()
+        release_new_start.set()
+        new_start_thread.join(timeout=2.0)
+        first_runs[0].join(timeout=2.0)
+
+    assert not new_start_thread.is_alive()
+    assert not first_runs[0].is_alive()
+    assert s.capture_start("", {})["ifaces"] == []
+
+
+def _capture_start_result(s, errors, bands):
+    try:
+        s.capture_start("", bands)
+    except Exception as error:  # noqa: BLE001 - returned to the test thread
+        errors.append(error)
+
+
 @pytest.fixture
 def blocked_lease_poll(monkeypatch):
     session, client, manager = make_lease_policy_session(monkeypatch)
@@ -1461,6 +2195,193 @@ class _ReportWiredManager(FakeWiredManager):
 def _report_rows(store: MonitorStore) -> list[dict]:
     with store.report_snapshot() as conn:
         return [dict(row) for row in conn.execute("SELECT * FROM client_mounts")]
+
+
+def test_shutdown_uses_new_wired_manager_after_reconnect(monkeypatch, tmp_path):
+    s = make_session(monkeypatch)
+    s.device_id = "dev-a"
+    store = MonitorStore(tmp_path / "monitor.sqlite")
+    clock = {"now": 100.0}
+    s.set_report_store(store)
+    s._report_clock = lambda: clock["now"]
+    old_wired = _ReportWiredManager()
+    old_wired.configured = {0: ClientIdentity(0, "02:00:00:00:00:0a")}
+    new_wired = _ReportWiredManager()
+    new_wired.configured = {1: ClientIdentity(1, "02:00:00:00:00:0b")}
+    wired_managers = iter([old_wired, new_wired])
+    monkeypatch.setattr(session_mod, "WiredManager", lambda client: next(wired_managers))
+    try:
+        old_manager = _ReportWirelessManager()
+        s._on_connected(old_manager, old_manager.get_radios(), "h", "root", "pw")
+        assert s.wired_manager is old_wired
+        old_mount_id = store.find_mount_id(
+            "dev-a", "wired", 0, "02:00:00:00:00:0a", 100.0
+        )
+        assert old_mount_id is not None
+        s.disconnect()
+
+        clock["now"] = 110.0
+        new_manager = _ReportWirelessManager()
+        s._on_connected(new_manager, new_manager.get_radios(), "new-h", "root", "pw")
+        assert s.wired_manager is new_wired
+        new_mount_id = store.find_mount_id(
+            "dev-a", "wired", 1, "02:00:00:00:00:0b", 110.0
+        )
+        assert new_mount_id is not None
+        s.disconnect()
+        assert old_wired.cleanup_calls == 0
+        assert new_wired.cleanup_calls == 0
+
+        clock["now"] = 120.0
+        s.shutdown()
+
+        assert old_wired.cleanup_calls == 0
+        assert new_wired.cleanup_calls == 1
+        rows = {row["mount_id"]: row for row in _report_rows(store)}
+        assert rows[new_mount_id]["ended_at"] == 120.0
+        assert rows[new_mount_id]["end_source"] == "cleanup"
+    finally:
+        s._stop_polling()
+        s._stop_wired_polling()
+        store.close()
+
+
+def test_stale_wired_observation_does_not_rebind_after_reconnect(monkeypatch, tmp_path):
+    s = make_session(monkeypatch)
+    s.device_id = "dev-a"
+    store = MonitorStore(tmp_path / "monitor.sqlite")
+    clock = {"now": 100.0}
+    s.set_report_store(store)
+    s._report_clock = lambda: clock["now"]
+    old_wired = _ReportWiredManager()
+    old_wired.configured = {0: ClientIdentity(0, "02:00:00:00:00:0a")}
+    new_wired = _ReportWiredManager()
+    new_wired.configured = {1: ClientIdentity(1, "02:00:00:00:00:0b")}
+    wired_managers = iter([old_wired, new_wired])
+    monkeypatch.setattr(session_mod, "WiredManager", lambda client: next(wired_managers))
+    try:
+        old_manager = _ReportWirelessManager()
+        s._on_connected(old_manager, old_manager.get_radios(), "h", "root", "pw")
+        s.disconnect()
+        clock["now"] = 110.0
+        new_manager = _ReportWirelessManager()
+        s._on_connected(new_manager, new_manager.get_radios(), "new-h", "root", "pw")
+        # Model the reconnect window after the new wireless manager is owned but
+        # before its wired discovery commits. A stale last-wired reference must
+        # not become current merely because this is an exit observation.
+        with s._lock:
+            s.wired_manager = None
+            s._last_wired_manager = old_wired
+        before = _report_rows(store)
+
+        opened = s._observe_configured_mounts(
+            "wired",
+            old_wired,
+            observed_at=111.0,
+            source="cleanup",
+            complete=True,
+            allow_last_wired=True,
+        )
+
+        assert opened == {}
+        assert _report_rows(store) == before
+    finally:
+        s._stop_polling()
+        s._stop_wired_polling()
+        store.close()
+
+
+def test_replacement_connection_rejects_stale_wired_observation(monkeypatch, tmp_path):
+    s = make_session(monkeypatch)
+    s.device_id = "dev-a"
+    store = MonitorStore(tmp_path / "monitor.sqlite")
+    clock = {"now": 100.0}
+    s.set_report_store(store)
+    s._report_clock = lambda: clock["now"]
+    old_wired = _ReportWiredManager()
+    old_wired.configured = {0: ClientIdentity(0, "02:00:00:00:00:0a")}
+    discovery_entered = threading.Event()
+    discovery_release = threading.Event()
+
+    class BlockingNewWired(_ReportWiredManager):
+        def discover_existing(self):
+            discovery_entered.set()
+            assert discovery_release.wait(timeout=2.0)
+            return super().discover_existing()
+
+    new_wired = BlockingNewWired()
+    wired_managers = iter([old_wired, new_wired])
+    monkeypatch.setattr(session_mod, "WiredManager", lambda client: next(wired_managers))
+    try:
+        old_manager = _ReportWirelessManager()
+        s._on_connected(old_manager, old_manager.get_radios(), "h", "root", "pw")
+        s._stop_wired_polling()
+        old_mount_id = store.find_mount_id("dev-a", "wired", 0, "02:00:00:00:00:0a", 100.0)
+        assert old_mount_id is not None
+        old_wired.configured.clear()
+        new_manager = _ReportWirelessManager()
+        replacement = threading.Thread(
+            target=s._on_connected,
+            args=(new_manager, new_manager.get_radios(), "new-h", "root", "pw"),
+        )
+        replacement.start()
+        assert discovery_entered.wait(timeout=1.0)
+        assert s.manager is new_manager
+
+        s._observe_configured_mounts(
+            "wired",
+            old_wired,
+            observed_at=105.0,
+            source="cleanup",
+            complete=True,
+            allow_last_wired=True,
+        )
+
+        rows = {row["mount_id"]: row for row in _report_rows(store)}
+        assert rows[old_mount_id]["ended_at"] is None
+    finally:
+        discovery_release.set()
+        if "replacement" in locals():
+            replacement.join(timeout=2.0)
+        s._stop_polling()
+        s._stop_wired_polling()
+        store.close()
+
+
+def test_shutdown_cleans_retired_wired_during_replacement(monkeypatch):
+    s = make_session(monkeypatch)
+    old_wired = _ReportWiredManager()
+    old_wired.configured = {0: ClientIdentity(0, "02:00:00:00:00:0a")}
+    monkeypatch.setattr(session_mod, "WiredManager", lambda client: old_wired)
+    s._on_connected(_ReportWirelessManager(), [], "h", "root", "pw")
+    s._stop_wired_polling()
+    s.disconnect()
+    discovery_entered = threading.Event()
+    discovery_release = threading.Event()
+
+    class BlockingNewWired(_ReportWiredManager):
+        def discover_existing(self):
+            discovery_entered.set()
+            assert discovery_release.wait(timeout=2.0)
+            return super().discover_existing()
+
+    new_wired = BlockingNewWired()
+    monkeypatch.setattr(session_mod, "WiredManager", lambda client: new_wired)
+    replacement = threading.Thread(
+        target=s._on_connected,
+        args=(_ReportWirelessManager(), [], "new-h", "root", "pw"),
+    )
+    replacement.start()
+    try:
+        assert discovery_entered.wait(timeout=1.0)
+        s.shutdown()
+    finally:
+        discovery_release.set()
+        replacement.join(timeout=2.0)
+
+    assert not replacement.is_alive()
+    assert old_wired.cleanup_calls == 1
+    assert new_wired.cleanup_calls == 0
 
 
 def test_create_observes_mount_before_dhcp(monkeypatch, no_sleep, tmp_path):

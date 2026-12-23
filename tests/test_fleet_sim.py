@@ -8,6 +8,7 @@ DeviceSession with only the capture/SSH layer stubbed.
 
 from __future__ import annotations
 
+import threading
 import time
 from pathlib import Path
 
@@ -332,3 +333,95 @@ def test_capture_start_uses_device_tagged_filenames(monkeypatch, tmp_path):
     assert names[0].startswith("capture_dev012_2g_")
     assert names[1].startswith("capture_dev012_5g_")
     assert all(name.endswith(".pcap") for name in names)
+
+
+def test_cancelled_capture_start_cleans_created_monitor(tmp_path):
+    from bpi_vif_manager.webapp.ops import CaptureRun
+
+    entered = threading.Event()
+    release = threading.Event()
+    deleted = threading.Event()
+    done: list[str] = []
+    start_capture_calls: list[str] = []
+
+    class FakeCaptureManager:
+        def create_monitor(self, phy: str, iface: str) -> bool:
+            return True
+
+        def set_channel(self, iface: str, channel: int, bandwidth: str) -> None:
+            entered.set()
+            assert release.wait(timeout=2.0)
+
+        def start_capture(self, iface: str):
+            start_capture_calls.append(iface)
+            return None
+
+        def delete_monitor(self, iface: str) -> None:
+            deleted.set()
+
+    run = CaptureRun(
+        FakeCaptureManager(),
+        "mon0",
+        "phy0",
+        1,
+        "HT20",
+        str(tmp_path / "capture.pcap"),
+        lambda *args, **kwargs: None,
+        lambda *args, **kwargs: None,
+        lambda iface: done.append(iface),
+    )
+    run.start()
+    try:
+        assert entered.wait(timeout=1.0)
+        run.cancel()
+    finally:
+        release.set()
+        run.join(timeout=2.0)
+
+    assert not run.is_alive()
+    assert start_capture_calls == []
+    assert deleted.is_set()
+    assert done == ["mon0"]
+
+
+@pytest.mark.parametrize("channel_result", [False, RuntimeError("channel failed")])
+def test_capture_run_channel_failure_cleans_and_notifies_once(tmp_path, channel_result):
+    from bpi_vif_manager.webapp.ops import CaptureRun
+
+    deleted: list[str] = []
+    done: list[str] = []
+    start_capture_calls: list[str] = []
+
+    class FakeCaptureManager:
+        def create_monitor(self, phy: str, iface: str) -> bool:
+            return True
+
+        def set_channel(self, iface: str, channel: int, bandwidth: str) -> bool:
+            if isinstance(channel_result, Exception):
+                raise channel_result
+            return channel_result
+
+        def start_capture(self, iface: str):
+            start_capture_calls.append(iface)
+            return None
+
+        def delete_monitor(self, iface: str) -> None:
+            deleted.append(iface)
+
+    run = CaptureRun(
+        FakeCaptureManager(),
+        "mon1",
+        "phy1",
+        36,
+        "HT80",
+        str(tmp_path / "capture.pcap"),
+        lambda *args, **kwargs: None,
+        lambda *args, **kwargs: None,
+        lambda iface: done.append(iface),
+    )
+
+    run.run()
+
+    assert start_capture_calls == []
+    assert deleted == ["mon1"]
+    assert done == ["mon1"]

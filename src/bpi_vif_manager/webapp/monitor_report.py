@@ -917,10 +917,17 @@ def _render_markdown_report(
     rollup_groups: Mapping,
     raw_cutoff: float,
     raw_start: float,
+    raw_boundary_fallback: bool,
 ) -> str:
     type_name = {"all": "全部", "wired": "有线", "wireless": "无线"}[request.client_type]
     scope_names = ", ".join(
         request.device_names.get(device_id, device_id) for device_id in request.device_ids
+    )
+    boundary_minute = math.floor(raw_cutoff / 60.0) * 60.0
+    fallback_note = (
+        f"；保留边界分钟 {_iso(boundary_minute)} 缺少对应历史汇总，已回退读取原始采样"
+        if raw_boundary_fallback
+        else ""
     )
     markdown = [
         "# 监控报告",
@@ -936,7 +943,7 @@ def _render_markdown_report(
             f"未归属 {unassigned_count}）"
         ),
         f"- 挂载数: {len(client_rows) + len(historical_mounts)}",
-        f"- 原始采样自 {_iso(raw_start)} 起",
+        f"- 原始采样自 {_iso(raw_start)} 起{fallback_note}",
         "- 图表版报告：同目录 HTML 文件。",
         "",
         "## 关键指标",
@@ -1193,7 +1200,7 @@ def _render_markdown_report(
     summary_headers = ["项目", "数值"]
     summary_rows = [
         ["保留分界", _iso(raw_cutoff)],
-        ["原始采样自", f"{_iso(raw_start)} 起"],
+        ["原始采样自", f"{_iso(raw_start)} 起{fallback_note}"],
         ["历史原始样本观察时段", _groups_time_span(legacy_groups)],
         ["未归属原始样本观察时段", _groups_time_span(unassigned_groups)],
         ["历史客户端分钟", str(rollup_count)],
@@ -1266,6 +1273,10 @@ def _build_report(
 
     raw_cutoff = request.accepted_at - RAW_RETENTION_S
     raw_start = raw_cutoff if raw_cutoff % 60 == 0 else (math.floor(raw_cutoff / 60) + 1) * 60.0
+    boundary_minute = math.floor(raw_cutoff / 60.0) * 60.0
+    raw_boundary_partial = raw_cutoff % 60 != 0
+    boundary_rollup_keys: set[tuple[str, str, int]] = set()
+    raw_boundary_fallback = False
     history_end = min(window_end, raw_start)
     rollup_start = math.ceil(window_start / 60.0) * 60.0
     raw_count = 0
@@ -1305,6 +1316,8 @@ def _build_report(
                 )
                 group = rollup_groups.setdefault(key, RollupGroup(*key))
                 group.add_minute(row)
+                if float(row["ts"]) == boundary_minute:
+                    boundary_rollup_keys.add((key[0], key[1], key[2]))
             if cancelled():
                 raise JobCancelledError()
 
@@ -1317,12 +1330,12 @@ def _build_report(
             'AND COALESCE(samples.report_observed_at, samples."ts") >= ? '
             'AND COALESCE(samples.report_observed_at, samples."ts") < ? '
             f'AND samples."ts" <= ?{client_sql} '
-            'ORDER BY device_id, client_type, "index", '
-            'COALESCE(samples.report_observed_at, samples."ts"), samples."ts", samples.rowid'
+            'ORDER BY COALESCE(samples.report_observed_at, samples."ts"), '
+            'samples."ts", samples.rowid'
         )
         cursor = conn.execute(
             raw_sql,
-            (*ids, raw_start, window_start, window_end, request.accepted_at, *client_params),
+            (*ids, raw_cutoff, window_start, window_end, request.accepted_at, *client_params),
         )
         while True:
             batch = cursor.fetchmany(EXPORT_CHUNK_SIZE)
@@ -1330,6 +1343,20 @@ def _build_report(
                 break
             for raw_row in batch:
                 row = dict(raw_row)
+                sample_minute = math.floor(float(row["ts"]) / 60.0) * 60.0
+                raw_key = (
+                    str(row["device_id"]),
+                    str(row["client_type"]),
+                    int(row["index"]),
+                )
+                if (
+                    raw_boundary_partial
+                    and sample_minute == boundary_minute
+                    and raw_key in boundary_rollup_keys
+                ):
+                    continue
+                if raw_boundary_partial and sample_minute == boundary_minute:
+                    raw_boundary_fallback = True
                 observed_at = _float_or_none(row.get("report_observed_at"))
                 is_legacy = observed_at is None
                 observed_at = float(row["ts"]) if is_legacy else observed_at
@@ -1540,6 +1567,7 @@ def _build_report(
         rollup_groups=rollup_groups,
         raw_cutoff=raw_cutoff,
         raw_start=raw_start,
+        raw_boundary_fallback=raw_boundary_fallback,
     )
     type_name = {"all": "全部", "wired": "有线", "wireless": "无线"}[request.client_type]
     html = render_html_report(

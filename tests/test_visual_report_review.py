@@ -21,6 +21,7 @@ from bpi_vif_manager.webapp.report_charts import (
     ChartEvent,
     TrendPoint,
     TrendSeries,
+    _segments,
     build_trend_report,
     render_line_chart_svg,
 )
@@ -221,6 +222,155 @@ def test_normal_adjacent_buckets_remain_connected():
     assert series.gap_limit_s == 10.0
     svg = render_line_chart_svg("连接成功率", [series])
     assert svg.count("<path") == 1
+
+
+def test_aggregate_gap_uses_samples_from_all_selected_mounts():
+    mac1 = "02:00:00:00:00:01"
+    mac2 = "02:00:00:00:00:02"
+
+    def mounts():
+        return [
+            {
+                "mount_id": "m1",
+                "device_id": "A",
+                "device_name": "设备A",
+                "client_type": "wireless",
+                "index": 0,
+                "mac": mac1,
+                "started_at": 0.0,
+                "ended_at": 180.0,
+            },
+            {
+                "mount_id": "m2",
+                "device_id": "A",
+                "device_name": "设备A",
+                "client_type": "wireless",
+                "index": 1,
+                "mac": mac2,
+                "started_at": 0.0,
+                "ended_at": 180.0,
+            },
+        ]
+
+    observed_times = [float(value) for value in range(50, 130, 5)]
+    mount_rows = []
+    for observed_at in observed_times:
+        if observed_at in (50.0, 55.0, 60.0, 115.0, 120.0, 125.0):
+            mount_rows.append(_row("m1", observed_at, index=0, mac=mac1))
+        mount_rows.append(_row("m2", observed_at, index=1, mac=mac2))
+    data = build_trend_report(
+        mount_rows,
+        mounts(),
+        window_start=0.0,
+        window_end=180.0,
+        expected_interval_s=5.0,
+    )
+
+    def success(selection):
+        return next(
+            series for series in selection.charts.success_rate if series.key == "dut_success"
+        )
+
+    dut = next(selection for selection in data.dut_selections if selection.key == "A")
+    aggregate = data.dut_selections[0]
+    assert [
+        len(segment) for segment in _segments(success(dut).points, success(dut).gap_limit_s)
+    ] == [3]
+    assert [
+        len(segment)
+        for segment in _segments(success(aggregate).points, success(aggregate).gap_limit_s)
+    ] == [3]
+    mount1 = next(selection for selection in data.client_selections if selection.mount_id == "m1")
+    assert [
+        len(segment) for segment in _segments(success(mount1).points, success(mount1).gap_limit_s)
+    ] == [1, 1, 1]
+
+    rtt_only_gap_rows = []
+    for observed_at in observed_times:
+        for mount_id, index, mac in (("m1", 0, mac1), ("m2", 1, mac2)):
+            row = _row(mount_id, observed_at, index=index, mac=mac)
+            if 65.0 <= observed_at <= 110.0:
+                row["ping_dut_rtt"] = None
+            rtt_only_gap_rows.append(row)
+    data = build_trend_report(
+        rtt_only_gap_rows,
+        mounts(),
+        window_start=0.0,
+        window_end=180.0,
+        expected_interval_s=5.0,
+    )
+
+    def series(selection, key):
+        return next(
+            item
+            for item in (*selection.charts.success_rate, *selection.charts.probe)
+            if item.key == key
+        )
+
+    selections = [
+        next(item for item in data.client_selections if item.mount_id == "m1"),
+        next(item for item in data.dut_selections if item.key == "A"),
+        data.dut_selections[0],
+    ]
+    for selection in selections:
+        success_series = series(selection, "dut_success")
+        rtt_series = series(selection, "dut_rtt")
+        assert [
+            len(segment) for segment in _segments(success_series.points, success_series.gap_limit_s)
+        ] == [3]
+        assert [
+            len(segment) for segment in _segments(rtt_series.points, rtt_series.gap_limit_s)
+        ] == [1, 1, 1]
+
+
+def test_report_streams_raw_samples_in_global_observation_order(tmp_path, monkeypatch):
+    from bpi_vif_manager.webapp import monitor_report
+
+    store = MonitorStore(tmp_path / "monitor.sqlite")
+    try:
+        mount1 = _mount(store, started=0.0, ended=100.0)
+        mac2 = "02:00:00:00:00:02"
+        mount2 = store.observe_mounts(
+            "A",
+            "wireless",
+            [ClientIdentity(1, mac2, radio="radio0", ssid="lab")],
+            observed_at=0.0,
+            source="created",
+            complete=False,
+        )[1]
+        store.insert(
+            [
+                _row(mount1, 20.0, ts=21.0, index=0, mac=MAC),
+                _row(mount2, 20.0, ts=22.0, index=1, mac=mac2),
+                _row(mount2, 20.0, ts=20.0, index=1, mac=mac2),
+                _row(mount1, 30.0, ts=25.0, index=0, mac=MAC),
+            ]
+        )
+        observed = []
+        original = monitor_report.TrendAccumulator
+
+        class RecordingAccumulator(original):
+            def add_sample(self, mount_id, row, observed_at):
+                observed.append((mount_id, observed_at, row["ts"], row["report_rowid"]))
+                super().add_sample(mount_id, row, observed_at)
+
+        monkeypatch.setattr(monitor_report, "TrendAccumulator", RecordingAccumulator)
+        with store.report_snapshot() as conn:
+            monitor_report._build_report(
+                conn,
+                _request(start=0.0, end=100.0, accepted_at=2000.0),
+                lambda: False,
+                markdown_filename="report.md",
+            )
+
+        assert observed == [
+            (mount2, 20.0, 20.0, 3),
+            (mount1, 20.0, 21.0, 1),
+            (mount2, 20.0, 22.0, 2),
+            (mount1, 30.0, 25.0, 4),
+        ]
+    finally:
+        store.close()
 
 
 def test_long_observed_gap_breaks_even_when_bucket_starts_are_adjacent():

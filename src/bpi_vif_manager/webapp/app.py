@@ -714,9 +714,8 @@ def create_app(fleet: FleetManager) -> FastAPI:
     def _cleanup_and_stop() -> None:
         # Device cleanup can block on network I/O and must never hang the
         # request or the graceful-shutdown sequence (callers run this in a
-        # background thread). Mark stopping first: a double-click probing
-        # /api/ping during cleanup must not reuse this dying instance.
-        app.state.shutdown_guard.begin_stopping()
+        # background thread). Shutdown ownership was claimed before this thread
+        # started, so only this owner may run cleanup and stop the server.
         sampler = fleet.sampler
         if sampler is not None:
             try:
@@ -730,11 +729,16 @@ def create_app(fleet: FleetManager) -> FastAPI:
             if hook is not None:
                 hook()
 
-    app.state.shutdown_guard = ShutdownGuard(_cleanup_and_stop)
+    def _begin_shutdown() -> None:
+        if not app.state.shutdown_guard.begin_stopping():
+            return
+        threading.Thread(target=_cleanup_and_stop, daemon=True).start()
+
+    app.state.shutdown_guard = ShutdownGuard(_begin_shutdown)
 
     @app.post("/api/shutdown")
     def shutdown() -> JSONResponse:
-        threading.Thread(target=_cleanup_and_stop, daemon=True).start()
+        _begin_shutdown()
         return ok({"stopping": True})
 
     @app.get("/api/ping")

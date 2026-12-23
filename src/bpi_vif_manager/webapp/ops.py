@@ -537,51 +537,83 @@ class CaptureRun(threading.Thread):
             self.capture_mgr.stop_capture(self._proc)
 
     def run(self) -> None:
-        # 1. Create monitor interface
-        if not self.capture_mgr.create_monitor(self.phy, self.iface):
-            self._log("ERROR", "cap_create_monitor_failed", iface=self.iface)
-            self._on_done(self.iface)
-            return
-
-        # 2. Set channel (may briefly restart AP on this radio)
-        self.capture_mgr.set_channel(self.iface, self.channel, self.bandwidth)
-        self._log(
-            "INFO",
-            "cap_started_msg",
-            iface=self.iface,
-            channel=self.channel,
-            bandwidth=self.bandwidth,
-        )
-        self._on_stats(self.iface, "capturing", 0, 0)
-
-        # 3. Start capture
-        self._proc = self.capture_mgr.start_capture(self.iface)
-        if self._proc is None or self._proc.stdout is None:
-            self._log("ERROR", "cap_tcpdump_failed")
-            self.capture_mgr.delete_monitor(self.iface)
-            self._on_done(self.iface)
-            return
-
-        # 4. Stream to local file
+        monitor_created = False
+        report_stopped = False
         packets = 0
         total_bytes = 0
         try:
-            with open(self.local_path, "wb") as f:
-                while not self._cancelled.is_set():
-                    chunk = self._proc.stdout.read(4096)
-                    if not chunk:
-                        break
-                    f.write(chunk)
-                    total_bytes += len(chunk)
-                    # Rough packet estimate (avg ~200 bytes per 802.11 frame)
-                    packets = max(packets, total_bytes // 200)
-                    self._on_stats(self.iface, "capturing", packets, total_bytes)
-        except OSError as e:
-            self._log("ERROR", "cap_file_error", error=e)
+            if self._cancelled.is_set():
+                return
+            if not self.capture_mgr.create_monitor(self.phy, self.iface):
+                self._log("ERROR", "cap_create_monitor_failed", iface=self.iface)
+                return
+            monitor_created = True
+            if self._cancelled.is_set():
+                return
+            try:
+                channel_ok = self.capture_mgr.set_channel(
+                    self.iface, self.channel, self.bandwidth
+                )
+            except Exception as error:  # noqa: BLE001 - convert startup failures to cleanup
+                self._log("ERROR", "cap_set_channel_failed", iface=self.iface, error=error)
+                return
+            if not channel_ok:
+                self._log(
+                    "ERROR",
+                    "cap_set_channel_failed",
+                    iface=self.iface,
+                    error="channel setup failed",
+                )
+                return
+            if self._cancelled.is_set():
+                return
+            self._log(
+                "INFO",
+                "cap_started_msg",
+                iface=self.iface,
+                channel=self.channel,
+                bandwidth=self.bandwidth,
+            )
+            self._on_stats(self.iface, "capturing", 0, 0)
 
-        # 5. Cleanup
-        self.capture_mgr.stop_capture(self._proc)
-        self.capture_mgr.delete_monitor(self.iface)
-        self._log("INFO", "cap_stopped_msg", iface=self.iface, packets=packets)
-        self._on_stats(self.iface, "stopped", packets, total_bytes)
-        self._on_done(self.iface)
+            self._proc = self.capture_mgr.start_capture(self.iface)
+            if self._proc is None or self._proc.stdout is None:
+                self._log("ERROR", "cap_tcpdump_failed")
+                return
+            report_stopped = True
+            try:
+                with open(self.local_path, "wb") as f:
+                    while not self._cancelled.is_set():
+                        chunk = self._proc.stdout.read(4096)
+                        if not chunk:
+                            break
+                        f.write(chunk)
+                        total_bytes += len(chunk)
+                        # Rough packet estimate (avg ~200 bytes per 802.11 frame)
+                        packets = max(packets, total_bytes // 200)
+                        self._on_stats(self.iface, "capturing", packets, total_bytes)
+            except OSError as error:
+                self._log("ERROR", "cap_file_error", error=error)
+        except Exception as error:  # noqa: BLE001 - a dead run must notify its owner
+            self._log("ERROR", "cap_run_failed", iface=self.iface, error=error)
+        finally:
+            if self._proc is not None:
+                try:
+                    self.capture_mgr.stop_capture(self._proc)
+                except Exception:  # noqa: BLE001 - continue remote interface cleanup
+                    pass
+            if monitor_created:
+                try:
+                    self.capture_mgr.delete_monitor(self.iface)
+                except Exception:  # noqa: BLE001 - still notify the session owner
+                    pass
+            if report_stopped:
+                try:
+                    self._log("INFO", "cap_stopped_msg", iface=self.iface, packets=packets)
+                    self._on_stats(self.iface, "stopped", packets, total_bytes)
+                except Exception:  # noqa: BLE001 - still notify the session owner
+                    pass
+            try:
+                self._on_done(self.iface)
+            except Exception:  # noqa: BLE001 - the run is already being finalized
+                pass

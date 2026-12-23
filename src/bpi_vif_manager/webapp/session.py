@@ -12,7 +12,8 @@ import math
 import re
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Literal
 from uuid import uuid4
@@ -75,6 +76,16 @@ def capture_filename(device_id: str, band: str, ts: str) -> str:
     capturing in the same second never collide and every file is traceable.
     """
     return f"capture_{device_id[:6]}_{band}_{ts}.pcap"
+
+
+class _CaptureStartReservation:
+    """Cancellation token identifying one per-device capture startup."""
+
+    def __init__(self) -> None:
+        self.cancelled = threading.Event()
+        self.finished = threading.Event()
+        self.draining = False
+        self.pending_runs: set[Any] = set()
 
 
 class _VifPoller(threading.Thread):
@@ -167,7 +178,11 @@ class DeviceSession:
         self.manager: WirelessManager | None = None
         self._last_wireless_manager: WirelessManager | None = None
         self._vif_create_lock = threading.Lock()
+        self._wired_mutation_lock = threading.Lock()
         self.wired_manager: WiredManager | None = None
+        self._last_wired_manager: WiredManager | None = None
+        self._pending_wired_manager: WiredManager | None = None
+        self._wired_connection_generation: int | None = None
         self.host = ""
         self.username = ""
         self._password = ""
@@ -180,6 +195,7 @@ class DeviceSession:
         self.wired_op_in_progress = False
         self._lan_ip_active = False
         self._lan_ip_job: Job | None = None
+        self._lan_ip_owner: object | None = None
         self._pending_lan_ip = ""
         self._has_fan = False
 
@@ -189,6 +205,7 @@ class DeviceSession:
         self._wired_poller: _WiredPoller | None = None
 
         self.captures: dict[str, ops.CaptureRun] = {}
+        self._capture_start_reservation: _CaptureStartReservation | None = None
         self.simulations: dict[str, SimulationSession] = {}
         self._vif_statuses: list[dict] = []
         self._wired_statuses: list[dict] = []
@@ -201,10 +218,15 @@ class DeviceSession:
         self._policy_binding_snapshot: dict[int, tuple[str, str]] | None = None
         self._policy_route_lock = threading.Lock()
         self._shutdown_done = False
+        self._removal_in_progress = False
+        self._removal_done = False
         self._ever_connected = False
         # Bumped by every disconnect(): an in-flight connect/_on_connected that
         # captured an older value must not attach a late zombie session.
         self._disconnect_generation = 0
+        # Every replacement attach and disconnect invalidates prior wired
+        # ownership, including LAN-IP reconnects that do not call disconnect().
+        self._connection_generation = 0
 
     # ------------------------------------------------------------------
     # Helpers
@@ -227,6 +249,21 @@ class DeviceSession:
     def ever_connected(self) -> bool:
         """True once a login succeeded (used by fleet removal decisions)."""
         return self._ever_connected
+
+    def _operation_closed_error_locked(self) -> SessionError | None:
+        if self._shutdown_done:
+            return SessionError(self.tr("server_stopping"))
+        if self._removal_done:
+            return SessionError(self.tr("device_removed", id=self.device_id))
+        if self._removal_in_progress:
+            return SessionError(self.tr("device_removal_in_progress", id=self.device_id))
+        return None
+
+    def _raise_if_operations_closed(self) -> None:
+        with self._lock:
+            error = self._operation_closed_error_locked()
+        if error is not None:
+            raise error
 
     def _stop_simulation(
         self, client_type: str, *, simulation: SimulationSession | None = None
@@ -482,6 +519,39 @@ class DeviceSession:
                 if before != self._report_mounts:
                     self._report_generation += 1
 
+    def _owned_wired_manager_locked(
+        self, *, allow_last_wired: bool, allow_retired_cleanup: bool = False
+    ) -> WiredManager | None:
+        """Return owned wired state without confusing retired and current connections."""
+        if (
+            self.wired_manager is not None
+            and self._wired_connection_generation == self._connection_generation
+        ):
+            return self.wired_manager
+        if allow_retired_cleanup:
+            return (
+                self._pending_wired_manager
+                or self.wired_manager
+                or (self._last_wired_manager if allow_last_wired else None)
+            )
+        if allow_last_wired and self.manager is None:
+            return self._last_wired_manager
+        return None
+
+    def _owned_report_manager_locked(
+        self,
+        client_type: str,
+        *,
+        allow_last_wireless: bool,
+        allow_last_wired: bool,
+    ) -> Any:
+        if client_type == "wireless":
+            current = self.manager
+            if current is None and allow_last_wireless:
+                current = self._last_wireless_manager
+            return current
+        return self._owned_wired_manager_locked(allow_last_wired=allow_last_wired)
+
     def _observe_configured_mounts(
         self,
         client_type: str,
@@ -491,6 +561,7 @@ class DeviceSession:
         source: str,
         complete: bool,
         allow_last_wireless: bool = False,
+        allow_last_wired: bool = False,
         absent_indices: set[int] | None = None,
         candidate_indices: list[int] | None = None,
         inventory_snapshot: tuple[list, list, bool] | None = None,
@@ -498,10 +569,13 @@ class DeviceSession:
         """Read and reconcile one owned remote inventory without holding the session lock."""
         with self._lock:
             store = self._report_store
-            connection_generation = self._disconnect_generation
-            current = self.manager if client_type == "wireless" else self.wired_manager
-            if client_type == "wireless" and current is None and allow_last_wireless:
-                current = self._last_wireless_manager
+            disconnect_generation = self._disconnect_generation
+            owner_connection_generation = self._connection_generation
+            current = self._owned_report_manager_locked(
+                client_type,
+                allow_last_wireless=allow_last_wireless,
+                allow_last_wired=allow_last_wired,
+            )
             if store is None or manager is None or manager is not current:
                 return {}
             if observed_at is None:
@@ -523,11 +597,16 @@ class DeviceSession:
         )
         inventory_complete = bool(snapshot_complete) and bool(complete)
         with self._lock:
-            current = self.manager if client_type == "wireless" else self.wired_manager
+            current = self._owned_report_manager_locked(
+                client_type,
+                allow_last_wireless=allow_last_wireless,
+                allow_last_wired=allow_last_wired,
+            )
             if (
                 self._report_store is not store
                 or manager is not current
-                or connection_generation != self._disconnect_generation
+                or disconnect_generation != self._disconnect_generation
+                or owner_connection_generation != self._connection_generation
             ):
                 return {}
         try:
@@ -556,13 +635,16 @@ class DeviceSession:
             # The store rejects stale observations. Do not invalidate newer bindings.
             return {}
         with self._lock:
-            current = self.manager if client_type == "wireless" else self.wired_manager
-            if client_type == "wireless" and current is None and allow_last_wireless:
-                current = self._last_wireless_manager
+            current = self._owned_report_manager_locked(
+                client_type,
+                allow_last_wireless=allow_last_wireless,
+                allow_last_wired=allow_last_wired,
+            )
             if (
                 self._report_store is not store
                 or manager is not current
-                or connection_generation != self._disconnect_generation
+                or disconnect_generation != self._disconnect_generation
+                or owner_connection_generation != self._connection_generation
             ):
                 return {}
             before = self._report_mounts.copy()
@@ -962,17 +1044,21 @@ class DeviceSession:
 
         attached = False
         attach_generation = self._disconnect_generation
+        attach_connection_generation = self._connection_generation
 
         def stale() -> bool:
             with self._lock:
                 return (
                     self._shutdown_done
+                    or self._removal_in_progress
+                    or self._removal_done
                     or (generation is not None and self._disconnect_generation != generation)
                     or (
                         attached
                         and (
                             self.manager is not manager
                             or self._disconnect_generation != attach_generation
+                            or self._connection_generation != attach_connection_generation
                         )
                     )
                 )
@@ -995,12 +1081,25 @@ class DeviceSession:
             attach_generation = self._disconnect_generation
             if stale():
                 return
+            retired_wired = self._pending_wired_manager
+            if (
+                self.wired_manager is not None
+                and self._wired_connection_generation == self._connection_generation
+            ):
+                retired_wired = self.wired_manager
+            if retired_wired is None:
+                retired_wired = self._last_wired_manager
+            self._pending_wired_manager = retired_wired
+            self.wired_manager = None
+            self._wired_connection_generation = None
+            self._connection_generation += 1
             self.manager = manager
             self._last_wireless_manager = manager
             self._report_generation += 1
             self._report_mounts.clear()
             self._rebind_cached_report_mounts_locked()
             attached = True
+            attach_connection_generation = self._connection_generation
             self._policy_binding_snapshot = None
             self._ever_connected = True
             self.radios = radios
@@ -1074,6 +1173,9 @@ class DeviceSession:
                 if stale():
                     return
                 self.wired_manager = wired_manager
+                self._last_wired_manager = wired_manager
+                self._pending_wired_manager = None
+                self._wired_connection_generation = self._connection_generation
                 self.publish_wired_statuses(wired_statuses)
                 self._start_wired_polling()
         else:
@@ -1081,6 +1183,9 @@ class DeviceSession:
                 if stale():
                     return
                 self.wired_manager = wired_manager
+                self._last_wired_manager = wired_manager
+                self._pending_wired_manager = None
+                self._wired_connection_generation = self._connection_generation
                 self.publish_wired_statuses([])
         self._observe_configured_mounts(
             "wired",
@@ -1135,6 +1240,17 @@ class DeviceSession:
         # A replacement attach must wait until these events are ordered, but
         # must not wait behind (or be cleared by) the old workers' teardown.
         with self._lock:
+            retired_wired = self._pending_wired_manager
+            if (
+                self.wired_manager is not None
+                and self._wired_connection_generation == self._connection_generation
+            ):
+                retired_wired = self.wired_manager
+            if retired_wired is None:
+                retired_wired = self._last_wired_manager
+            self._pending_wired_manager = retired_wired
+            self._connection_generation += 1
+            self._wired_connection_generation = None
             self._disconnect_generation += 1
             self._report_generation += 1
             self._report_mounts.clear()
@@ -1237,6 +1353,7 @@ class DeviceSession:
         count: int,
         compat_frequency: int | None = None,
     ) -> dict:
+        self._raise_if_operations_closed()
         if self._lan_ip_change_in_progress():
             raise SessionError(self.tr("lan_ip_busy"))
         manager = self.manager
@@ -1252,7 +1369,12 @@ class DeviceSession:
             if not manager.supports_runtime_sta_profile():
                 raise SessionError(self.tr("vif_compat_unsupported"))
         with self._lock:
-            if self._shutdown_done or manager is not self.manager:
+            if (
+                self._shutdown_done
+                or self._removal_in_progress
+                or self._removal_done
+                or manager is not self.manager
+            ):
                 raise JobCancelledError()
             if self.vif_op_in_progress:
                 self.log("WARN", "vif_op_in_progress")
@@ -1373,6 +1495,7 @@ class DeviceSession:
         )
 
     def _job_delete_vifs(self, _job: Job, indices: list[int]) -> dict:
+        self._raise_if_operations_closed()
         if self._lan_ip_change_in_progress():
             raise SessionError(self.tr("lan_ip_busy"))
         manager = self.manager
@@ -1573,6 +1696,46 @@ class DeviceSession:
     # Virtual wired clients (ports _on_create_wired & friends)
     # ------------------------------------------------------------------
 
+    @contextmanager
+    def _wired_mutation(self) -> Iterator[WiredManager]:
+        """Claim one wired operation without waiting behind another operation."""
+        if not self._wired_mutation_lock.acquire(blocking=False):
+            self.log("WARN", "wired_op_in_progress")
+            raise SessionError(self.tr("wired_op_in_progress"))
+        claimed = False
+        try:
+            with self._lock:
+                closed_error = self._operation_closed_error_locked()
+                if closed_error is not None:
+                    raise closed_error
+                if self._lan_ip_active:
+                    self.log("WARN", "lan_change_busy_op")
+                    raise SessionError(self.tr("lan_change_busy_op"))
+                if not self.manager or not self.wired_manager:
+                    raise SessionError(self.tr("not_connected"))
+                wired_manager = self.wired_manager
+                self.wired_op_in_progress = True
+                claimed = True
+            yield wired_manager
+        finally:
+            if claimed:
+                with self._lock:
+                    self.wired_op_in_progress = False
+                try:
+                    self.publish_state()
+                except Exception:  # noqa: BLE001 - cleanup must release the operation gate
+                    pass
+            self._wired_mutation_lock.release()
+
+    def _wired_operation_is_current(
+        self, wired_manager: WiredManager, connection_generation: int
+    ) -> bool:
+        with self._lock:
+            return (
+                self.wired_manager is wired_manager
+                and self._disconnect_generation == connection_generation
+            )
+
     def create_wired(self, count: int, vlan_text: str) -> Job:
         return self.jobs.submit(
             "create_wired",
@@ -1597,49 +1760,54 @@ class DeviceSession:
                 self.log("WARN", "wired_vlan_invalid")
                 raise SessionError(self.tr("wired_vlan_invalid"))
             vlan_id = parsed
-        with self._lock:
-            self.wired_op_in_progress = True
-            wired_manager = self.wired_manager
-            connection_generation = self._disconnect_generation
-        if wired_manager is None:
-            raise SessionError(self.tr("not_connected"))
-        # Creating wired clients reloads wired networking: stop only the
-        # wired simulation (spec §5.6); a wireless run keeps going.
-        self._stop_simulation("wired")
-        self.publish_state()
-        created_identities: list[ClientIdentity] = []
-        batch_failed = True
-
-        def on_created(identity: ClientIdentity) -> None:
-            created_identities.append(identity)
-            self._record_created_mount("wired", wired_manager, connection_generation, identity)
-
-        try:
-            ok, total = ops.run_create_wired(
-                wired_manager, count, vlan_id, self.log, on_created=on_created
-            )
-            batch_failed = len(created_identities) != count
-            self.log("INFO", "wired_created_done", ok=ok, total=total)
-        finally:
-            self.wired_op_in_progress = False
+        with self._wired_mutation() as wired_manager:
+            with self._lock:
+                connection_generation = self._disconnect_generation
+            # Creating wired clients reloads wired networking: stop only the
+            # wired simulation (spec §5.6); a wireless run keeps going.
+            if self._wired_operation_is_current(wired_manager, connection_generation):
+                self._stop_simulation("wired")
             self.publish_state()
-            self._observe_configured_mounts(
-                "wired",
-                wired_manager,
-                source="discovered",
-                observed_at=float(self._report_clock()),
-                complete=not batch_failed,
-            )
-        # Recovery condition: restore wan suppression when the batch left no
-        # residual wcl_* clients behind.
-        try:
-            if self.wired_manager is not None and not self.wired_manager.discover_existing():
-                self.wired_manager.restore_wan_if_ours()
-        except Exception:  # noqa: BLE001
-            self.log("WARN", "wired_probe_failed")
-        self._refresh_wired_locked()
-        self._start_wired_polling()
-        return {"ok": ok, "total": total}
+            created_identities: list[ClientIdentity] = []
+            batch_failed = True
+
+            def on_created(identity: ClientIdentity) -> None:
+                created_identities.append(identity)
+                self._record_created_mount(
+                    "wired", wired_manager, connection_generation, identity
+                )
+
+            try:
+                ok, total = ops.run_create_wired(
+                    wired_manager, count, vlan_id, self.log, on_created=on_created
+                )
+                batch_failed = len(created_identities) != count
+                self.log("INFO", "wired_created_done", ok=ok, total=total)
+            finally:
+                self._observe_configured_mounts(
+                    "wired",
+                    wired_manager,
+                    source="discovered",
+                    observed_at=float(self._report_clock()),
+                    complete=not batch_failed,
+                )
+            # Recovery condition: restore wan suppression when the batch left no
+            # residual wcl_* clients behind. A replacement connection is never
+            # refreshed or repaired by this operation.
+            try:
+                if (
+                    self._wired_operation_is_current(wired_manager, connection_generation)
+                    and not wired_manager.discover_existing()
+                ):
+                    wired_manager.restore_wan_if_ours()
+            except Exception:  # noqa: BLE001
+                self.log("WARN", "wired_probe_failed")
+            if self._wired_operation_is_current(wired_manager, connection_generation):
+                self._refresh_wired_locked(
+                    owner=wired_manager, connection_generation=connection_generation
+                )
+                self._start_wired_polling()
+            return {"ok": ok, "total": total}
 
     def delete_wired(self, indices: list[int]) -> Job:
         return self.jobs.submit(
@@ -1649,25 +1817,21 @@ class DeviceSession:
         )
 
     def _job_delete_wired(self, _job: Job, indices: list[int]) -> dict:
-        if not self.manager or not self.wired_manager:
-            raise SessionError(self.tr("not_connected"))
-        if self._lan_ip_active:
-            self.log("WARN", "lan_change_busy_op")
-            raise SessionError(self.tr("lan_change_busy_op"))
+        with self._wired_mutation() as wired_manager:
+            return self._delete_wired_indices(wired_manager, indices)
+
+    def _delete_wired_indices(self, wired_manager: WiredManager, indices: list[int]) -> dict:
+        """Delete while the caller owns the wired mutation gate."""
         with self._lock:
-            self.wired_op_in_progress = True
-            wired_manager = self.wired_manager
-        if wired_manager is None:
-            raise SessionError(self.tr("not_connected"))
-        self._stop_simulation("wired")
-        self._invalidate_report_mounts("wired", indices)
+            connection_generation = self._disconnect_generation
+        if self._wired_operation_is_current(wired_manager, connection_generation):
+            self._stop_simulation("wired")
+            self._invalidate_report_mounts("wired", indices)
         self.publish_state()
         confirmed_absent: set[int] = set()
         try:
             ops.run_delete_wired(wired_manager, indices, self.log)
         finally:
-            self.wired_op_in_progress = False
-            self.publish_state()
             device_absent, inventory_snapshot = self._confirmed_absent_indices(
                 "wired", wired_manager, indices
             )
@@ -1683,11 +1847,17 @@ class DeviceSession:
                 inventory_snapshot=inventory_snapshot,
             )
         try:
-            if self.wired_manager is not None and not self.wired_manager.discover_existing():
-                self.wired_manager.restore_wan_if_ours()
+            if (
+                self._wired_operation_is_current(wired_manager, connection_generation)
+                and not wired_manager.discover_existing()
+            ):
+                wired_manager.restore_wan_if_ours()
         except Exception:  # noqa: BLE001
             self.log("WARN", "wired_probe_failed")
-        self._refresh_wired_locked()
+        if self._wired_operation_is_current(wired_manager, connection_generation):
+            self._refresh_wired_locked(
+                owner=wired_manager, connection_generation=connection_generation
+            )
         if set(indices) != confirmed_absent:
             raise SessionError(
                 self.tr("wired_delete_failed", error="device did not confirm deletion")
@@ -1700,31 +1870,45 @@ class DeviceSession:
         )
 
     def _job_delete_all_wired(self, _job: Job) -> dict:
-        if not self.manager or not self.wired_manager:
-            raise SessionError(self.tr("not_connected"))
-        if self._lan_ip_active:
-            self.log("WARN", "lan_change_busy_op")
-            raise SessionError(self.tr("lan_change_busy_op"))
-        self._stop_simulation("wired")
-        try:
-            indices = sorted(self.wired_manager.discover_existing())
-        except Exception:  # noqa: BLE001
-            self.log("WARN", "wired_probe_failed")
-            return {"deleted": []}
-        if not indices:
-            return {"deleted": []}
-        return self._job_delete_wired(None, indices)  # noqa: ARG003
+        with self._wired_mutation() as wired_manager:
+            with self._lock:
+                connection_generation = self._disconnect_generation
+            if self._wired_operation_is_current(wired_manager, connection_generation):
+                self._stop_simulation("wired")
+            try:
+                indices = sorted(wired_manager.discover_existing())
+            except Exception:  # noqa: BLE001
+                self.log("WARN", "wired_probe_failed")
+                return {"deleted": []}
+            if not indices:
+                return {"deleted": []}
+            return self._delete_wired_indices(wired_manager, indices)
 
     def refresh_wired(self) -> dict:
         if not self.wired_manager:
             raise SessionError(self.tr("not_connected"))
         return self._refresh_wired_locked()
 
-    def _refresh_wired_locked(self) -> dict:
-        assert self.wired_manager is not None
+    def _refresh_wired_locked(
+        self,
+        *,
+        owner: WiredManager | None = None,
+        connection_generation: int | None = None,
+    ) -> dict:
         with self._lock:
-            wired_manager = self.wired_manager
-            generation = self._disconnect_generation
+            wired_manager = owner if owner is not None else self.wired_manager
+            generation = (
+                self._disconnect_generation
+                if connection_generation is None
+                else connection_generation
+            )
+            if wired_manager is None:
+                return {"items": list(self._wired_statuses)}
+            if (
+                self.wired_manager is not wired_manager
+                or generation != self._disconnect_generation
+            ):
+                return {"items": [] if owner is not None else list(self._wired_statuses)}
             report_generation = self._report_generation
             observed_at = float(self._report_clock())
         try:
@@ -1926,62 +2110,111 @@ class DeviceSession:
 
     def apply_lan_ip(self, new_ip: str) -> Job:
         """Port of _on_apply_lan_ip: validates synchronously, then jobs."""
-        if not self.manager:
-            raise SessionError(self.tr("not_connected"))
-        if (
-            self.captures
-            or self.vif_op_in_progress
-            or self.wired_op_in_progress
-            or any(sim.running for sim in self.simulations.values())
-        ):
+
+        def busy() -> None:
             self.log("WARN", "lan_ip_busy")
             raise SessionError(self.tr("lan_ip_busy"))
+
+        def lan_busy() -> None:
+            self.log("WARN", "lan_change_busy_op")
+            raise SessionError(self.tr("lan_change_busy_op"))
+
+        with self._lock:
+            closed_error = self._operation_closed_error_locked()
+            if closed_error is not None:
+                raise closed_error
+            if self._lan_ip_active or self._lan_ip_owner is not None:
+                lan_busy()
+            manager = self.manager
+            if not manager:
+                raise SessionError(self.tr("not_connected"))
+            if (
+                self.captures
+                or self._capture_start_reservation is not None
+                or self.vif_op_in_progress
+                or self.wired_op_in_progress
+                or any(sim.running for sim in self.simulations.values())
+            ):
+                busy()
         try:
-            statuses = self.manager.get_interface_statuses()
+            statuses = manager.get_interface_statuses()
             current = statuses.get("lan", {}).get("ip", "")
             validated = validate_lan_ip(new_ip, current)
         except ValueError as e:
             self.log("WARN", str(e))
             raise SessionError(str(e)) from e
 
-        self._pending_lan_ip = validated
-        self._stop_polling()
-        self._stop_wired_polling()
-        self._lan_ip_active = True
-        self.publish_state()
-        job = self.jobs.submit(
-            "lan_ip", lambda j: self._job_lan_ip(j, validated), device_id=self.device_id
-        )
-        self._lan_ip_job = job
+        with self._lock:
+            closed_error = self._operation_closed_error_locked()
+            if closed_error is not None:
+                raise closed_error
+            if self._lan_ip_active or self._lan_ip_owner is not None:
+                lan_busy()
+            if self.manager is not manager:
+                raise SessionError(self.tr("not_connected"))
+            if (
+                self.captures
+                or self._capture_start_reservation is not None
+                or self.vif_op_in_progress
+                or self.wired_op_in_progress
+                or any(sim.running for sim in self.simulations.values())
+            ):
+                busy()
+            lan_owner = object()
+            self._pending_lan_ip = validated
+            self._lan_ip_active = True
+            self._lan_ip_owner = lan_owner
+        try:
+            self._stop_polling()
+            self._stop_wired_polling()
+            self.publish_state()
+            job = self.jobs.submit(
+                "lan_ip",
+                lambda j: self._job_lan_ip(j, validated, lan_owner),
+                device_id=self.device_id,
+            )
+        except Exception:
+            with self._lock:
+                if self._lan_ip_owner is lan_owner:
+                    self._lan_ip_active = False
+                    self._lan_ip_owner = None
+                    self._lan_ip_job = None
+            raise
+        with self._lock:
+            if self._lan_ip_owner is lan_owner:
+                self._lan_ip_job = job
         return job
 
-    def _job_lan_ip(self, job: Job, new_ip: str) -> dict:
+    def _job_lan_ip(self, job: Job, new_ip: str, owner: object | None = None) -> dict:
         manager = self.manager
         assert manager is not None
         try:
-            wm, radios = ops.run_lan_ip_change(
-                manager,
-                self.host,
-                self.username,
-                self._password,
-                new_ip,
-                self.log,
-                cancelled=lambda: job.cancelled,
-            )
-        except ops.LanIpStageError as e:
-            self._lan_ip_active = False
-            self._lan_ip_job = None
-            self.disconnect()
-            if e.stage == "write":
-                self.log("ERROR", "lan_ip_write_error", error=e.detail)
-            else:
-                self.log("ERROR", "lan_ip_reconnect_error", ip=new_ip, error=e.detail)
-            raise SessionError(str(e.detail)) from e
-        self._lan_ip_active = False
-        self._lan_ip_job = None
-        self.log("INFO", "lan_ip_success", ip=new_ip)
-        self._on_connected(wm, radios, new_ip, self.username, self._password)
-        return {"ip": new_ip}
+            try:
+                wm, radios = ops.run_lan_ip_change(
+                    manager,
+                    self.host,
+                    self.username,
+                    self._password,
+                    new_ip,
+                    self.log,
+                    cancelled=lambda: job.cancelled,
+                )
+            except ops.LanIpStageError as e:
+                self.disconnect()
+                if e.stage == "write":
+                    self.log("ERROR", "lan_ip_write_error", error=e.detail)
+                else:
+                    self.log("ERROR", "lan_ip_reconnect_error", ip=new_ip, error=e.detail)
+                raise SessionError(str(e.detail)) from e
+            self.log("INFO", "lan_ip_success", ip=new_ip)
+            self._on_connected(wm, radios, new_ip, self.username, self._password)
+            return {"ip": new_ip}
+        finally:
+            with self._lock:
+                if owner is None or self._lan_ip_owner is owner:
+                    self._lan_ip_active = False
+                    self._lan_ip_owner = None
+                    self._lan_ip_job = None
 
     def install_packages(self, apk_paths: list[Path]) -> Job:
         return self.jobs.submit(
@@ -1991,6 +2224,7 @@ class DeviceSession:
         )
 
     def _job_install_packages(self, _job: Job, apk_paths: list[Path]) -> dict:
+        self._raise_if_operations_closed()
         if not self.manager:
             raise SessionError(self.tr("not_connected"))
         if self._lan_ip_active:
@@ -2014,7 +2248,9 @@ class DeviceSession:
         out = []
         # Capture threads pop from ``self.captures`` in _on_capture_done; a
         # snapshot avoids "dictionary changed size during iteration".
-        for iface, run in list(self.captures.items()):
+        with self._lock:
+            captures = list(self.captures.items())
+        for iface, run in captures:
             out.append(
                 {
                     "iface": iface,
@@ -2028,38 +2264,125 @@ class DeviceSession:
         return out
 
     def capture_start(self, save_dir: str, bands: dict) -> dict:
-        if self._lan_ip_active:
-            self.log("WARN", "lan_ip_busy")
-            raise SessionError(self.tr("lan_ip_busy"))
-        if self.captures:
-            self.log("WARN", "capture_in_progress")
-            raise SessionError(self.tr("capture_in_progress"))
-        host, username = self.host, self.username
-        if not self.manager:
-            raise SessionError(self.tr("not_connected"))
-        save_path = localfs.resolve_save_dir(save_dir)
-        save_path.mkdir(parents=True, exist_ok=True)
-        capture_mgr = CaptureManager(host, username)
-        ts = time.strftime("%y_%m_%d_%H_%M_%S")
+        with self._lock:
+            closed_error = self._operation_closed_error_locked()
+            if closed_error is not None:
+                raise closed_error
+            if self._lan_ip_active:
+                self.log("WARN", "lan_ip_busy")
+                raise SessionError(self.tr("lan_ip_busy"))
+            if self.captures or self._capture_start_reservation is not None:
+                self.log("WARN", "capture_in_progress")
+                raise SessionError(self.tr("capture_in_progress"))
+            if not self.manager:
+                raise SessionError(self.tr("not_connected"))
+            reservation = _CaptureStartReservation()
+            self._capture_start_reservation = reservation
+            host, username = self.host, self.username
+
+        started_runs: list[ops.CaptureRun] = []
         ifaces: list[str] = []
-        if bands.get("2g"):
-            cfg = bands["2g"]
-            iface = "mon0"
-            path = str(save_path / capture_filename(self.device_id, "2g", ts))
-            self._spawn_capture(capture_mgr, iface, "phy0", cfg, path)
-            ifaces.append(iface)
-        if bands.get("5g"):
-            cfg = bands["5g"]
-            iface = "mon1"
-            path = str(save_path / capture_filename(self.device_id, "5g", ts))
-            self._spawn_capture(capture_mgr, iface, "phy1", cfg, path)
-            ifaces.append(iface)
-        self.publish_state()
-        return {"ifaces": ifaces, "save_dir": str(save_path)}
+        try:
+            save_path = localfs.resolve_save_dir(save_dir)
+            save_path.mkdir(parents=True, exist_ok=True)
+            capture_mgr = CaptureManager(host, username)
+            ts = time.strftime("%y_%m_%d_%H_%M_%S")
+            for band, iface, phy in (("2g", "mon0", "phy0"), ("5g", "mon1", "phy1")):
+                if not bands.get(band):
+                    continue
+                with self._lock:
+                    if reservation.cancelled.is_set() or self._shutdown_done:
+                        raise SessionError(self.tr("server_stopping"))
+                cfg = bands[band]
+                path = str(save_path / capture_filename(self.device_id, band, ts))
+                run = self._spawn_capture(capture_mgr, iface, phy, cfg, path)
+                if run is not None:
+                    started_runs.append(run)
+                ifaces.append(iface)
+            with self._lock:
+                if reservation.cancelled.is_set() or self._shutdown_done:
+                    raise SessionError(self.tr("server_stopping"))
+                self.publish_state()
+            return {"ifaces": ifaces, "save_dir": str(save_path)}
+        except Exception:
+            # Remove only runs owned by this startup before canceling any thread.
+            with self._lock:
+                owned_runs = set(started_runs)
+                reservation.draining = True
+                reservation.pending_runs.update(started_runs)
+                for iface, run in list(self.captures.items()):
+                    if run in owned_runs:
+                        self.captures.pop(iface, None)
+            for run in started_runs:
+                try:
+                    run.cancel()
+                except Exception:  # noqa: BLE001 - preserve the original startup failure
+                    pass
+            alive_runs = self._wait_for_capture_runs(started_runs)
+            with self._lock:
+                for run in started_runs:
+                    if run not in alive_runs:
+                        reservation.pending_runs.discard(run)
+                if (
+                    self._capture_start_reservation is reservation
+                    and not reservation.pending_runs
+                ):
+                    self._capture_start_reservation = None
+                    reservation.finished.set()
+            try:
+                with self._lock:
+                    self.publish_state()
+            except Exception:  # noqa: BLE001 - preserve the original startup failure
+                pass
+            raise
+        finally:
+            with self._lock:
+                if (
+                    self._capture_start_reservation is reservation
+                    and (not reservation.draining or not reservation.pending_runs)
+                ):
+                    self._capture_start_reservation = None
+                    reservation.finished.set()
+
+    def _wait_for_capture_runs(self, runs: list[Any], timeout: float = 2.0) -> list[Any]:
+        deadline = time.monotonic() + timeout
+        for run in runs:
+            is_alive = getattr(run, "is_alive", None)
+            if not callable(is_alive) or not is_alive():
+                continue
+            remaining = deadline - time.monotonic()
+            if remaining > 0:
+                run.join(timeout=remaining)
+        alive: list[Any] = []
+        for run in runs:
+            is_alive = getattr(run, "is_alive", None)
+            if callable(is_alive) and is_alive():
+                alive.append(run)
+        return alive
+
+    def _capture_run_finished(self, owner: Any) -> None:
+        if owner is None:
+            return
+        with self._lock:
+            reservation = self._capture_start_reservation
+            if reservation is None or not reservation.draining:
+                return
+            reservation.pending_runs.discard(owner)
+            if not reservation.pending_runs and self._capture_start_reservation is reservation:
+                self._capture_start_reservation = None
+                reservation.finished.set()
 
     def _spawn_capture(
         self, capture_mgr: CaptureManager, iface: str, phy: str, cfg: dict, path: str
-    ) -> None:
+    ) -> ops.CaptureRun:
+        run: ops.CaptureRun
+
+        def on_stats(name: str, state: str, packets: int, size_bytes: int) -> None:
+            self._on_capture_stats(name, state, packets, size_bytes, owner=run)
+
+        def on_done(name: str) -> None:
+            self._on_capture_done(name, owner=run)
+
         run = ops.CaptureRun(
             capture_mgr,
             iface,
@@ -2068,59 +2391,131 @@ class DeviceSession:
             str(cfg.get("bandwidth", "HT20")),
             path,
             self.log,
-            self._on_capture_stats,
-            self._on_capture_done,
+            on_stats,
+            on_done,
         )
         run.ui_state = "capturing"  # type: ignore[attr-defined]
         run.ui_packets = 0  # type: ignore[attr-defined]
         run.ui_bytes = 0  # type: ignore[attr-defined]
-        self.captures[iface] = run
-        run.start()
+        with self._lock:
+            reservation = self._capture_start_reservation
+            if self._shutdown_done or (reservation is not None and reservation.cancelled.is_set()):
+                raise SessionError(self.tr("server_stopping"))
+            self.captures[iface] = run
+        try:
+            run.start()
+        except Exception:
+            with self._lock:
+                if self.captures.get(iface) is run:
+                    self.captures.pop(iface, None)
+            try:
+                run.cancel()
+            except Exception:  # noqa: BLE001 - preserve the synchronous start failure
+                pass
+            raise
+        return run
 
-    def _on_capture_stats(self, iface: str, state: str, packets: int, size_bytes: int) -> None:
-        run = self.captures.get(iface)
-        if run is not None:
-            run.ui_state = state  # type: ignore[attr-defined]
-            run.ui_packets = packets  # type: ignore[attr-defined]
-            run.ui_bytes = size_bytes  # type: ignore[attr-defined]
-        event: dict[str, Any] = {
-            "type": "capture-stats",
-            "iface": iface,
-            "state": state,
-            "packets": packets,
-            "size_bytes": size_bytes,
-            "device_id": self.device_id,
-        }
-        # Carry the capture parameters too: a stats frame can beat the
-        # GET /capture/status response, and the UI should not have to guess the
-        # row's channel/bandwidth from this event. Only include them while the
-        # run is still tracked: a final frame can arrive after captures were
-        # cleared (shutdown / removal), and a 0/"" fallback would flip the row's
-        # real channel and bandwidth. Omitting the keys lets the UI keep its
-        # current values.
-        if run is not None:
-            event["channel"] = getattr(run, "channel", 0)
-            event["bandwidth"] = getattr(run, "bandwidth", "")
-        self.events.publish(event)
+    def _on_capture_stats(
+        self,
+        iface: str,
+        state: str,
+        packets: int,
+        size_bytes: int,
+        *,
+        owner: ops.CaptureRun | None = None,
+    ) -> None:
+        with self._lock:
+            run = self.captures.get(iface)
+            if owner is not None and run is not owner:
+                return
+            if run is not None:
+                run.ui_state = state  # type: ignore[attr-defined]
+                run.ui_packets = packets  # type: ignore[attr-defined]
+                run.ui_bytes = size_bytes  # type: ignore[attr-defined]
+            if run is not None:
+                event: dict[str, Any] = {
+                    "type": "capture-stats",
+                    "iface": iface,
+                    "state": state,
+                    "packets": packets,
+                    "size_bytes": size_bytes,
+                    "device_id": self.device_id,
+                }
+                # Carry the capture parameters too: a stats frame can beat the
+                # GET /capture/status response, and the UI should not have to guess the
+                # row's channel/bandwidth from this event. Only include them while the
+                # run is still tracked: a final frame can arrive after captures were
+                # cleared (shutdown / removal), and a 0/"" fallback would flip the row's
+                # real channel and bandwidth. Omitting the keys lets the UI keep its
+                # current values.
+                event["channel"] = getattr(run, "channel", 0)
+                event["bandwidth"] = getattr(run, "bandwidth", "")
+            else:
+                event = {
+                    "type": "capture-stats",
+                    "iface": iface,
+                    "state": state,
+                    "packets": packets,
+                    "size_bytes": size_bytes,
+                    "device_id": self.device_id,
+                }
+            self.events.publish(event)
 
-    def _on_capture_done(self, iface: str) -> None:
-        self.captures.pop(iface, None)
-        self.publish_state()
+    def _on_capture_done(
+        self, iface: str, *, owner: ops.CaptureRun | None = None
+    ) -> None:
+        self._capture_run_finished(owner)
+        with self._lock:
+            run = self.captures.get(iface)
+            if owner is not None and run is not owner:
+                return
+            if run is not None:
+                self.captures.pop(iface, None)
+            self.publish_state()
 
     def capture_stop(self, iface: str | None = None, stop_all: bool = False) -> dict:
         stopped: list[str] = []
-        if stop_all:
-            for name, run in list(self.captures.items()):
+        with self._lock:
+            if stop_all:
+                reservation = self._capture_start_reservation
+                if reservation is not None:
+                    reservation.cancelled.set()
+                captures = list(self.captures.items())
+            elif iface and iface in self.captures:
+                captures = [(iface, self.captures[iface])]
+            else:
+                captures = []
+        for name, run in captures:
+            cancel_ok = True
+            try:
                 run.cancel()
+            except Exception:  # noqa: BLE001 - stop the remaining runs too
+                cancel_ok = False
+            is_alive = getattr(run, "is_alive", None)
+            if callable(is_alive) and not is_alive():
+                with self._lock:
+                    if self.captures.get(name) is run:
+                        self.captures.pop(name, None)
+                self._capture_run_finished(run)
                 stopped.append(name)
-        elif iface and iface in self.captures:
-            self.captures[iface].cancel()
-            stopped.append(iface)
+            elif cancel_ok:
+                stopped.append(name)
         return {"stopped": stopped}
 
     # ------------------------------------------------------------------
     # Shutdown (ports closeEvent cleanup semantics)
     # ------------------------------------------------------------------
+
+    def _stop_and_wait_capture_start(self, *, for_removal: bool) -> None:
+        with self._lock:
+            reservation = self._capture_start_reservation
+            if reservation is not None:
+                reservation.cancelled.set()
+        if reservation is not None and not reservation.finished.wait(timeout=5.0):
+            error = SessionError(self.tr("cleanup_failed", error="capture startup did not finish"))
+            if for_removal:
+                raise error
+            self.log("WARN", "cleanup_failed", error=error)
 
     def shutdown(self) -> None:
         with self._lock:
@@ -2131,6 +2526,9 @@ class DeviceSession:
         # before cleanup. The shutdown flag stops it before the next client.
         with self._vif_create_lock:
             pass
+        with self._wired_mutation_lock:
+            pass
+        self._stop_and_wait_capture_start(for_removal=False)
         self._cleanup(for_removal=False)
 
     def cleanup_for_removal(self) -> None:
@@ -2140,7 +2538,24 @@ class DeviceSession:
         LAN-IP-in-flight handling), but reports failure as :class:`SessionError`
         instead of swallowing it, so the fleet can keep the record.
         """
-        self._cleanup(for_removal=True)
+        with self._lock:
+            if self._removal_done:
+                raise SessionError(self.tr("device_removed", id=self.device_id))
+            if self._removal_in_progress:
+                raise SessionError(self.tr("device_removal_in_progress", id=self.device_id))
+            self._removal_in_progress = True
+        try:
+            with self._vif_create_lock:
+                pass
+            with self._wired_mutation_lock:
+                pass
+            self._stop_and_wait_capture_start(for_removal=True)
+            self._cleanup(for_removal=True)
+            with self._lock:
+                self._removal_done = True
+        finally:
+            with self._lock:
+                self._removal_in_progress = False
 
     def _cleanup(self, *, for_removal: bool) -> None:
         """Shared exit/removal cleanup (ports closeEvent cleanup semantics).
@@ -2163,10 +2578,18 @@ class DeviceSession:
         # skip the required wired cleanup while the record is still deleted.
         with self._lock:
             manager = self.manager
-            wired_manager = self.wired_manager
+            wired_manager = self._owned_wired_manager_locked(
+                allow_last_wired=not for_removal,
+                allow_retired_cleanup=not for_removal,
+            )
             vif_indices = {k: list(v) for k, v in self.vif_indices.items()}
             wireless_cleanup = manager or (self._last_wireless_manager if not for_removal else None)
             cleanup_observed_at = float(self._report_clock())
+            capture_reservation = self._capture_start_reservation
+            if capture_reservation is not None:
+                capture_reservation.cancelled.set()
+            capture_runs = list(self.captures.values())
+            self.captures.clear()
         lan_change_in_flight = self._lan_ip_active
         if lan_change_in_flight and self._lan_ip_job is not None:
             self._lan_ip_job.cancel()
@@ -2176,12 +2599,17 @@ class DeviceSession:
                 time.sleep(0.1)
         self._stop_polling()
         self._stop_wired_polling()
-        for run in list(self.captures.values()):
+        for run in capture_runs:
             try:
                 run.cancel()
             except Exception:  # noqa: BLE001 - a stuck capture must not block cleanup
                 pass
-        self.captures.clear()
+        alive_capture_runs = self._wait_for_capture_runs(capture_runs)
+        if alive_capture_runs:
+            error = SessionError(self.tr("cleanup_failed", error="capture cleanup timed out"))
+            if for_removal:
+                raise error
+            self.log("WARN", "cleanup_failed", error=error)
         self._stop_all_simulations()
         if for_removal and manager is None:
             raise SessionError(self.tr("not_connected"))
@@ -2227,6 +2655,7 @@ class DeviceSession:
                         source="cleanup",
                         observed_at=cleanup_observed_at,
                         complete=True,
+                        allow_last_wired=not for_removal,
                     )
                 except Exception as e:  # noqa: BLE001 - exit swallows, removal reports
                     if for_removal:

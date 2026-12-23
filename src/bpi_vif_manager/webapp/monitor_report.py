@@ -823,6 +823,7 @@ def _render_verdict_report(
     legacy_groups: Mapping,
     unassigned_groups: Mapping,
     rollup_groups: Mapping,
+    historical_mounts: Sequence[tuple[dict[str, Any], MountStats]],
     attempts: Sequence[dict],
     attempt_count: int,
     raw_cutoff: float,
@@ -858,6 +859,12 @@ def _render_verdict_report(
         for verdict in dut_verdicts
     ]
     lines.extend(_table(["DUT", "结论", "通过", "失败", "待确认"], dut_rows))
+    inconclusive_duts = [verdict for verdict in dut_verdicts if verdict.status == "inconclusive"]
+    if inconclusive_duts:
+        lines.extend(["", "### DUT 待确认原因", ""])
+        for verdict in inconclusive_duts:
+            reason = "；".join(_format_reason(item) for item in verdict.reasons)
+            lines.append(f"- {_md(verdict.device_name)}：{_md(reason or '没有纳入判定的客户端')}")
     if not client_rows and not raw_count and not rollup_count and not attempts:
         lines.extend(["", "暂无可用监控数据。"])
     lines.extend(["", "### 失败客户端", ""])
@@ -1003,6 +1010,30 @@ def _render_verdict_report(
             )
     lines.extend(
         _table(["类别", "设备", "客户端", "样本/分钟", "观察时段", "观测IP"], history_rows)
+    )
+    lines.extend(["", "### 未纳入判定的挂载", ""])
+    historical_mount_rows = []
+    for mount, stats in historical_mounts:
+        device_name = request.device_names.get(str(mount["device_id"]), str(mount["device_id"]))
+        observation = (
+            f"{_iso(float(mount['started_at']))} 至 {_iso(_float_or_none(mount.get('ended_at')))}"
+        )
+        historical_mount_rows.append(
+            [
+                _md(mount["mount_id"]),
+                _md(device_name),
+                f"{_md(mount['client_type'])} #{mount['index']} {_md(mount['mac'])}",
+                observation,
+                _md(_source_label(mount.get("start_source"))),
+                str(stats.raw_count),
+                "不参与判定",
+            ]
+        )
+    lines.extend(
+        _table(
+            ["挂载ID", "设备", "客户端", "观察时段", "开始来源", "样本数", "说明"],
+            historical_mount_rows,
+        )
     )
     lines.extend(["", "### 未确认或异常业务证据", ""])
     business_evidence_lines = []
@@ -1234,6 +1265,12 @@ def _build_report(
         start=window_start,
         end=window_end,
     )
+    selected_mount_ids = {str(mount["mount_id"]) for mount in selected_mounts}
+    historical_mounts = [
+        (mount, mount_stats[str(mount["mount_id"])])
+        for mount in mount_rows
+        if str(mount["mount_id"]) not in selected_mount_ids
+    ]
     business_by_mount: dict[str, list[BusinessEvidence]] = {}
     for attempt in attempts:
         row = attempt["row"]
@@ -1304,6 +1341,7 @@ def _build_report(
         legacy_groups=legacy_groups,
         unassigned_groups=unassigned_groups,
         rollup_groups=rollup_groups,
+        historical_mounts=historical_mounts,
         attempts=attempts,
         attempt_count=len(attempts),
         raw_cutoff=raw_cutoff,

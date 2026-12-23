@@ -316,3 +316,78 @@ def test_open_mount_at_cutoff_is_a_note_not_automatic_inconclusive(tmp_path):
         assert "客户端结论 | 通过" in text
     finally:
         store.close()
+
+
+def test_lifetime_and_custom_reports_have_correct_scope_and_no_raw_dump(tmp_path):
+    store = MonitorStore(tmp_path / "monitor.sqlite")
+    try:
+        old = _mount(store, started=850.0, ended=881.0)
+        _samples(store, old, start=850.0, bad=True)
+        latest = _mount(store, started=1000.0, ended=1031.0)
+        _samples(store, latest, start=1000.0)
+
+        lifetime = write_monitor_report(
+            store,
+            _request(range_mode="lifetime"),
+            tmp_path / "lifetime",
+            cancelled=lambda: False,
+        )
+        lifetime_text = open(lifetime.path, encoding="utf-8").read()
+        assert lifetime.verdict == "pass"
+        assert latest in lifetime_text
+        assert old in lifetime_text and "不参与判定" in lifetime_text
+        assert "原始采样明细" not in lifetime_text and "#### 时间分段" not in lifetime_text
+
+        custom = write_monitor_report(
+            store,
+            _request(range_mode="custom"),
+            tmp_path / "custom",
+            cancelled=lambda: False,
+        )
+        custom_text = open(custom.path, encoding="utf-8").read()
+        assert custom.verdict == "fail"
+        assert custom.failed_clients == 1 and custom.passed_clients == 1
+        assert "原始采样明细" not in custom_text and "#### 时间分段" not in custom_text
+    finally:
+        store.close()
+
+
+def test_failure_and_inconclusive_clients_appear_in_correct_sections(tmp_path):
+    store = MonitorStore(tmp_path / "monitor.sqlite")
+    try:
+        failed = _mount(store, started=1000.0, ended=1031.0, index=0, mac=MAC)
+        _samples(store, failed, start=1000.0, index=0, mac=MAC, bad=True)
+        other_mac = "02:00:00:00:00:02"
+        inconclusive = _mount(store, started=1000.0, ended=1031.0, index=1, mac=other_mac)
+        _samples(store, inconclusive, start=1000.0, index=1, mac=other_mac, count=1)
+        result = write_monitor_report(
+            store,
+            _request(),
+            tmp_path / "reports",
+            cancelled=lambda: False,
+        )
+        text = open(result.path, encoding="utf-8").read()
+        failure_section = text.split("### 失败客户端", 1)[1].split("### 待确认客户端", 1)[0]
+        inconclusive_section = text.split("### 待确认客户端", 1)[1].split("## 客户端结果", 1)[0]
+        assert failed in failure_section and failed not in inconclusive_section
+        assert inconclusive in inconclusive_section and inconclusive not in failure_section
+        assert result.failed_clients == 1 and result.inconclusive_clients == 1
+    finally:
+        store.close()
+
+
+def test_dut_without_clients_explains_inconclusive_reason(tmp_path):
+    store = MonitorStore(tmp_path / "monitor.sqlite")
+    try:
+        result = write_monitor_report(
+            store,
+            _request(device_ids=("A", "B"), device_names={"A": "设备A", "B": "设备B"}),
+            tmp_path / "reports",
+            cancelled=lambda: False,
+        )
+        text = open(result.path, encoding="utf-8").read()
+        assert "### DUT 待确认原因" in text
+        assert "设备A：没有纳入判定的客户端" in text
+        assert "设备B：没有纳入判定的客户端" in text
+    finally:
+        store.close()

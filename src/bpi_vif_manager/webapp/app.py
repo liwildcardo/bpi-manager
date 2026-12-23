@@ -655,7 +655,7 @@ def create_app(fleet: FleetManager) -> FastAPI:
                     write_monitor_report(
                         store,
                         request,
-                        Path(exporter.EXPORT_DIR),
+                        exporter._export_dir(),
                         cancelled=lambda: current_job.cancelled,
                     )
                 ),

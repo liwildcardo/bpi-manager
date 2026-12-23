@@ -1467,3 +1467,23 @@ def test_monitor_report_default_includes_history_outside_current_mount(api, monk
     assert job["result"]["report_to"] == now
     text = Path(job["result"]["path"]).read_text(encoding="utf-8")
     assert "198.51.100.77" in text
+
+
+def test_monitor_report_resolves_default_export_directory(api, tmp_path, monkeypatch):
+    from bpi_vif_manager.webapp import app as app_module
+
+    runtime_data = tmp_path / "runtime-data"
+    monkeypatch.setattr(exporter, "EXPORT_DIR", None)
+    monkeypatch.setattr(exporter, "data_dir", lambda: runtime_data)
+    monkeypatch.setattr(app_module.time, "time", lambda: 2_000_000_000.0)
+    assert api.client.post("/api/fleet/scope", json={"ids": [api.device_a]}).json()["ok"]
+    body = api.client.post(
+        "/api/fleet/monitor-report",
+        json={"client_type": "all", "from": 1_999_999_980.0, "to": 2_000_000_000.0},
+    ).json()
+    assert body["ok"] is True, body
+    job = _wait_job(api.client, body["data"]["job_id"])
+    assert job["state"] == "done", job
+    report_path = Path(job["result"]["path"])
+    assert report_path.parent == runtime_data / "exports"
+    assert report_path.is_file()

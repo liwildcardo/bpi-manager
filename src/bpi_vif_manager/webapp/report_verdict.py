@@ -86,6 +86,7 @@ class ClientEvidence:
     http_valid: int
     http_required: bool
     business_attempts: tuple[BusinessEvidence, ...]
+    disconnect_samples: int = 0
 
 
 @dataclass(frozen=True)
@@ -121,23 +122,26 @@ def _coverage(evidence: ClientEvidence) -> float:
     return min(1.0, evidence.sample_count / expected)
 
 
-def _coverage_check(evidence: ClientEvidence) -> CheckResult:
+def _coverage_checks(evidence: ClientEvidence) -> list[CheckResult]:
     coverage = _coverage(evidence)
-    if evidence.sample_count < MIN_VALID_SAMPLES or coverage < MIN_COVERAGE:
-        return CheckResult(
+    return [
+        CheckResult(
+            "sample_count",
+            "inconclusive" if evidence.sample_count < MIN_VALID_SAMPLES else "pass",
+            f"样本数 {evidence.sample_count}",
+            evidence.sample_count,
+            MIN_VALID_SAMPLES,
+            "count",
+            "个",
+        ),
+        CheckResult(
             "sample_coverage",
-            "inconclusive",
-            f"样本数 {evidence.sample_count}，覆盖率 {coverage:.1%}",
+            "inconclusive" if coverage < MIN_COVERAGE else "pass",
+            f"覆盖率 {coverage:.1%}",
             coverage,
             MIN_COVERAGE,
-        )
-    return CheckResult(
-        "sample_coverage",
-        "pass",
-        f"样本数 {evidence.sample_count}，覆盖率 {coverage:.1%}",
-        coverage,
-        MIN_COVERAGE,
-    )
+        ),
+    ]
 
 
 def _association_checks(evidence: ClientEvidence) -> list[CheckResult]:
@@ -155,7 +159,7 @@ def _association_checks(evidence: ClientEvidence) -> list[CheckResult]:
         )
     )
     online_rate = evidence.online_samples / max(evidence.sample_count, 1)
-    if evidence.valid_state_samples == 0:
+    if evidence.sample_count == 0:
         checks.append(
             CheckResult(
                 "association_dhcp",
@@ -180,9 +184,9 @@ def _association_checks(evidence: ClientEvidence) -> list[CheckResult]:
     checks.append(
         CheckResult(
             "disconnects",
-            "fail" if evidence.disconnect_count else "pass",
-            f"断开次数 {evidence.disconnect_count}",
-            evidence.disconnect_count,
+            "fail" if evidence.disconnect_samples or evidence.disconnect_count else "pass",
+            f"断开样本 {evidence.disconnect_samples}，断开次数 {evidence.disconnect_count}",
+            evidence.disconnect_samples,
             0,
             "count",
             "次",
@@ -286,7 +290,8 @@ def _business_checks(attempts: tuple[BusinessEvidence, ...]) -> list[CheckResult
     explicit_failed = [
         attempt
         for attempt in attempts
-        if not attempt.late_observation
+        if attempt.confirmed
+        and not attempt.late_observation
         and not attempt.late_confirmation
         and (
             attempt.status in ("failed", "stopped")
@@ -388,7 +393,7 @@ def _business_checks(attempts: tuple[BusinessEvidence, ...]) -> list[CheckResult
 
 def evaluate_client(evidence: ClientEvidence) -> ClientVerdict:
     checks = [
-        _coverage_check(evidence),
+        *_coverage_checks(evidence),
         *_association_checks(evidence),
         *_probe_checks("dut_gateway", evidence.dut, True),
         *_probe_checks("wan", evidence.wan, evidence.wan_required),
@@ -402,6 +407,10 @@ def evaluate_client(evidence: ClientEvidence) -> ClientVerdict:
     ]
     failed = [check for check in checks if check.status == "fail"]
     inconclusive = [check for check in checks if check.status == "inconclusive"]
+    reason_checks = sorted(
+        (check for check in checks if check.status in ("fail", "inconclusive")),
+        key=lambda check: 0 if check.status == "fail" else 1,
+    )
     reasons = tuple(
         VerdictReason(
             code=check.name,
@@ -411,8 +420,7 @@ def evaluate_client(evidence: ClientEvidence) -> ClientVerdict:
             value_kind=check.value_kind,
             unit=check.unit,
         )
-        for check in checks
-        if check.status in ("fail", "inconclusive")
+        for check in reason_checks
     )
     status: Verdict = "fail" if failed else "inconclusive" if inconclusive else "pass"
     return ClientVerdict(status, tuple(checks), reasons)

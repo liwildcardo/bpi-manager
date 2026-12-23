@@ -309,3 +309,177 @@ def test_late_observation_without_rx_does_not_claim_suppressed_rx(tmp_path):
         assert "RX 截止后观测未纳入" not in text
     finally:
         store.close()
+
+
+def _state_samples(mount_id, states, start=0.0, step=5.0):
+    rows = []
+    for offset, state in enumerate(states):
+        timestamp = start + offset * step
+        rows.append(
+            {
+                "ts": timestamp,
+                "device_id": "A",
+                "device_host": "192.0.2.10",
+                "device_name": "设备A",
+                "client_type": "wireless",
+                "index": 0,
+                "iface": "phy1-sta0",
+                "mac": MAC,
+                "state": state,
+                "ip": "198.51.100.2" if state == "online" else "",
+                "ping_dut_loss": 0.0,
+                "ping_dut_rtt": 10.0,
+                "ping_wan_loss": 0.0,
+                "ping_wan_rtt": 20.0,
+                "dns_ok": True,
+                "dns_ms": 10.0,
+                "http_code": 200,
+                "http_ms": 20.0,
+                "rx_bytes": 100 + offset,
+                "tx_bytes": 100 + offset,
+                "report_mount_id": mount_id,
+                "report_observed_at": timestamp,
+            }
+        )
+    return rows
+
+
+def test_first_and_gapped_disconnect_are_explicit_failures(tmp_path):
+    first_store = MonitorStore(tmp_path / "first.sqlite")
+    try:
+        mount_id = _mount(first_store, started=0.0, ended=100.0)
+        first_store.insert(_state_samples(mount_id, ["disconnect"] + ["online"] * 19))
+        result = write_monitor_report(
+            first_store,
+            _request(start=0.0, end=100.0, accepted_at=2000.0),
+            tmp_path / "first-reports",
+            cancelled=lambda: False,
+        )
+        text = open(result.path, encoding="utf-8").read()
+        assert result.verdict == "fail"
+        assert "断开样本 1" in text
+    finally:
+        first_store.close()
+
+    gap_store = MonitorStore(tmp_path / "gap.sqlite")
+    try:
+        mount_id = _mount(gap_store, started=0.0, ended=120.0)
+        rows = _state_samples(mount_id, ["online"] * 5, start=0.0)
+        disconnect = _state_samples(mount_id, ["disconnect"], start=35.0)[0]
+        later = _state_samples(mount_id, ["online"] * 16, start=40.0)
+        gap_store.insert(rows + [disconnect] + later)
+        result = write_monitor_report(
+            gap_store,
+            _request(start=0.0, end=120.0, accepted_at=2000.0),
+            tmp_path / "gap-reports",
+            cancelled=lambda: False,
+        )
+        text = open(result.path, encoding="utf-8").read()
+        assert result.verdict == "fail"
+        assert "断开样本 1" in text
+    finally:
+        gap_store.close()
+
+
+def test_five_unknown_samples_fail_association(tmp_path):
+    store = MonitorStore(tmp_path / "monitor.sqlite")
+    try:
+        mount_id = _mount(store, started=0.0, ended=100.0)
+        store.insert(_state_samples(mount_id, ["unknown"] * 5))
+        result = write_monitor_report(
+            store,
+            _request(start=0.0, end=100.0, accepted_at=2000.0),
+            tmp_path / "reports",
+            cancelled=lambda: False,
+        )
+        text = open(result.path, encoding="utf-8").read()
+        assert result.verdict == "fail"
+        assert "有 IPv4 在线比例 0.0%" in text
+    finally:
+        store.close()
+
+
+def test_failure_reason_is_first_and_sample_count_threshold_is_explicit(tmp_path):
+    store = MonitorStore(tmp_path / "monitor.sqlite")
+    try:
+        mount_id = _mount(store, started=0.0, ended=100.0)
+        rows = _state_samples(mount_id, ["online"] * 4)
+        for row in rows:
+            row["ping_wan_loss"] = 1.0
+            row["ping_wan_rtt"] = None
+        store.insert(rows)
+        result = write_monitor_report(
+            store,
+            _request(start=0.0, end=100.0, accepted_at=2000.0),
+            tmp_path / "reports",
+            cancelled=lambda: False,
+        )
+        text = open(result.path, encoding="utf-8").read()
+        failure_line = next(
+            line
+            for line in text.splitlines()
+            if "失败客户端" not in line and "WAN 成功率 0.0%" in line
+        )
+        assert failure_line.index("WAN 成功率 0.0%") < failure_line.index("样本数 4")
+        assert "实际 4 个，要求至少 5 个" in text
+        assert "实际 100.0%，阈值 90.0%" not in text
+    finally:
+        store.close()
+
+
+def test_successful_download_evidence_includes_audit_fields(tmp_path):
+    store = MonitorStore(tmp_path / "monitor.sqlite")
+    try:
+        mount_id = _mount(store, started=50.0, ended=81.0)
+        _samples(store, mount_id, start=50.0)
+        store.write_business_attempts(
+            [
+                BusinessAttempt(
+                    attempt_id="success-attempt",
+                    run_id="run-1",
+                    device_id="A",
+                    client_type="wireless",
+                    index=0,
+                    mac=MAC,
+                    mount_id=mount_id,
+                    target_host="example.com",
+                    queued_at=60.0,
+                    started_at=60.0,
+                    finished_at=80.0,
+                    observed_at=80.0,
+                    status="success",
+                    exit_code=0,
+                    rx_bytes_delta=123,
+                )
+            ]
+        )
+        result = write_monitor_report(
+            store,
+            _request(start=0.0, end=100.0, accepted_at=2000.0),
+            tmp_path / "reports",
+            cancelled=lambda: False,
+        )
+        text = open(result.path, encoding="utf-8").read()
+        assert "success-attempt" in text
+        assert "退出码 0" in text
+        assert "接口 RX 增量: 123 B" in text
+        assert "确认于" in text
+    finally:
+        store.close()
+
+
+def test_first_screen_client_labels_include_device_name(tmp_path):
+    store = MonitorStore(tmp_path / "monitor.sqlite")
+    try:
+        mount_id = _mount(store, started=50.0, ended=81.0)
+        _samples(store, mount_id, start=50.0, bad=True)
+        result = write_monitor_report(
+            store,
+            _request(start=0.0, end=100.0, accepted_at=2000.0),
+            tmp_path / "reports",
+            cancelled=lambda: False,
+        )
+        text = open(result.path, encoding="utf-8").read()
+        assert "设备A wireless \\#0" in text
+    finally:
+        store.close()

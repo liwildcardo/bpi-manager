@@ -571,12 +571,14 @@ def build_client_evidence(
     observable_end: float,
 ) -> ClientEvidence:
     mount_id = str(mount["mount_id"])
-    label = f"{mount['client_type']} #{mount['index']} {mount['mac']}"
+    device_id = str(mount["device_id"])
+    device_name = request.device_names.get(device_id, device_id)
+    label = f"{device_name} {mount['client_type']} #{mount['index']} {mount['mac']}"
     states = stats.stats.states
     return ClientEvidence(
         mount_id=mount_id,
         label=label,
-        device_id=str(mount["device_id"]),
+        device_id=device_id,
         client_type=str(mount["client_type"]),
         index=int(mount["index"]),
         mac=str(mount["mac"]),
@@ -587,6 +589,7 @@ def build_client_evidence(
         online_samples=stats.stats.online_with_ip,
         valid_state_samples=sum(states[state] for state in ("online", "offline", "disconnect")),
         disconnect_count=stats.disconnects,
+        disconnect_samples=stats.stats.states["disconnect"],
         dut=ProbeEvidence(
             stats.stats.dut.success,
             stats.stats.dut.valid,
@@ -740,14 +743,25 @@ def _format_reason(reason) -> str:
     threshold = reason.threshold
     if actual is None or threshold is None:
         return reason.message
+    labels = {
+        "association_dhcp": "关联/DHCP ",
+        "disconnects": "断开 ",
+        "dut_gateway": "DUT ",
+        "dut_gateway_loss": "DUT ",
+        "wan": "WAN ",
+        "wan_loss": "WAN ",
+        "dns": "DNS ",
+        "http": "HTTP ",
+    }
+    message = labels.get(reason.code, "") + reason.message
     if reason.value_kind == "ratio":
         actual_text = f"{float(actual):.1%}"
         threshold_text = f"{float(threshold):.1%}"
-        return f"{reason.message}；实际 {actual_text}，阈值 {threshold_text}"
+        return f"{message}；实际 {actual_text}，阈值 {threshold_text}"
     actual_text = f"{_number(actual)} {reason.unit}"
     threshold_text = f"{_number(threshold)} {reason.unit}"
     requirement = "要求" if float(threshold) == 0 else "要求至少"
-    return f"{reason.message}；实际 {actual_text}，{requirement} {threshold_text}"
+    return f"{message}；实际 {actual_text}，{requirement} {threshold_text}"
 
 
 def _check_summary(verdict: ClientVerdict, *names: str) -> str:
@@ -804,7 +818,7 @@ def _client_failure_line(row: ClientReportRow) -> str:
     label = _md(row.evidence.label)
     mount_id = _md(row.evidence.mount_id)
     reason = _md(_client_reason_text(row.verdict))
-    return f"- {label}（挂载 {mount_id}）：{reason}"
+    return f"- {label}（挂载 {mount_id}）：首要原因：{reason}"
 
 
 def _scope_names(request: ReportRequest, ids: Sequence[str]) -> str:
@@ -1128,20 +1142,11 @@ def _render_verdict_report(
             historical_mount_rows,
         )
     )
-    lines.extend(["", "### 未确认或异常业务证据", ""])
+    lines.extend(["", "### 业务证据（含未确认与异常）", ""])
     business_evidence_lines = []
     for attempt in attempts:
         row = attempt["row"]
         rx_value = attempt.get("rx_value")
-        problematic = (
-            not attempt["confirmed"]
-            or attempt["clipped"]
-            or row["status"] != "success"
-            or rx_value is None
-            or rx_value <= 0
-        )
-        if not problematic:
-            continue
         status = attempt["status"]
         finished_at = _float_or_none(row.get("finished_at"))
         if attempt["late_observation"]:
@@ -1162,9 +1167,11 @@ def _render_verdict_report(
         coverage = "部分覆盖" if attempt["clipped"] else "完整窗口"
         client_label = f"{_md(row['client_type'])} #{row['index']} {_md(row['mac'])}"
         rx_text = _bytes(rx_value) if rx_value is not None else "—"
+        exit_code = _int_or_none(row.get("exit_code")) if attempt["confirmed"] else None
+        exit_text = str(exit_code) if exit_code is not None else "未确认"
         business_evidence_lines.append(
             f"- {_md(row['attempt_id'])}：{client_label}；{_md(status)}；"
-            f"{coverage}；接口 RX 增量: {rx_text}"
+            f"{coverage}；退出码 {exit_text}；接口 RX 增量: {rx_text}"
         )
     lines.extend(business_evidence_lines or ["- 无"])
     lines.extend(["", "### 客户端观测证据", ""])

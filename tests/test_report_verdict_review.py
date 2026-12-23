@@ -175,7 +175,7 @@ def test_zero_valid_state_observations_are_inconclusive_not_failed():
         )
     )
     assert empty.status == "inconclusive"
-    assert all_unknown.status == "inconclusive"
+    assert all_unknown.status == "fail"
 
 
 def test_late_failed_download_and_late_confirmation_are_inconclusive():
@@ -244,6 +244,54 @@ def test_business_summary_counts_only_complete_successes():
     verdict = evaluate_client(_evidence(business_attempts=(late_failed,)))
     business_check = next(check for check in verdict.checks if check.name == "business_downloads")
     assert business_check.message == "没有已确认成功尝试"
+
+
+def test_running_download_with_zero_rx_is_inconclusive_not_failed():
+    running = _business(
+        status="running",
+        exit_code=None,
+        rx_bytes_delta=0,
+        confirmed=False,
+    )
+    verdict = evaluate_client(_evidence(business_attempts=(running,)))
+    assert verdict.status == "inconclusive"
+    assert "business_downloads" not in {reason.code for reason in verdict.reasons}
+
+
+def test_failure_reasons_are_ordered_before_inconclusive_reasons():
+    verdict = evaluate_client(
+        _evidence(
+            sample_count=4,
+            online_samples=4,
+            valid_state_samples=4,
+            wan=ProbeEvidence(0, 4, 1.0),
+        )
+    )
+    statuses = [
+        next(check.status for check in verdict.checks if check.name == reason.code)
+        for reason in verdict.reasons
+    ]
+    assert statuses[0] == "fail"
+    assert "inconclusive" in statuses and statuses.index("fail") < statuses.index("inconclusive")
+
+
+def test_sample_count_has_explicit_count_threshold():
+    verdict = evaluate_client(
+        _evidence(
+            sample_count=4,
+            online_samples=4,
+            valid_state_samples=4,
+            dut=ProbeEvidence(4, 4, 0.0),
+            wan=ProbeEvidence(4, 4, 0.0),
+            dns_success=4,
+            dns_valid=4,
+            http_reachable=4,
+            http_valid=4,
+        )
+    )
+    reason = next(item for item in verdict.reasons if item.code == "sample_count")
+    assert reason.actual == 4 and reason.threshold == 5
+    assert reason.value_kind == "count" and reason.unit == "个"
 
     clipped_success = _business(attempt_id="clipped-success", clipped=True)
     verdict = evaluate_client(_evidence(business_attempts=(clipped_success,)))

@@ -991,16 +991,16 @@ export const translations: Translations = {
   },
   logs_range_custom: { en: 'Custom time range', zh: '自定义时间段' },
   logs_lifetime_hint: {
-    en: 'Judges only the latest created mount per client; older mounts remain historical evidence within the last 30 days.',
-    zh: '每个客户端只判定最新一次 created 挂载，旧挂载作为最近 30 天内的历史证据。',
+    en: 'Aggregates all exact-attribution mounts; every created and discovered mount can be selected, including older generations.',
+    zh: '聚合全部有精确归属的挂载；每个 created 和 discovered 挂载均可选择，包括旧代次。',
   },
   logs_custom_hint: {
-    en: 'Judges every created mount started in your local range, clipped to available history and acceptance time.',
-    zh: '判定所选本地范围内创建的每个挂载，并裁切至可用历史和接受时刻。',
+    en: 'Shows every exact-attribution mount in your local range, including discovered mounts and older generations.',
+    zh: '展示所选本地范围内所有有精确归属的挂载，包括 discovered 挂载和旧代次。',
   },
   logs_lifetime_detail: {
-    en: 'Historical, discovered and unassigned evidence is shown but never affects the DUT verdict.',
-    zh: '历史、发现和未归属证据会展示，但不影响 DUT 结论。',
+    en: 'Historical and unassigned evidence is shown separately; charts use exact-attribution samples.',
+    zh: '历史和未归属证据单独展示；图表使用有精确归属的样本。',
   },
   logs_presets_label: { en: 'Quick time ranges', zh: '快捷时间范围' },
   logs_preset_30m: { en: 'Last 30 min', zh: '最近 30 分钟' },
@@ -1024,8 +1024,8 @@ export const translations: Translations = {
   logs_from_label: { en: 'From', zh: '开始时间' },
   logs_to_label: { en: 'To', zh: '结束时间' },
   logs_range_hint: {
-    en: 'The range is left-closed and right-open and is clipped to the last 30 days and acceptance time. Verdict scope follows the selected mode.',
-    zh: '时间范围为左闭右开，并裁切至最近 30 天与接受时刻；判定范围遵循所选模式。',
+    en: 'The range is left-closed and right-open and is clipped to the last 30 days and acceptance time. Data scope follows the selected mode.',
+    zh: '时间范围为左闭右开，并裁切至最近 30 天与接受时刻；数据范围遵循所选模式。',
   },
   logs_range_invalid: {
     en: 'Enter a valid start and end time.',
@@ -1044,10 +1044,10 @@ export const translations: Translations = {
     zh: '事件流水包含全部客户端类型；该筛选仅对采样明细生效。',
   },
   logs_action_hint: {
-    en: 'Generates one UTF-8 Markdown report on this PC for the accepted scope.',
-    zh: '为接受请求时的作用域生成一份 UTF-8 Markdown 报告，文件写入本机。',
+    en: 'Generates a white-theme HTML chart report and a UTF-8 Markdown evidence file on this PC.',
+    zh: '生成白色主题 HTML 图表报告和 UTF-8 Markdown 证据文件，写入本机。',
   },
-  logs_export_btn: { en: 'Generate Markdown Report', zh: '生成 Markdown 报告' },
+  logs_export_btn: { en: 'Generate Report', zh: '生成报告' },
   logs_exporting: { en: 'Generating report…', zh: '正在生成报告…' },
   logs_job_queued: { en: 'Report job queued…', zh: '报告任务已排队…' },
   logs_export_wait: {
@@ -1109,8 +1109,8 @@ export const translations: Translations = {
     zh: '事件流水不生成客户端汇总。',
   },
   logs_result_saved_hint: {
-    en: 'The UTF-8 Markdown file is written on this PC; the path above is absolute.',
-    zh: 'UTF-8 Markdown 文件保存在本机，以上路径为绝对路径。',
+    en: 'The HTML and Markdown files are written on this PC; both paths above are absolute.',
+    zh: 'HTML 与 Markdown 文件保存在本机，以上路径为绝对路径。',
   },
   logs_copy: { en: 'Copy', zh: '复制' },
   logs_copied: { en: 'Copied', zh: '已复制' },

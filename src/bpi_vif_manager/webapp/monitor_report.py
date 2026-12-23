@@ -1606,7 +1606,19 @@ def _build_report(
         raw_cutoff=raw_cutoff,
         raw_start=raw_start,
     )
-    readouts = _aggregate_readouts(client_report_rows)
+    readout_rows = list(client_report_rows)
+    for mount, stats in historical_mounts:
+        mount_id = str(mount["mount_id"])
+        evidence = build_client_evidence(
+            mount,
+            stats,
+            business_by_mount.get(mount_id, ()),
+            request,
+            stats.observable_start,
+            stats.observable_end,
+        )
+        readout_rows.append(ClientReportRow(mount, stats, evidence, evaluate_client(evidence)))
+    readouts = _aggregate_readouts(readout_rows)
     scope_names = ", ".join(
         request.device_names.get(device_id, device_id) for device_id in request.device_ids
     )

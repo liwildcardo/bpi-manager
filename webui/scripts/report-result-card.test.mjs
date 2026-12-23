@@ -47,7 +47,8 @@ const result = {
 const html = renderToStaticMarkup(
   React.createElement(ReportResultCard, {
     result,
-    modeLabel: '挂载期间',
+    modeLabel: '自定义时间段',
+    rangeKind: 'custom',
     clientLabel: '全部',
     devices: 2,
     rangeText: '100-200',
@@ -57,6 +58,7 @@ const html = renderToStaticMarkup(
   })
 );
 assert.match(html, /report\.html/);
+assert.match(html, /data-logs-result-kind="custom"/);
 assert.match(html, /evidence\.md/);
 assert.match(html, /logs_open_html/);
 assert.match(html, /logs_result_dut_success/);

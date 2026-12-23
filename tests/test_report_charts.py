@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from bpi_vif_manager.webapp.report_charts import (
+    ChartEvent,
     TrendPoint,
     TrendSeries,
     build_trend_report,
@@ -178,3 +179,39 @@ def test_disconnect_event_is_rendered_on_svg_without_verdict_words():
     assert "关联断开" in svg
     for word in ("失败", "通过", "待确认", "PASS", "FAIL"):
         assert word not in svg
+
+
+def test_single_data_bucket_is_centered_and_event_labels_are_staggered():
+    series = [
+        TrendSeries(
+            "dut_success",
+            "DUT 网关成功率",
+            "%",
+            "#a45f00",
+            (TrendPoint(0.0, None), TrendPoint(100.0, 100.0)),
+        )
+    ]
+    events = [
+        ChartEvent(100.0, "disconnect", "关联断开"),
+        ChartEvent(100.0, "disconnect", "关联断开"),
+    ]
+    svg = render_line_chart_svg("连接成功率", series, events=events)
+    assert "<circle" in svg
+    assert svg.count("关联断开") == 2
+    assert svg.count('y="66.0"') == 1 and svg.count('y="80.0"') == 1
+    assert 'text-anchor="end"' in svg
+
+
+def test_long_range_x_axis_includes_dates():
+    series = [
+        TrendSeries(
+            "dut_success",
+            "DUT 网关成功率",
+            "%",
+            "#a45f00",
+            (TrendPoint(0.0, 100.0), TrendPoint(172800.0, 99.0)),
+        )
+    ]
+    svg = render_line_chart_svg("连接成功率", series)
+    assert "01-02" in svg
+    assert "01-01" in svg

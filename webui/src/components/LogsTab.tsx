@@ -350,6 +350,7 @@ export default function LogsTab({ onNavigate }: LogsTabProps): JSX.Element {
               <ReportResultCard
                 result={outcome.result}
                 modeLabel={rangeModeLabel(outcome.payload.from === undefined ? 'lifetime' : 'custom')}
+                rangeKind={outcome.payload.from === undefined ? 'lifetime' : 'custom'}
                 clientLabel={clientLabel(outcome.payload.client_type)}
                 devices={outcome.devices}
                 rangeText={`${formatDateTime(outcome.result.report_from)} – ${formatDateTime(

@@ -71,6 +71,8 @@ def _samples(store, mount_id, *, mac=MAC):
                 "http_ms": 20.0,
                 "rx_bps": 1_250_000.0,
                 "tx_bps": 625_000.0,
+                "rx_bytes": 100 + offset * 1250,
+                "tx_bytes": 100 + offset * 625,
             }
             for offset in range(4)
         ]
@@ -171,3 +173,126 @@ def test_result_path_remains_markdown_and_html_path_is_added(tmp_path):
     result, _markdown, _html = _report(tmp_path)
     assert result.path.endswith(".md")
     assert result.html_path.endswith(".html")
+
+
+def test_created_discovered_and_old_generations_are_selectable(tmp_path):
+    store = MonitorStore(tmp_path / "monitor.sqlite")
+    try:
+        old = _mount(store, started=10.0, ended=41.0)
+        _samples(store, old)
+        new_mac = "02:00:00:00:00:02"
+        new = store.observe_mounts(
+            "A",
+            "wireless",
+            [ClientIdentity(0, new_mac, radio="radio0", ssid="lab")],
+            observed_at=50.0,
+            source="discovered",
+            complete=False,
+        )[0]
+        conn = sqlite3.connect(store.path)
+        try:
+            conn.execute(
+                (
+                    "UPDATE client_mounts SET ended_at = 81.0, "
+                    "end_source = 'deleted' WHERE mount_id = ?"
+                ),
+                (new,),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        _samples(store, new, mac=new_mac)
+        result = write_monitor_report(
+            store,
+            _request(start=0.0, end=100.0, accepted_at=2000.0),
+            tmp_path / "reports",
+            cancelled=lambda: False,
+        )
+        html = open(result.html_path, encoding="utf-8").read()
+        assert old in html and new in html
+        assert '<select id="client-select">' in html
+    finally:
+        store.close()
+
+
+def test_events_and_chart_values_are_consistent_with_samples(tmp_path):
+    store = MonitorStore(tmp_path / "monitor.sqlite")
+    try:
+        mount_id = _mount(store, started=10.0, ended=81.0)
+        _samples(store, mount_id)
+        disconnect = {
+            "ts": 45.0,
+            "report_observed_at": 45.0,
+            "report_mount_id": mount_id,
+            "device_id": "A",
+            "device_name": "设备A",
+            "client_type": "wireless",
+            "index": 0,
+            "iface": "phy1-sta0",
+            "mac": MAC,
+            "state": "disconnect",
+            "ip": "",
+            "ping_dut_loss": 0.0,
+            "ping_dut_rtt": 10.0,
+            "ping_wan_loss": 0.0,
+            "ping_wan_rtt": 20.0,
+            "dns_ok": True,
+            "dns_ms": 5.0,
+            "http_code": 200,
+            "http_ms": 20.0,
+            "rx_bps": 1_250_000.0,
+            "tx_bps": 625_000.0,
+            "rx_bytes": 5200,
+            "tx_bytes": 2700,
+        }
+        store.insert([disconnect])
+        result = write_monitor_report(
+            store,
+            _request(start=0.0, end=100.0, accepted_at=2000.0),
+            tmp_path / "reports",
+            cancelled=lambda: False,
+        )
+        html = open(result.html_path, encoding="utf-8").read()
+        assert "关联断开" in html
+        assert "100%" in html and "10 ms" in html and "20 ms" in html
+        assert "10 Mbps" in html and "5 Mbps" in html
+    finally:
+        store.close()
+
+
+def test_discovered_mounts_contribute_to_key_readings(tmp_path):
+    store = MonitorStore(tmp_path / "monitor.sqlite")
+    try:
+        discovered = store.observe_mounts(
+            "A",
+            "wireless",
+            [ClientIdentity(0, MAC, radio="radio0", ssid="lab")],
+            observed_at=10.0,
+            source="discovered",
+            complete=False,
+        )[0]
+        conn = sqlite3.connect(store.path)
+        try:
+            conn.execute(
+                (
+                    "UPDATE client_mounts SET ended_at = 81.0, "
+                    "end_source = 'deleted' WHERE mount_id = ?"
+                ),
+                (discovered,),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        _samples(store, discovered)
+        result = write_monitor_report(
+            store,
+            _request(start=0.0, end=100.0, accepted_at=2000.0),
+            tmp_path / "reports",
+            cancelled=lambda: False,
+        )
+        readouts = {item["label"]: item["value"] for item in result.readouts}
+        assert readouts["DUT 网关成功率"] == "100%"
+        assert readouts["WAN 平均 RTT"] == "20 ms"
+        assert readouts["接收平均速率"] == "10 Mbps"
+    finally:
+        store.close()

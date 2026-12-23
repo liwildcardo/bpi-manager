@@ -4,6 +4,7 @@ import { useI18n } from '../i18n';
 export function ReportResultCard({
   result,
   modeLabel,
+  rangeKind,
   clientLabel,
   devices,
   rangeText,
@@ -13,6 +14,7 @@ export function ReportResultCard({
 }: {
   result: MonitorReportResult;
   modeLabel: string;
+  rangeKind: 'lifetime' | 'custom';
   clientLabel: string;
   devices: number;
   rangeText: string;
@@ -36,7 +38,7 @@ export function ReportResultCard({
     { key: 'raw', label: t('logs_result_raw'), value: String(result.raw_samples) },
   ];
   return (
-    <div className="logs__result" data-logs-result="1" data-logs-result-kind={modeLabel === 'custom' ? 'custom' : 'lifetime'}>
+    <div className="logs__result" data-logs-result="1" data-logs-result-kind={rangeKind}>
       <div className="logs__result-about" data-logs-result-meta="1">
         {modeLabel} · {clientLabel} · {devices} 台设备 · {rangeText}
       </div>

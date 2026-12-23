@@ -6,12 +6,15 @@ import ts from 'typescript';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const translations = readFileSync(join(here, '..', 'src', 'i18n', 'translations.ts'), 'utf8');
-assert.match(translations, /每个客户端只判定最新一次 created 挂载/);
-assert.match(translations, /判定所选本地范围内创建的每个挂载/);
+assert.match(translations, /聚合全部有精确归属的挂载/);
+assert.match(translations, /展示所选本地范围内所有有精确归属的挂载/);
 assert.doesNotMatch(translations, /使用最近 30 天与各挂载区间的交集/);
-assert.match(translations, /Judges only the latest created mount per client/);
-assert.match(translations, /Judges every created mount started in your local range/);
+assert.match(translations, /Aggregates all exact-attribution mounts/);
+assert.match(translations, /Shows every exact-attribution mount in your local range/);
 assert.doesNotMatch(translations, /Uses the last 30 days intersected with each mount/);
+assert.match(translations, /生成白色主题 HTML 图表报告和 UTF-8 Markdown 证据文件/);
+assert.match(translations, /Generate Report/);
+assert.doesNotMatch(translations, /生成 Markdown 报告/);
 const source = readFileSync(join(here, '..', 'src', 'monitor-report.ts'), 'utf8');
 const { outputText } = ts.transpileModule(source, {
   compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },

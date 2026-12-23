@@ -493,9 +493,13 @@ def render_line_chart_svg(
     right = 835.0
     top = 52.0
     bottom = 190.0
-    x_values = [point.x for item in series for point in item.points]
+    x_values = [point.x for item in series for point in item.points if point.y is not None]
     x_values.extend(event.at for event in events)
+    if not x_values:
+        x_values = [point.x for item in series for point in item.points]
     x_min, x_max = _domain(x_values, None, None)
+    if x_values and len(set(x_values)) == 1:
+        x_min, x_max = x_min - 0.5, x_max + 0.5
     left_values = [
         point.y
         for item in series
@@ -568,19 +572,22 @@ def render_line_chart_svg(
                 parts.append(
                     f'<path d="{path}" fill="none" stroke="{escape(item.color, quote=True)}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"{dash}/>'  # noqa: E501
                 )
-    for event in events:
+    for index, event in enumerate(events):
         x = x_of(event.at)
         timestamp = datetime.fromtimestamp(event.at, timezone.utc).strftime("%H:%M:%S")
+        label_y = top + 14 + index * 14
+        anchor = "end" if x > (left + right) / 2 else "start"
+        label_x = x - 4 if anchor == "end" else x + 4
         parts.append(
             f'<line x1="{x:.1f}" y1="{top:.1f}" x2="{x:.1f}" y2="{bottom:.1f}" stroke="#c43d3d" stroke-dasharray="4 3"/>'  # noqa: E501
         )
         parts.append(
-            f'<text x="{x + 4:.1f}" y="{top + 14:.1f}" font-size="10" fill="#c43d3d">{escape(timestamp)} {escape(event.text)}</text>'  # noqa: E501
+            f'<text x="{label_x:.1f}" y="{label_y:.1f}" text-anchor="{anchor}" font-size="10" fill="#c43d3d">{escape(timestamp)} {escape(event.text)}</text>'  # noqa: E501
         )
     for tick in range(4):
         x_value = x_min + tick / 3 * (x_max - x_min)
         x = x_of(x_value)
-        timestamp = datetime.fromtimestamp(x_value, timezone.utc).strftime("%H:%M:%S")
+        timestamp = datetime.fromtimestamp(x_value, timezone.utc).strftime("%m-%d %H:%M")
         parts.append(
             f'<text x="{x:.1f}" y="{bottom + 22:.1f}" text-anchor="middle" font-size="10" fill="#5e7479">{timestamp}</text>'  # noqa: E501
         )

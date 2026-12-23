@@ -331,11 +331,25 @@ def _business_checks(attempts: tuple[BusinessEvidence, ...]) -> list[CheckResult
             )
         )
     else:
+        complete_successes = [
+            attempt
+            for attempt in attempts
+            if attempt.confirmed
+            and not attempt.clipped
+            and not attempt.late_observation
+            and not attempt.late_confirmation
+            and attempt.status == "success"
+            and attempt.exit_code == 0
+            and attempt.rx_bytes_delta is not None
+            and attempt.rx_bytes_delta > 0
+        ]
         checks.append(
             CheckResult(
                 "business_downloads",
                 "pass",
-                f"成功 {len(attempts)} 次",
+                f"已确认成功 {len(complete_successes)} 次"
+                if complete_successes
+                else "没有已确认成功尝试",
             )
         )
     for name, values, message in (

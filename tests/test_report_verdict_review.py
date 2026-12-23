@@ -217,3 +217,35 @@ def test_dut_reason_preserves_count_type_and_unit():
     dut = evaluate_dut("dut-1", "DUT-1", [DutClientResult("client-1", client)])
     reason = next(item for item in dut.reasons if item.code == "dut_gateway_samples")
     assert reason.value_kind == "count" and reason.unit == "个"
+
+
+def test_business_summary_counts_only_complete_successes():
+    success = _business(attempt_id="success-attempt")
+    running = _business(
+        attempt_id="running-attempt",
+        status="running",
+        exit_code=None,
+        rx_bytes_delta=None,
+        confirmed=False,
+    )
+    verdict = evaluate_client(_evidence(business_attempts=(success, running)))
+    business_check = next(check for check in verdict.checks if check.name == "business_downloads")
+    assert business_check.message == "已确认成功 1 次"
+
+    late_failed = _business(
+        attempt_id="late-failed",
+        status="failed",
+        exit_code=1,
+        rx_bytes_delta=0,
+        confirmed=False,
+        clipped=True,
+        late_observation=True,
+    )
+    verdict = evaluate_client(_evidence(business_attempts=(late_failed,)))
+    business_check = next(check for check in verdict.checks if check.name == "business_downloads")
+    assert business_check.message == "没有已确认成功尝试"
+
+    clipped_success = _business(attempt_id="clipped-success", clipped=True)
+    verdict = evaluate_client(_evidence(business_attempts=(clipped_success,)))
+    business_check = next(check for check in verdict.checks if check.name == "business_downloads")
+    assert business_check.message == "没有已确认成功尝试"

@@ -183,10 +183,21 @@ def _association_checks(evidence: ClientEvidence) -> list[CheckResult]:
         )
     checks.append(
         CheckResult(
-            "disconnects",
-            "fail" if evidence.disconnect_samples or evidence.disconnect_count else "pass",
-            f"断开样本 {evidence.disconnect_samples}，断开次数 {evidence.disconnect_count}",
+            "disconnect_samples",
+            "fail" if evidence.disconnect_samples else "pass",
+            f"断开样本 {evidence.disconnect_samples}",
             evidence.disconnect_samples,
+            0,
+            "count",
+            "个",
+        )
+    )
+    checks.append(
+        CheckResult(
+            "disconnects",
+            "fail" if evidence.disconnect_count else "pass",
+            f"断开次数 {evidence.disconnect_count}",
+            evidence.disconnect_count,
             0,
             "count",
             "次",

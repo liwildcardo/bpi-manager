@@ -293,6 +293,15 @@ def test_sample_count_has_explicit_count_threshold():
     assert reason.actual == 4 and reason.threshold == 5
     assert reason.value_kind == "count" and reason.unit == "个"
 
+
+def test_disconnect_samples_and_transitions_have_separate_units():
+    verdict = evaluate_client(_evidence(disconnect_samples=3, disconnect_count=1))
+    reasons = {reason.code: reason for reason in verdict.reasons}
+    assert reasons["disconnect_samples"].actual == 3
+    assert reasons["disconnect_samples"].unit == "个"
+    assert reasons["disconnects"].actual == 1
+    assert reasons["disconnects"].unit == "次"
+
     clipped_success = _business(attempt_id="clipped-success", clipped=True)
     verdict = evaluate_client(_evidence(business_attempts=(clipped_success,)))
     business_check = next(check for check in verdict.checks if check.name == "business_downloads")

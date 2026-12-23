@@ -483,3 +483,22 @@ def test_first_screen_client_labels_include_device_name(tmp_path):
         assert "设备A wireless \\#0" in text
     finally:
         store.close()
+
+
+def test_consecutive_disconnect_samples_use_sample_unit(tmp_path):
+    store = MonitorStore(tmp_path / "monitor.sqlite")
+    try:
+        mount_id = _mount(store, started=0.0, ended=100.0)
+        store.insert(_state_samples(mount_id, ["online"] + ["disconnect"] * 3 + ["online"] * 16))
+        result = write_monitor_report(
+            store,
+            _request(start=0.0, end=100.0, accepted_at=2000.0),
+            tmp_path / "reports",
+            cancelled=lambda: False,
+        )
+        text = open(result.path, encoding="utf-8").read()
+        assert "断开样本 3" in text and "断开次数 1" in text
+        assert "实际 3 个，要求 0 个" in text
+        assert "实际 3 次，要求 0 次" not in text
+    finally:
+        store.close()

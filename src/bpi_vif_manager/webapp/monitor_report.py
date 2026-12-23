@@ -745,6 +745,7 @@ def _format_reason(reason) -> str:
         return reason.message
     labels = {
         "association_dhcp": "关联/DHCP ",
+        "disconnect_samples": "断开样本 ",
         "disconnects": "断开 ",
         "dut_gateway": "DUT ",
         "dut_gateway_loss": "DUT ",
@@ -779,7 +780,13 @@ def _check_summary(verdict: ClientVerdict, *names: str) -> str:
 
 
 def _association_summary(verdict: ClientVerdict) -> str:
-    return _check_summary(verdict, "association_dhcp_samples", "association_dhcp", "disconnects")
+    return _check_summary(
+        verdict,
+        "association_dhcp_samples",
+        "association_dhcp",
+        "disconnect_samples",
+        "disconnects",
+    )
 
 
 def _probe_summary(verdict: ClientVerdict, name: str) -> str:

@@ -500,5 +500,7 @@ def test_consecutive_disconnect_samples_use_sample_unit(tmp_path):
         assert "断开样本 3" in text and "断开次数 1" in text
         assert "实际 3 个，要求 0 个" in text
         assert "实际 3 次，要求 0 次" not in text
+        assert "断开样本 断开样本" not in text
+        assert "断开 断开次数" not in text
     finally:
         store.close()

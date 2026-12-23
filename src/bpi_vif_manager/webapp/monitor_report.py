@@ -8,12 +8,12 @@ import re
 import sqlite3
 import tempfile
 from collections import Counter
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any
+from typing import Any, Literal
 from uuid import uuid4
 
 from bpi_vif_manager.webapp.jobs import JobCancelledError
@@ -23,7 +23,17 @@ from bpi_vif_manager.webapp.monitor import (
     SAMPLE_COLUMNS,
     MonitorStore,
 )
+from bpi_vif_manager.webapp.probes import ProbeTargets
 from bpi_vif_manager.webapp.report_model import normalize_mac, normalize_target_host
+from bpi_vif_manager.webapp.report_verdict import (
+    BusinessEvidence,
+    ClientEvidence,
+    DutClientResult,
+    DutVerdict,
+    ProbeEvidence,
+    evaluate_client,
+    evaluate_dut,
+)
 
 _TERMINAL = frozenset({"success", "failed", "stopped"})
 _STATE_NAMES = {
@@ -44,6 +54,8 @@ class ReportRequest:
     end: float
     accepted_at: float
     expected_interval_s: float
+    range_mode: Literal["lifetime", "custom"] = "custom"
+    probe_targets: ProbeTargets = field(default_factory=ProbeTargets)
 
     def __post_init__(self) -> None:
         device_ids = tuple(dict.fromkeys(str(value) for value in self.device_ids))
@@ -59,6 +71,10 @@ class ReportRequest:
             raise ValueError("invalid report range")
         if interval <= 0:
             raise ValueError("expected_interval_s must be positive")
+        if self.range_mode not in ("lifetime", "custom"):
+            raise ValueError("invalid report range mode")
+        if not isinstance(self.probe_targets, ProbeTargets):
+            raise ValueError("invalid report probe targets")
         object.__setattr__(self, "device_ids", device_ids)
         object.__setattr__(self, "device_names", MappingProxyType(names))
         object.__setattr__(self, "client_type", client_type)
@@ -66,11 +82,29 @@ class ReportRequest:
         object.__setattr__(self, "end", end)
         object.__setattr__(self, "accepted_at", accepted_at)
         object.__setattr__(self, "expected_interval_s", interval)
+        object.__setattr__(self, "range_mode", self.range_mode)
 
 
 @dataclass(frozen=True, slots=True)
 class ReportResult:
     path: str
+    mounts: int
+    raw_samples: int
+    rollup_rows: int
+    attempts: int
+    report_from: float
+    report_to: float
+    verdict: Literal["pass", "fail", "inconclusive"] = "inconclusive"
+    passed_clients: int = 0
+    failed_clients: int = 0
+    inconclusive_clients: int = 0
+    dut_verdicts: tuple[dict[str, Any], ...] = ()
+
+
+@dataclass(frozen=True)
+class ReportBuild:
+    markdown: str
+    dut_verdicts: tuple[DutVerdict, ...]
     mounts: int
     raw_samples: int
     rollup_rows: int
@@ -146,8 +180,7 @@ def _md(value: Any) -> str:
     text = str(value if value is not None else "—")
     parts = _EMAIL_PATTERN.split(text)
     return "".join(
-        "`" + part + "`" if _EMAIL_PATTERN.fullmatch(part) else _md_plain(part)
-        for part in parts
+        "`" + part + "`" if _EMAIL_PATTERN.fullmatch(part) else _md_plain(part) for part in parts
     )
 
 
@@ -248,6 +281,7 @@ class ProbeStats:
 @dataclass
 class SampleStats:
     samples: int = 0
+    online_with_ip: int = 0
     states: Counter[str] = field(default_factory=Counter)
     ips: Counter[str] = field(default_factory=Counter)
     dut: ProbeStats = field(default_factory=ProbeStats)
@@ -272,6 +306,8 @@ class SampleStats:
         ip = str(row.get("ip") or "").strip()
         if ip:
             self.ips[ip] += 1
+            if state == "online":
+                self.online_with_ip += 1
         self.dut.add(row.get("ping_dut_loss"), row.get("ping_dut_rtt"))
         self.wan.add(row.get("ping_wan_loss"), row.get("ping_wan_rtt"))
         dns_ok = row.get("dns_ok")
@@ -305,12 +341,7 @@ def _rates_are_valid(
     tx_bytes: int | None,
     interval: float,
 ) -> bool:
-    if (
-        previous_at is None
-        or previous_counter is None
-        or rx_bytes is None
-        or tx_bytes is None
-    ):
+    if previous_at is None or previous_counter is None or rx_bytes is None or tx_bytes is None:
         return False
     previous_at, previous_rx, previous_tx = previous_counter
     return (
@@ -466,6 +497,105 @@ class ObservationGroup:
         else:
             self.counter_previous.clear()
         self.markers[str(row.get("report_mount_id") or "无标记")] += 1
+
+
+def select_verdict_mounts(
+    mounts: Sequence[Mapping[str, Any]],
+    *,
+    range_mode: Literal["lifetime", "custom"],
+    start: float,
+    end: float,
+) -> list[dict[str, Any]]:
+    eligible: list[dict[str, Any]] = []
+    for mount in mounts:
+        if str(mount.get("start_source") or "") != "created":
+            continue
+        started_at = _float_or_none(mount.get("started_at"))
+        if started_at is None or not start <= started_at < end:
+            continue
+        eligible.append(dict(mount))
+    if range_mode == "custom":
+        selected = eligible
+    else:
+        latest: dict[tuple[str, str, int], dict[str, Any]] = {}
+        for mount in eligible:
+            key = (
+                str(mount.get("device_id") or ""),
+                str(mount.get("client_type") or ""),
+                _int_or_none(mount.get("index")) or 0,
+            )
+            current = latest.get(key)
+            candidate_order = (
+                float(mount["started_at"]),
+                str(mount.get("mount_id") or ""),
+            )
+            current_order = (
+                (
+                    float(current["started_at"]),
+                    str(current.get("mount_id") or ""),
+                )
+                if current is not None
+                else None
+            )
+            if current_order is None or candidate_order > current_order:
+                latest[key] = mount
+        selected = list(latest.values())
+    return sorted(
+        selected,
+        key=lambda mount: (
+            str(mount.get("device_id") or ""),
+            str(mount.get("client_type") or ""),
+            _int_or_none(mount.get("index")) or 0,
+            float(mount["started_at"]),
+            str(mount.get("mount_id") or ""),
+        ),
+    )
+
+
+def build_client_evidence(
+    mount: Mapping[str, Any],
+    stats: MountStats,
+    business: Sequence[BusinessEvidence],
+    request: ReportRequest,
+    observable_start: float,
+    observable_end: float,
+) -> ClientEvidence:
+    mount_id = str(mount["mount_id"])
+    label = f"{mount['client_type']} #{mount['index']} {mount['mac']}"
+    states = stats.stats.states
+    return ClientEvidence(
+        mount_id=mount_id,
+        label=label,
+        device_id=str(mount["device_id"]),
+        client_type=str(mount["client_type"]),
+        index=int(mount["index"]),
+        mac=str(mount["mac"]),
+        observable_start=observable_start,
+        observable_end=observable_end,
+        sample_count=stats.raw_count,
+        expected_interval_s=request.expected_interval_s,
+        online_samples=stats.stats.online_with_ip,
+        valid_state_samples=sum(states[state] for state in ("online", "offline", "disconnect")),
+        disconnect_count=stats.disconnects,
+        dut=ProbeEvidence(
+            stats.stats.dut.success,
+            stats.stats.dut.valid,
+            stats.stats.dut.loss.average,
+        ),
+        wan=ProbeEvidence(
+            stats.stats.wan.success,
+            stats.stats.wan.valid,
+            stats.stats.wan.loss.average,
+        ),
+        wan_required=bool(request.probe_targets.wan),
+        dns_success=stats.stats.dns_ok,
+        dns_valid=stats.stats.dns_valid,
+        dns_required=bool(request.probe_targets.dns),
+        http_reachable=stats.stats.http_reachable,
+        http_valid=stats.stats.http_valid,
+        http_required=bool(request.probe_targets.http_url),
+        business_attempts=tuple(business),
+    )
 
 
 @dataclass
@@ -730,9 +860,7 @@ def _build_report(
                     )
                     groups = legacy_groups if is_legacy else unassigned_groups
                     group = groups.setdefault(key, ObservationGroup(*key))
-                    group.add_sample(
-                        row, observed_at, bucket_start, request.expected_interval_s
-                    )
+                    group.add_sample(row, observed_at, bucket_start, request.expected_interval_s)
                     if is_legacy:
                         legacy_count += 1
                     else:
@@ -760,6 +888,66 @@ def _build_report(
                     attempts.append(view)
             if cancelled():
                 raise JobCancelledError()
+
+    selected_mounts = select_verdict_mounts(
+        mount_rows,
+        range_mode=request.range_mode,
+        start=window_start,
+        end=window_end,
+    )
+    business_by_mount: dict[str, list[BusinessEvidence]] = {}
+    for attempt in attempts:
+        row = attempt["row"]
+        mount_id = str(row.get("mount_id") or "")
+        if not mount_id:
+            continue
+        business_by_mount.setdefault(mount_id, []).append(
+            BusinessEvidence(
+                attempt_id=str(row["attempt_id"]),
+                status=str(row["status"]),
+                exit_code=_int_or_none(row.get("exit_code")),
+                observed_at=float(row["observed_at"]),
+                finished_at=_float_or_none(row.get("finished_at")),
+                rx_bytes_delta=_int_or_none(attempt.get("rx_value")),
+                confirmed=bool(attempt["confirmed"]),
+                clipped=bool(attempt["clipped"]),
+            )
+        )
+    clients_by_device: dict[str, list[DutClientResult]] = {device_id: [] for device_id in ids}
+    for mount in selected_mounts:
+        mount_id = str(mount["mount_id"])
+        stats = mount_stats[mount_id]
+        evidence = build_client_evidence(
+            mount,
+            stats,
+            business_by_mount.get(mount_id, ()),
+            request,
+            stats.observable_start,
+            stats.observable_end,
+        )
+        verdict = evaluate_client(evidence)
+        clients_by_device.setdefault(str(mount["device_id"]), []).append(
+            DutClientResult(evidence.label, verdict)
+        )
+    dut_verdicts = tuple(
+        evaluate_dut(
+            device_id,
+            request.device_names.get(device_id, device_id),
+            clients_by_device.get(device_id, ()),
+        )
+        for device_id in ids
+    )
+    passed_clients = sum(verdict.passed for verdict in dut_verdicts)
+    failed_clients = sum(verdict.failed for verdict in dut_verdicts)
+    inconclusive_clients = sum(verdict.inconclusive for verdict in dut_verdicts)
+    if not dut_verdicts:
+        report_verdict = "inconclusive"
+    elif any(verdict.status == "fail" for verdict in dut_verdicts):
+        report_verdict = "fail"
+    elif any(verdict.status == "inconclusive" for verdict in dut_verdicts):
+        report_verdict = "inconclusive"
+    else:
+        report_verdict = "pass"
 
     lines: list[str] = ["# 客户端挂载监控报告", "", "## 范围与覆盖", ""]
     names = [
@@ -858,9 +1046,7 @@ def _build_report(
         device_name = request.device_names.get(str(mount["device_id"]), str(mount["device_id"]))
         vlan = mount.get("vlan_id") if mount.get("vlan_id") is not None else "—"
         http_codes = (
-            ", ".join(
-                f"{code}×{count}" for code, count in sorted(stats.stats.http_codes.items())
-            )
+            ", ".join(f"{code}×{count}" for code, count in sorted(stats.stats.http_codes.items()))
             or "—"
         )
         observed_ips = (
@@ -1209,6 +1395,21 @@ def _build_report(
         "attempts": len(attempts),
         "report_from": window_start,
         "report_to": window_end,
+        "verdict": report_verdict,
+        "passed_clients": passed_clients,
+        "failed_clients": failed_clients,
+        "inconclusive_clients": inconclusive_clients,
+        "dut_verdicts": tuple(
+            {
+                "device_id": verdict.device_id,
+                "device_name": verdict.device_name,
+                "status": verdict.status,
+                "passed": verdict.passed,
+                "failed": verdict.failed,
+                "inconclusive": verdict.inconclusive,
+            }
+            for verdict in dut_verdicts
+        ),
     }
     return report_text, metadata
 
@@ -1270,6 +1471,11 @@ def write_monitor_report(
             attempts=metadata["attempts"],
             report_from=metadata["report_from"],
             report_to=metadata["report_to"],
+            verdict=metadata["verdict"],
+            passed_clients=metadata["passed_clients"],
+            failed_clients=metadata["failed_clients"],
+            inconclusive_clients=metadata["inconclusive_clients"],
+            dut_verdicts=metadata["dut_verdicts"],
         )
     finally:
         if temporary_path is not None and temporary_path.exists():

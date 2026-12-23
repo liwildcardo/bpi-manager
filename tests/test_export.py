@@ -1346,6 +1346,11 @@ def test_monitor_report_uses_accepted_scope_and_range(api, monkeypatch):
         "attempts",
         "report_from",
         "report_to",
+        "verdict",
+        "passed_clients",
+        "failed_clients",
+        "inconclusive_clients",
+        "dut_verdicts",
     }
     assert result["mounts"] == 1 and result["raw_samples"] == 1
     assert result["report_from"] == start and result["report_to"] == end

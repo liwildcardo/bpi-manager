@@ -1,0 +1,146 @@
+from __future__ import annotations
+
+from dataclasses import replace
+
+from bpi_vif_manager.webapp.report_verdict import (
+    BusinessEvidence,
+    ClientEvidence,
+    ProbeEvidence,
+    evaluate_client,
+)
+
+
+def _evidence(**overrides) -> ClientEvidence:
+    evidence = ClientEvidence(
+        mount_id="mount-1",
+        label="wireless #0",
+        device_id="dut-1",
+        client_type="wireless",
+        index=0,
+        mac="02:00:00:00:00:01",
+        observable_start=0.0,
+        observable_end=90.0,
+        sample_count=20,
+        expected_interval_s=10.0,
+        online_samples=20,
+        valid_state_samples=20,
+        disconnect_count=0,
+        dut=ProbeEvidence(20, 20, 0.0),
+        wan=ProbeEvidence(20, 20, 0.0),
+        wan_required=True,
+        dns_success=20,
+        dns_valid=20,
+        dns_required=True,
+        http_reachable=20,
+        http_valid=20,
+        http_required=True,
+        business_attempts=(),
+    )
+    return replace(evidence, **overrides)
+
+
+def _business(**overrides) -> BusinessEvidence:
+    value = BusinessEvidence(
+        attempt_id="attempt-1",
+        status="success",
+        exit_code=0,
+        observed_at=80.0,
+        finished_at=80.0,
+        rx_bytes_delta=123,
+        confirmed=True,
+        clipped=False,
+        late_observation=False,
+    )
+    return replace(value, **overrides)
+
+
+def test_low_sample_counts_preserve_measured_failures():
+    verdict = evaluate_client(
+        _evidence(
+            sample_count=4,
+            online_samples=0,
+            valid_state_samples=4,
+            dut=ProbeEvidence(0, 4, 1.0),
+            wan=ProbeEvidence(0, 4, 1.0),
+            dns_success=0,
+            dns_valid=4,
+            http_reachable=0,
+            http_valid=4,
+        )
+    )
+    assert verdict.status == "fail"
+    assert {"association_dhcp", "dut_gateway", "wan", "dns", "http"} <= {
+        reason.code for reason in verdict.reasons
+    }
+
+
+def test_failed_download_and_running_download_reports_fail_and_unconfirmed():
+    failed = _business(attempt_id="failed-attempt", status="failed", exit_code=1, rx_bytes_delta=0)
+    running = _business(
+        attempt_id="running-attempt",
+        status="running",
+        exit_code=None,
+        rx_bytes_delta=None,
+        confirmed=False,
+    )
+    verdict = evaluate_client(_evidence(business_attempts=(failed, running)))
+    assert verdict.status == "fail"
+    assert {"business_downloads", "business_unconfirmed"} <= {
+        reason.code for reason in verdict.reasons
+    }
+
+
+def test_missing_download_evidence_is_inconclusive_not_failed():
+    missing_rx = _business(rx_bytes_delta=None)
+    missing_exit = _business(exit_code=None)
+    assert evaluate_client(_evidence(business_attempts=(missing_rx,))).status == "inconclusive"
+    assert evaluate_client(_evidence(business_attempts=(missing_exit,))).status == "inconclusive"
+    assert (
+        evaluate_client(_evidence(business_attempts=(_business(rx_bytes_delta=0),))).status
+        == "fail"
+    )
+    assert (
+        evaluate_client(
+            _evidence(
+                business_attempts=(_business(status="failed", exit_code=None, rx_bytes_delta=None),)
+            )
+        ).status
+        == "fail"
+    )
+
+
+def test_late_download_observation_is_inconclusive():
+    late = _business(confirmed=False, clipped=True, late_observation=True)
+    verdict = evaluate_client(_evidence(business_attempts=(late,)))
+    assert verdict.status == "inconclusive"
+    assert "business_late" in {reason.code for reason in verdict.reasons}
+
+
+def test_loss_only_failure_reports_loss_actual_and_threshold():
+    verdict = evaluate_client(_evidence(dut=ProbeEvidence(20, 20, 0.10)))
+    loss_check = next(check for check in verdict.checks if check.name == "dut_gateway_loss")
+    assert loss_check.status == "fail"
+    assert loss_check.actual == 0.10 and loss_check.threshold == 0.05
+    assert evaluate_client(_evidence(dut=ProbeEvidence(20, 20, 0.05))).status == "pass"
+
+
+def test_insufficient_count_reasons_are_typed_as_counts():
+    verdict = evaluate_client(
+        _evidence(
+            sample_count=1,
+            online_samples=1,
+            valid_state_samples=1,
+            dut=ProbeEvidence(1, 1, 0.0),
+            wan=ProbeEvidence(1, 1, 0.0),
+            dns_success=1,
+            dns_valid=1,
+            http_reachable=1,
+            http_valid=1,
+        )
+    )
+    count_reasons = {
+        reason.code: reason for reason in verdict.reasons if reason.code.endswith("_samples")
+    }
+    assert {"association_dhcp_samples", "dut_gateway_samples"} <= set(count_reasons)
+    assert all(reason.value_kind == "count" for reason in count_reasons.values())
+    assert all(reason.threshold == 5 for reason in count_reasons.values())

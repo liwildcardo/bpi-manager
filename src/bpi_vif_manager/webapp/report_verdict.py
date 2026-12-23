@@ -9,6 +9,7 @@ from typing import Literal
 
 Verdict = Literal["pass", "fail", "inconclusive"]
 CheckStatus = Literal["pass", "fail", "inconclusive", "not_applicable"]
+ValueKind = Literal["ratio", "count"]
 
 MIN_VALID_SAMPLES = 5
 MIN_COVERAGE = 0.90
@@ -23,6 +24,7 @@ class VerdictReason:
     actual: float | int | str | None = None
     threshold: float | int | str | None = None
     client_label: str | None = None
+    value_kind: ValueKind = "ratio"
 
 
 @dataclass(frozen=True)
@@ -32,6 +34,7 @@ class CheckResult:
     message: str = ""
     actual: float | int | str | None = None
     threshold: float | int | str | None = None
+    value_kind: ValueKind = "ratio"
 
 
 @dataclass(frozen=True)
@@ -51,6 +54,7 @@ class BusinessEvidence:
     rx_bytes_delta: int | None
     confirmed: bool
     clipped: bool
+    late_observation: bool = False
 
 
 @dataclass(frozen=True)
@@ -134,27 +138,27 @@ def _coverage_check(evidence: ClientEvidence) -> CheckResult:
 
 def _association_checks(evidence: ClientEvidence) -> list[CheckResult]:
     checks: list[CheckResult] = []
-    if evidence.valid_state_samples < MIN_VALID_SAMPLES:
-        checks.append(
-            CheckResult(
-                "association_dhcp",
-                "inconclusive",
-                f"有效关联/DHCP样本 {evidence.valid_state_samples}",
-                evidence.valid_state_samples,
-                MIN_VALID_SAMPLES,
-            )
+    sample_status = "inconclusive" if evidence.valid_state_samples < MIN_VALID_SAMPLES else "pass"
+    checks.append(
+        CheckResult(
+            "association_dhcp_samples",
+            sample_status,
+            f"有效关联/DHCP样本 {evidence.valid_state_samples}",
+            evidence.valid_state_samples,
+            MIN_VALID_SAMPLES,
+            "count",
         )
-    else:
-        online_rate = evidence.online_samples / max(evidence.sample_count, 1)
-        checks.append(
-            CheckResult(
-                "association_dhcp",
-                "fail" if online_rate < MIN_SUCCESS_RATE else "pass",
-                f"有 IPv4 在线比例 {online_rate:.1%}",
-                online_rate,
-                MIN_SUCCESS_RATE,
-            )
+    )
+    online_rate = evidence.online_samples / max(evidence.sample_count, 1)
+    checks.append(
+        CheckResult(
+            "association_dhcp",
+            "fail" if online_rate < MIN_SUCCESS_RATE else "pass",
+            f"有 IPv4 在线比例 {online_rate:.1%}",
+            online_rate,
+            MIN_SUCCESS_RATE,
         )
+    )
     checks.append(
         CheckResult(
             "disconnects",
@@ -162,100 +166,184 @@ def _association_checks(evidence: ClientEvidence) -> list[CheckResult]:
             f"断开次数 {evidence.disconnect_count}",
             evidence.disconnect_count,
             0,
+            "count",
         )
     )
     return checks
 
 
-def _probe_check(name: str, probe: ProbeEvidence, required: bool) -> CheckResult:
+def _probe_checks(name: str, probe: ProbeEvidence, required: bool) -> list[CheckResult]:
     if not required:
-        return CheckResult(name, "not_applicable", "不适用")
-    if probe.valid < MIN_VALID_SAMPLES:
-        return CheckResult(
-            name,
-            "inconclusive",
+        return [CheckResult(name, "not_applicable", "不适用")]
+    checks = [
+        CheckResult(
+            f"{name}_samples",
+            "inconclusive" if probe.valid < MIN_VALID_SAMPLES else "pass",
             f"有效探测 {probe.valid}",
             probe.valid,
             MIN_VALID_SAMPLES,
+            "count",
         )
-    success_rate = probe.success / probe.valid
+    ]
+    if probe.valid == 0:
+        checks.append(
+            CheckResult(
+                name,
+                "inconclusive",
+                "无有效探测",
+                0,
+                MIN_VALID_SAMPLES,
+                "count",
+            )
+        )
+    else:
+        success_rate = probe.success / probe.valid
+        checks.append(
+            CheckResult(
+                name,
+                "fail" if success_rate < MIN_SUCCESS_RATE else "pass",
+                f"成功率 {success_rate:.1%}",
+                success_rate,
+                MIN_SUCCESS_RATE,
+            )
+        )
     if probe.average_loss is None:
-        return CheckResult(
-            name,
-            "inconclusive",
-            "缺少平均丢包率",
-            None,
-            MAX_AVERAGE_LOSS,
+        checks.append(
+            CheckResult(
+                f"{name}_loss",
+                "inconclusive",
+                "缺少平均丢包率" if probe.valid else "无有效探测",
+                None,
+                MAX_AVERAGE_LOSS,
+            )
         )
-    failed = success_rate < MIN_SUCCESS_RATE or probe.average_loss > MAX_AVERAGE_LOSS
-    return CheckResult(
-        name,
-        "fail" if failed else "pass",
-        f"成功率 {success_rate:.1%}，平均丢包率 {probe.average_loss:.2%}",
-        success_rate,
-        MIN_SUCCESS_RATE,
-    )
+    else:
+        checks.append(
+            CheckResult(
+                f"{name}_loss",
+                "fail" if probe.average_loss > MAX_AVERAGE_LOSS else "pass",
+                f"平均丢包率 {probe.average_loss:.2%}",
+                probe.average_loss,
+                MAX_AVERAGE_LOSS,
+            )
+        )
+    return checks
 
 
-def _availability_check(name: str, success: int, valid: int, required: bool) -> CheckResult:
+def _availability_checks(name: str, success: int, valid: int, required: bool) -> list[CheckResult]:
     if not required:
-        return CheckResult(name, "not_applicable", "不适用")
-    if valid < MIN_VALID_SAMPLES:
-        return CheckResult(name, "inconclusive", f"有效探测 {valid}", valid, MIN_VALID_SAMPLES)
-    success_rate = success / valid
-    return CheckResult(
-        name,
-        "fail" if success_rate < MIN_SUCCESS_RATE else "pass",
-        f"成功率 {success_rate:.1%}",
-        success_rate,
-        MIN_SUCCESS_RATE,
-    )
-
-
-def _business_check(attempts: tuple[BusinessEvidence, ...]) -> CheckResult:
-    if not attempts:
-        return CheckResult("business_downloads", "not_applicable", "未执行")
-    unconfirmed = [attempt for attempt in attempts if not attempt.confirmed or attempt.clipped]
-    if unconfirmed:
-        attempt_ids = "、".join(attempt.attempt_id for attempt in unconfirmed)
-        return CheckResult(
-            "business_downloads",
-            "inconclusive",
-            f"未确认或窗口裁切的下载尝试 {len(unconfirmed)} 次（{attempt_ids}）",
-            len(unconfirmed),
-            0,
+        return [CheckResult(name, "not_applicable", "不适用")]
+    checks = [
+        CheckResult(
+            f"{name}_samples",
+            "inconclusive" if valid < MIN_VALID_SAMPLES else "pass",
+            f"有效探测 {valid}",
+            valid,
+            MIN_VALID_SAMPLES,
+            "count",
         )
-    failed = [
+    ]
+    if valid == 0:
+        checks.append(
+            CheckResult(name, "inconclusive", "无有效探测", 0, MIN_VALID_SAMPLES, "count")
+        )
+    else:
+        success_rate = success / valid
+        checks.append(
+            CheckResult(
+                name,
+                "fail" if success_rate < MIN_SUCCESS_RATE else "pass",
+                f"成功率 {success_rate:.1%}",
+                success_rate,
+                MIN_SUCCESS_RATE,
+            )
+        )
+    return checks
+
+
+def _business_checks(attempts: tuple[BusinessEvidence, ...]) -> list[CheckResult]:
+    if not attempts:
+        return [CheckResult("business_downloads", "not_applicable", "未执行")]
+    explicit_failed = [
         attempt
         for attempt in attempts
-        if attempt.status != "success"
-        or attempt.exit_code != 0
-        or attempt.rx_bytes_delta is None
-        or attempt.rx_bytes_delta <= 0
+        if attempt.status in ("failed", "stopped")
+        or (attempt.exit_code is not None and attempt.exit_code != 0)
+        or (attempt.rx_bytes_delta is not None and attempt.rx_bytes_delta <= 0)
     ]
-    if failed:
-        attempt_ids = "、".join(attempt.attempt_id for attempt in failed)
-        return CheckResult(
-            "business_downloads",
-            "fail",
-            f"下载失败或无有效 RX 增量 {len(failed)} 次（{attempt_ids}）",
-            len(failed),
-            0,
+    missing_evidence = [
+        attempt
+        for attempt in attempts
+        if attempt.status == "success"
+        and not attempt.late_observation
+        and (attempt.exit_code is None or attempt.rx_bytes_delta is None)
+    ]
+    late = [attempt for attempt in attempts if attempt.late_observation]
+    clipped = [attempt for attempt in attempts if attempt.clipped and not attempt.late_observation]
+    unconfirmed = [
+        attempt
+        for attempt in attempts
+        if not attempt.confirmed and not attempt.late_observation and not attempt.clipped
+    ]
+    checks: list[CheckResult] = []
+    if explicit_failed:
+        attempt_ids = "、".join(attempt.attempt_id for attempt in explicit_failed)
+        checks.append(
+            CheckResult(
+                "business_downloads",
+                "fail",
+                f"下载失败或实测 RX 增量不大于 0（{attempt_ids}）",
+                len(explicit_failed),
+                0,
+                "count",
+            )
         )
-    return CheckResult("business_downloads", "pass", f"成功 {len(attempts)} 次")
+    else:
+        checks.append(
+            CheckResult(
+                "business_downloads",
+                "pass",
+                f"成功 {len(attempts)} 次",
+            )
+        )
+    for name, values, message in (
+        (
+            "business_missing",
+            missing_evidence,
+            "缺少退出码或已观测 RX 增量",
+        ),
+        ("business_late", late, "截止后才观测到结果，RX 未纳入"),
+        ("business_clipped", clipped, "业务尝试被窗口裁切"),
+        ("business_unconfirmed", unconfirmed, "下载结果未确认"),
+    ):
+        if values:
+            attempt_ids = "、".join(attempt.attempt_id for attempt in values)
+            checks.append(
+                CheckResult(
+                    name,
+                    "inconclusive",
+                    f"{message}（{attempt_ids}）",
+                    len(values),
+                    0,
+                    "count",
+                )
+            )
+    return checks
 
 
 def evaluate_client(evidence: ClientEvidence) -> ClientVerdict:
     checks = [
         _coverage_check(evidence),
         *_association_checks(evidence),
-        _probe_check("dut_gateway", evidence.dut, True),
-        _probe_check("wan", evidence.wan, evidence.wan_required),
-        _availability_check("dns", evidence.dns_success, evidence.dns_valid, evidence.dns_required),
-        _availability_check(
+        *_probe_checks("dut_gateway", evidence.dut, True),
+        *_probe_checks("wan", evidence.wan, evidence.wan_required),
+        *_availability_checks(
+            "dns", evidence.dns_success, evidence.dns_valid, evidence.dns_required
+        ),
+        *_availability_checks(
             "http", evidence.http_reachable, evidence.http_valid, evidence.http_required
         ),
-        _business_check(evidence.business_attempts),
+        *_business_checks(evidence.business_attempts),
     ]
     failed = [check for check in checks if check.status == "fail"]
     inconclusive = [check for check in checks if check.status == "inconclusive"]
@@ -265,6 +353,7 @@ def evaluate_client(evidence: ClientEvidence) -> ClientVerdict:
             message=check.message,
             actual=check.actual,
             threshold=check.threshold,
+            value_kind=check.value_kind,
         )
         for check in checks
         if check.status in ("fail", "inconclusive")

@@ -400,10 +400,7 @@ class MountStats:
         )
         state = str(row.get("state") or "").strip().lower()
         valid_state = state if state in _STATE_NAMES else None
-        if valid_state is None:
-            self.last_state = None
-            self.last_state_at = None
-        else:
+        if valid_state is not None:
             if (
                 self.last_state is not None
                 and self.last_state_at is not None
@@ -695,13 +692,19 @@ def _business_view(row: dict, window_start: float, window_end: float) -> dict | 
     record_end = finished_at if finished_at is not None else observed_at
     if record_end <= window_start or queued_at >= window_end:
         return None
+    late_observation = observed_at > window_end
     clipped = (
         queued_at < window_start
         or (finished_at is not None and finished_at > window_end)
-        or (finished_at is None and observed_at > window_end)
+        or late_observation
     )
     status = str(row["status"])
-    confirmed = status in _TERMINAL and finished_at is not None and finished_at <= window_end
+    confirmed = (
+        status in _TERMINAL
+        and finished_at is not None
+        and finished_at <= window_end
+        and not late_observation
+    )
     if confirmed:
         visible_status = {"success": "成功", "failed": "失败", "stopped": "已停止"}[status]
         exit_code = _int_or_none(row["exit_code"])
@@ -719,6 +722,7 @@ def _business_view(row: dict, window_start: float, window_end: float) -> dict | 
         "row": row,
         "clipped": clipped,
         "confirmed": confirmed,
+        "late_observation": late_observation,
         "status": visible_status,
         "exit_code": exit_code,
         "observed_at": visible_observed,
@@ -1050,8 +1054,17 @@ def _render_verdict_report(
         if not problematic:
             continue
         status = attempt["status"]
-        if not attempt["confirmed"]:
+        finished_at = _float_or_none(row.get("finished_at"))
+        if attempt["late_observation"]:
+            if finished_at is not None and finished_at > window_end:
+                status += f"（截止后确认：{_iso(finished_at)}）"
+            else:
+                status += "（截止后才观测到结果）"
+            status += "；RX 截止后观测未纳入"
+        elif not attempt["confirmed"]:
             status += "（未确认结果）"
+        elif finished_at is not None:
+            status += f"（确认于 {_iso(finished_at)}）"
         coverage = "部分覆盖" if attempt["clipped"] else "完整窗口"
         client_label = f"{_md(row['client_type'])} #{row['index']} {_md(row['mac'])}"
         rx_text = _bytes(rx_value) if rx_value is not None else "—"
@@ -1287,6 +1300,7 @@ def _build_report(
                 rx_bytes_delta=_int_or_none(attempt.get("rx_value")),
                 confirmed=bool(attempt["confirmed"]),
                 clipped=bool(attempt["clipped"]),
+                late_observation=bool(attempt["late_observation"]),
             )
         )
     clients_by_device: dict[str, list[DutClientResult]] = {device_id: [] for device_id in ids}

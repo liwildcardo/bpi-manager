@@ -991,16 +991,16 @@ export const translations: Translations = {
   },
   logs_range_custom: { en: 'Custom time range', zh: '自定义时间段' },
   logs_lifetime_hint: {
-    en: 'Uses the last 30 days intersected with each mount, including available history and unassigned evidence.',
-    zh: '使用最近 30 天与各挂载区间的交集，包含可用历史和未归属证据。',
+    en: 'Judges only the latest created mount per client; older mounts remain historical evidence within the last 30 days.',
+    zh: '每个客户端只判定最新一次 created 挂载，旧挂载作为最近 30 天内的历史证据。',
   },
   logs_custom_hint: {
-    en: 'Uses your explicit UTC-compatible local range, then clips it to available history and the acceptance time.',
-    zh: '使用指定的本地时间范围，并裁切至可用历史和接受时刻。',
+    en: 'Judges every created mount started in your local range, clipped to available history and acceptance time.',
+    zh: '判定所选本地范围内创建的每个挂载，并裁切至可用历史和接受时刻。',
   },
   logs_lifetime_detail: {
-    en: 'Effective mount intervals are resolved when the request is accepted. An empty result still produces a report with the filters.',
-    zh: '接受请求时确定各挂载的有效区间；没有记录时仍会生成包含筛选条件的报告。',
+    en: 'Historical, discovered and unassigned evidence is shown but never affects the DUT verdict.',
+    zh: '历史、发现和未归属证据会展示，但不影响 DUT 结论。',
   },
   logs_presets_label: { en: 'Quick time ranges', zh: '快捷时间范围' },
   logs_preset_30m: { en: 'Last 30 min', zh: '最近 30 分钟' },
@@ -1024,8 +1024,8 @@ export const translations: Translations = {
   logs_from_label: { en: 'From', zh: '开始时间' },
   logs_to_label: { en: 'To', zh: '结束时间' },
   logs_range_hint: {
-    en: 'The range is left-closed and right-open, clipped to the last 30 days and the acceptance time.',
-    zh: '时间范围为左闭右开，并裁切至最近 30 天与接受时刻。',
+    en: 'The range is left-closed and right-open and is clipped to the last 30 days and acceptance time. Verdict scope follows the selected mode.',
+    zh: '时间范围为左闭右开，并裁切至最近 30 天与接受时刻；判定范围遵循所选模式。',
   },
   logs_range_invalid: {
     en: 'Enter a valid start and end time.',

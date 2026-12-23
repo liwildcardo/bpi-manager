@@ -28,6 +28,7 @@ import { runErrorText } from '../fleet-run';
 import { useI18n } from '../i18n';
 import type { PageKey } from './NavRail';
 import DeviceTag from './DeviceTag';
+import { DutVerdictList } from './DutVerdictList';
 import Panel from './Panel';
 
 export interface LogsTabProps {
@@ -407,13 +408,15 @@ export default function LogsTab({ onNavigate }: LogsTabProps): JSX.Element {
                 <span>{t('logs_result_verdict')}</span>
                 <strong>{verdictLabel(outcome.result.verdict)}</strong>
               </p>
-              <div className="logs__dut-verdicts" data-logs-dut-verdicts="1">
-                {outcome.result.dut_verdicts.map((dut) => (
-                  <span key={dut.device_id} data-logs-dut-verdict={dut.device_id}>
-                    {dut.device_name}: {verdictLabel(dut.status)}
-                  </span>
-                ))}
-              </div>
+              <DutVerdictList
+                dutVerdicts={outcome.result.dut_verdicts}
+                verdictLabel={verdictLabel}
+                labels={{
+                  passed: t('logs_result_passed'),
+                  failed: t('logs_result_failed'),
+                  inconclusive: t('logs_result_inconclusive'),
+                }}
+              />
               <div className="logs__stats">
                 <div className="logs__stat">
                   <span className="logs__stat-label">{t('logs_result_passed')}</span>

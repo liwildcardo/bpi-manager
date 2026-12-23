@@ -9,6 +9,9 @@ const translations = readFileSync(join(here, '..', 'src', 'i18n', 'translations.
 assert.match(translations, /每个客户端只判定最新一次 created 挂载/);
 assert.match(translations, /判定所选本地范围内创建的每个挂载/);
 assert.doesNotMatch(translations, /使用最近 30 天与各挂载区间的交集/);
+assert.match(translations, /Judges only the latest created mount per client/);
+assert.match(translations, /Judges every created mount started in your local range/);
+assert.doesNotMatch(translations, /Uses the last 30 days intersected with each mount/);
 const source = readFileSync(join(here, '..', 'src', 'monitor-report.ts'), 'utf8');
 const { outputText } = ts.transpileModule(source, {
   compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },

@@ -34,11 +34,15 @@ const html = renderToStaticMarkup(
     ],
   })
 );
-assert.match(html, /data-logs-dut-counts="dut-a"/);
-assert.match(html, /DUT-A: Pass/);
-assert.match(html, /1 passed/);
-assert.match(html, /0 failed/);
-assert.match(html, /DUT-B: Fail/);
-assert.match(html, /1 failed/);
-assert.match(html, /2 inconclusive/);
+const blocks = [...html.matchAll(/<span[^>]*data-logs-dut-counts="([^"]+)"[^>]*>(.*?)<\/span>/g)];
+assert.equal(blocks.length, 2);
+const blockFor = (deviceId) => blocks.find((block) => block[1] === deviceId)?.[2] ?? '';
+assert.match(blockFor('dut-a'), /DUT-A: Pass/);
+assert.match(blockFor('dut-a'), /1 passed/);
+assert.match(blockFor('dut-a'), /0 failed/);
+assert.match(blockFor('dut-a'), /0 inconclusive/);
+assert.match(blockFor('dut-b'), /DUT-B: Fail/);
+assert.match(blockFor('dut-b'), /0 passed/);
+assert.match(blockFor('dut-b'), /1 failed/);
+assert.match(blockFor('dut-b'), /2 inconclusive/);
 console.log('DUT verdict list: all assertions passed');

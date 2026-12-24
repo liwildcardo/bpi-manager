@@ -1742,6 +1742,33 @@ def test_capture_stop_removes_dead_run(monkeypatch):
     assert s.captures == {}
 
 
+def test_removal_retry_keeps_timed_out_capture_tracked(monkeypatch, tmp_path):
+    s = make_session(monkeypatch)
+    s.manager = FakeWirelessManager()
+    alive = True
+    cancel_calls = []
+    run = SimpleNamespace(
+        cancel=lambda: cancel_calls.append("mon0"),
+        is_alive=lambda: alive,
+        join=lambda *, timeout: None,
+    )
+    s.captures["mon0"] = run
+
+    for _ in range(2):
+        with pytest.raises(session_mod.SessionError, match="capture cleanup timed out"):
+            s.cleanup_for_removal()
+        assert s.captures.get("mon0") is run
+
+    with pytest.raises(session_mod.SessionError) as error:
+        s.capture_start(str(tmp_path), {"2g": {"channel": 1}})
+    assert str(error.value) == s.tr("capture_in_progress")
+
+    alive = False
+    s.cleanup_for_removal()
+    assert s.captures == {}
+    assert cancel_calls == ["mon0", "mon0", "mon0"]
+
+
 def test_capture_start_reservation_blocks_lan_ip_change(monkeypatch, tmp_path):
     s = _capture_session(monkeypatch, tmp_path, "device-a")
     s.manager = FakeWirelessManager()
@@ -2348,8 +2375,14 @@ def test_replacement_connection_rejects_stale_wired_observation(monkeypatch, tmp
         store.close()
 
 
-def test_shutdown_cleans_retired_wired_during_replacement(monkeypatch):
+def test_shutdown_cleans_retired_wired_during_replacement(monkeypatch, tmp_path, request):
     s = make_session(monkeypatch)
+    s.device_id = "dev-a"
+    store = MonitorStore(tmp_path / "monitor.sqlite")
+    request.addfinalizer(store.close)
+    s.set_report_store(store)
+    clock = {"now": 100.0}
+    s._report_clock = lambda: clock["now"]
     old_wired = _ReportWiredManager()
     old_wired.configured = {0: ClientIdentity(0, "02:00:00:00:00:0a")}
     monkeypatch.setattr(session_mod, "WiredManager", lambda client: old_wired)
@@ -2374,6 +2407,7 @@ def test_shutdown_cleans_retired_wired_during_replacement(monkeypatch):
     replacement.start()
     try:
         assert discovery_entered.wait(timeout=1.0)
+        clock["now"] = 200.0
         s.shutdown()
     finally:
         discovery_release.set()
@@ -2382,6 +2416,9 @@ def test_shutdown_cleans_retired_wired_during_replacement(monkeypatch):
     assert not replacement.is_alive()
     assert old_wired.cleanup_calls == 1
     assert new_wired.cleanup_calls == 0
+    [mount] = _report_rows(store)
+    assert mount["ended_at"] == 200.0
+    assert mount["end_source"] == "cleanup"
 
 
 def test_create_observes_mount_before_dhcp(monkeypatch, no_sleep, tmp_path):

@@ -544,13 +544,17 @@ class DeviceSession:
         *,
         allow_last_wireless: bool,
         allow_last_wired: bool,
+        allow_retired_wired_cleanup: bool,
     ) -> Any:
         if client_type == "wireless":
             current = self.manager
             if current is None and allow_last_wireless:
                 current = self._last_wireless_manager
             return current
-        return self._owned_wired_manager_locked(allow_last_wired=allow_last_wired)
+        return self._owned_wired_manager_locked(
+            allow_last_wired=allow_last_wired,
+            allow_retired_cleanup=allow_retired_wired_cleanup,
+        )
 
     def _observe_configured_mounts(
         self,
@@ -562,6 +566,7 @@ class DeviceSession:
         complete: bool,
         allow_last_wireless: bool = False,
         allow_last_wired: bool = False,
+        allow_retired_wired_cleanup: bool = False,
         absent_indices: set[int] | None = None,
         candidate_indices: list[int] | None = None,
         inventory_snapshot: tuple[list, list, bool] | None = None,
@@ -575,6 +580,7 @@ class DeviceSession:
                 client_type,
                 allow_last_wireless=allow_last_wireless,
                 allow_last_wired=allow_last_wired,
+                allow_retired_wired_cleanup=allow_retired_wired_cleanup,
             )
             if store is None or manager is None or manager is not current:
                 return {}
@@ -601,6 +607,7 @@ class DeviceSession:
                 client_type,
                 allow_last_wireless=allow_last_wireless,
                 allow_last_wired=allow_last_wired,
+                allow_retired_wired_cleanup=allow_retired_wired_cleanup,
             )
             if (
                 self._report_store is not store
@@ -639,6 +646,7 @@ class DeviceSession:
                 client_type,
                 allow_last_wireless=allow_last_wireless,
                 allow_last_wired=allow_last_wired,
+                allow_retired_wired_cleanup=allow_retired_wired_cleanup,
             )
             if (
                 self._report_store is not store
@@ -2588,8 +2596,7 @@ class DeviceSession:
             capture_reservation = self._capture_start_reservation
             if capture_reservation is not None:
                 capture_reservation.cancelled.set()
-            capture_runs = list(self.captures.values())
-            self.captures.clear()
+            captures = list(self.captures.items())
         lan_change_in_flight = self._lan_ip_active
         if lan_change_in_flight and self._lan_ip_job is not None:
             self._lan_ip_job.cancel()
@@ -2599,12 +2606,18 @@ class DeviceSession:
                 time.sleep(0.1)
         self._stop_polling()
         self._stop_wired_polling()
-        for run in capture_runs:
+        for _, run in captures:
             try:
                 run.cancel()
             except Exception:  # noqa: BLE001 - a stuck capture must not block cleanup
                 pass
-        alive_capture_runs = self._wait_for_capture_runs(capture_runs)
+        alive_capture_runs = self._wait_for_capture_runs([run for _, run in captures])
+        alive_ids = {id(run) for run in alive_capture_runs}
+        with self._lock:
+            # A timed-out run still owns its interface, including on a removal retry.
+            for iface, run in captures:
+                if id(run) not in alive_ids and self.captures.get(iface) is run:
+                    self.captures.pop(iface)
         if alive_capture_runs:
             error = SessionError(self.tr("cleanup_failed", error="capture cleanup timed out"))
             if for_removal:
@@ -2656,6 +2669,7 @@ class DeviceSession:
                         observed_at=cleanup_observed_at,
                         complete=True,
                         allow_last_wired=not for_removal,
+                        allow_retired_wired_cleanup=not for_removal,
                     )
                 except Exception as e:  # noqa: BLE001 - exit swallows, removal reports
                     if for_removal:

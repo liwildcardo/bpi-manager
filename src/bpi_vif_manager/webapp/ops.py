@@ -524,6 +524,7 @@ class CaptureRun(threading.Thread):
         self.phy = phy
         self.channel = channel
         self.bandwidth = bandwidth
+        self.follow_radio = False
         self.local_path = local_path
         self._log = log
         self._on_stats = on_stats
@@ -551,9 +552,13 @@ class CaptureRun(threading.Thread):
             if self._cancelled.is_set():
                 return
             try:
-                channel_ok = self.capture_mgr.set_channel(
-                    self.iface, self.channel, self.bandwidth
-                )
+                if self.follow_radio:
+                    self.channel, self.bandwidth = self.capture_mgr.get_active_channel(self.phy)
+                    channel_ok = True
+                else:
+                    channel_ok = self.capture_mgr.set_channel(
+                        self.iface, self.channel, self.bandwidth
+                    )
             except Exception as error:  # noqa: BLE001 - convert startup failures to cleanup
                 self._log("ERROR", "cap_set_channel_failed", iface=self.iface, error=error)
                 return

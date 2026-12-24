@@ -384,6 +384,38 @@ def test_cancelled_capture_start_cleans_created_monitor(tmp_path):
     assert done == ["mon0"]
 
 
+def test_capture_worker_tracks_the_actual_channel_in_follow_mode(tmp_path):
+    from io import BytesIO
+    from types import SimpleNamespace
+
+    from bpi_vif_manager.webapp.ops import CaptureRun
+
+    def fail_retune(*args):
+        pytest.fail("follow mode must not change the channel")
+
+    manager = SimpleNamespace(
+        create_monitor=lambda phy, iface: True,
+        get_active_channel=lambda phy: (44, "80MHz"),
+        set_channel=fail_retune,
+        start_capture=lambda iface: SimpleNamespace(stdout=BytesIO(b"pcap fixture")),
+        stop_capture=lambda proc: None,
+        delete_monitor=lambda iface: None,
+    )
+    path = tmp_path / "capture.pcap"
+    stats = []
+    run = CaptureRun(
+        manager, "mon1", "phy1", 36, "HT20", str(path),
+        lambda *args, **kwargs: None,
+        lambda *_: stats.append((run.channel, run.bandwidth)),
+        lambda _: None,
+    )
+    run.follow_radio = True
+    run.run()
+
+    assert stats and set(stats) == {(44, "80MHz")}
+    assert path.read_bytes() == b"pcap fixture"
+
+
 @pytest.mark.parametrize("channel_result", [False, RuntimeError("channel failed")])
 def test_capture_run_channel_failure_cleans_and_notifies_once(tmp_path, channel_result):
     from bpi_vif_manager.webapp.ops import CaptureRun

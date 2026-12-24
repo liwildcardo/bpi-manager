@@ -148,6 +148,7 @@ export interface CreateVifsPayload {
 export interface CaptureBandConfig {
   channel: number;
   bandwidth: string;
+  follow_radio?: boolean;
 }
 
 export type SimClientType = 'wired' | 'wireless';

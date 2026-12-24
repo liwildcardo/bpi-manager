@@ -2403,6 +2403,10 @@ class DeviceSession:
             on_done,
         )
         run.ui_state = "capturing"  # type: ignore[attr-defined]
+        if cfg.get("follow_radio"):
+            run.follow_radio = True
+            run.channel = 0
+            run.bandwidth = ""
         run.ui_packets = 0  # type: ignore[attr-defined]
         run.ui_bytes = 0  # type: ignore[attr-defined]
         with self._lock:

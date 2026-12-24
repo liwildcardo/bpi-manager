@@ -84,6 +84,7 @@ export default function CaptureTab({ onNavigate }: CaptureTabProps): JSX.Element
   scopeRef.current = scopedIds;
 
   const [use2g, setUse2g] = useState(true);
+  const [followRadio, setFollowRadio] = useState(true);
   const [ch2g, setCh2g] = useState<number>(1);
   const [bw2g, setBw2g] = useState<string>('HT20');
   const [use5g, setUse5g] = useState(true);
@@ -239,8 +240,8 @@ export default function CaptureTab({ onNavigate }: CaptureTabProps): JSX.Element
       return;
     }
     const bands: { '2g'?: CaptureBandConfig; '5g'?: CaptureBandConfig } = {};
-    if (use2g) bands['2g'] = { channel: ch2g, bandwidth: bw2g };
-    if (use5g) bands['5g'] = { channel: ch5g, bandwidth: bw5g };
+    if (use2g) bands['2g'] = { channel: ch2g, bandwidth: bw2g, follow_radio: followRadio };
+    if (use5g) bands['5g'] = { channel: ch5g, bandwidth: bw5g, follow_radio: followRadio };
     const key = scopeKey;
     const dir = saveDir.trim();
     setBusy('start');
@@ -491,58 +492,81 @@ export default function CaptureTab({ onNavigate }: CaptureTabProps): JSX.Element
           <div className="cap__form" data-cap-form="1">
             <div className="cap__band">
               <Checkbox
-                checked={use2g}
+                checked={followRadio}
                 disabled={controlsLocked}
-                onChange={(e) => setUse2g(e.target.checked)}
+                onChange={(e) => setFollowRadio(e.target.checked)}
+                aria-describedby="cap-radio-guide"
               >
-                {t('cap_2g')}
+                {t('cap_follow_radio')}
               </Checkbox>
-              <Text type="secondary">{t('cap_channel')}</Text>
-              <Select
-                style={{ width: 90 }}
-                value={ch2g}
-                disabled={controlsLocked}
-                onChange={setCh2g}
-                options={CHANNELS_2G.map((ch) => ({ value: ch, label: String(ch) }))}
-                aria-label={`${t('cap_2g')} ${t('cap_channel')}`}
-              />
-              <Text type="secondary">{t('cap_bandwidth')}</Text>
-              <Select
-                style={{ width: 110 }}
-                value={bw2g}
-                disabled={controlsLocked}
-                onChange={setBw2g}
-                options={BANDWIDTHS.map((bw) => ({ value: bw, label: bw }))}
-                aria-label={`${t('cap_2g')} ${t('cap_bandwidth')}`}
-              />
             </div>
-            <div className="cap__band">
-              <Checkbox
-                checked={use5g}
-                disabled={controlsLocked}
-                onChange={(e) => setUse5g(e.target.checked)}
-              >
-                {t('cap_5g')}
-              </Checkbox>
-              <Text type="secondary">{t('cap_channel')}</Text>
-              <Select
-                style={{ width: 90 }}
-                value={ch5g}
-                disabled={controlsLocked}
-                onChange={setCh5g}
-                options={CHANNELS_5G.map((ch) => ({ value: ch, label: String(ch) }))}
-                aria-label={`${t('cap_5g')} ${t('cap_channel')}`}
-              />
-              <Text type="secondary">{t('cap_bandwidth')}</Text>
-              <Select
-                style={{ width: 110 }}
-                value={bw5g}
-                disabled={controlsLocked}
-                onChange={setBw5g}
-                options={BANDWIDTHS.map((bw) => ({ value: bw, label: bw }))}
-                aria-label={`${t('cap_5g')} ${t('cap_bandwidth')}`}
-              />
+            <div
+              id="cap-radio-guide"
+              className={followRadio ? 'cap__radio-guide' : 'cap__radio-guide cap__radio-guide--manual'}
+              aria-live="polite"
+            >
+              <p className="cap__radio-rule">{t('cap_radio_shared')}</p>
+              <p>{t(followRadio ? 'cap_radio_follow_hint' : 'cap_radio_manual_hint')}</p>
+              <p className="cap__radio-capacity">{t('cap_radio_capacity_hint')}</p>
             </div>
+            {[
+              {
+                label: t('cap_2g'),
+                enabled: use2g,
+                setEnabled: setUse2g,
+                channel: ch2g,
+                setChannel: setCh2g,
+                channels: CHANNELS_2G,
+                bandwidth: bw2g,
+                setBandwidth: setBw2g,
+              },
+              {
+                label: t('cap_5g'),
+                enabled: use5g,
+                setEnabled: setUse5g,
+                channel: ch5g,
+                setChannel: setCh5g,
+                channels: CHANNELS_5G,
+                bandwidth: bw5g,
+                setBandwidth: setBw5g,
+              },
+            ].map((band) => (
+              <div className="cap__band" key={band.label}>
+                <Checkbox
+                  checked={band.enabled}
+                  disabled={controlsLocked}
+                  onChange={(e) => band.setEnabled(e.target.checked)}
+                >
+                  {band.label}
+                </Checkbox>
+                {!followRadio && (
+                  <>
+                    <label className="cap__field">
+                      <Text type="secondary">{t('cap_channel')}</Text>
+                      <Select
+                        style={{ width: 90 }}
+                        value={band.channel}
+                        disabled={controlsLocked || !band.enabled}
+                        onChange={band.setChannel}
+                        options={band.channels.map((ch) => ({ value: ch, label: String(ch) }))}
+                        aria-label={`${band.label} ${t('cap_channel')}`}
+                      />
+                    </label>
+                    <label className="cap__field">
+                      <Text type="secondary">{t('cap_bandwidth')}</Text>
+                      <Select
+                        style={{ width: 110 }}
+                        value={band.bandwidth}
+                        disabled={controlsLocked || !band.enabled}
+                        onChange={band.setBandwidth}
+                        options={BANDWIDTHS.map((bw) => ({ value: bw, label: bw }))}
+                        aria-label={`${band.label} ${t('cap_bandwidth')}`}
+                      />
+                    </label>
+                  </>
+                )}
+              </div>
+            ))}
           </div>
 
           <div className="cap__save">

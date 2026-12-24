@@ -24,11 +24,13 @@ def load_release_preflight():
     return module
 
 
-def test_python_and_web_versions_are_1_1_0() -> None:
+def test_python_and_web_versions_match_current_release_notes() -> None:
     project = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     web_package = json.loads((ROOT / "webui/package.json").read_text(encoding="utf-8"))
-    assert project["project"]["version"] == "1.1.0"
-    assert web_package["version"] == "1.1.0"
+    version = project["project"]["version"]
+    assert web_package["version"] == version
+    notes = (ROOT / f"docs/releases/v{version}.md").read_text(encoding="utf-8")
+    assert notes.splitlines()[0] == f"# VIFLEET v{version}"
 
 
 def test_release_notes_cover_user_sections_and_installation() -> None:
@@ -104,17 +106,21 @@ def test_release_workflow_validates_version_and_tag_source() -> None:
 
 def test_release_version_validation_accepts_plain_and_prefixed_input() -> None:
     validate_release_versions = load_release_preflight().validate_release_versions
-    assert validate_release_versions("1.1.0", ROOT) == "v1.1.0"
-    assert validate_release_versions("v1.1.0", ROOT) == "v1.1.0"
+    project = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    version = project["project"]["version"]
+    assert validate_release_versions(version, ROOT) == f"v{version}"
+    assert validate_release_versions(f"v{version}", ROOT) == f"v{version}"
 
 
 def test_release_version_validation_rejects_wrong_input_and_web_version(tmp_path: Path) -> None:
     validate_release_versions = load_release_preflight().validate_release_versions
-    with pytest.raises(ValueError):
-        validate_release_versions("1.2.3", ROOT)
     (tmp_path / "webui").mkdir()
     (tmp_path / "pyproject.toml").write_text('[project]\nversion = "1.1.0"\n', encoding="utf-8")
-    (tmp_path / "webui/package.json").write_text('{"version": "1.2.0"}', encoding="utf-8")
+    web_package = tmp_path / "webui/package.json"
+    web_package.write_text('{"version": "1.1.0"}', encoding="utf-8")
+    with pytest.raises(ValueError):
+        validate_release_versions("1.2.3", tmp_path)
+    web_package.write_text('{"version": "1.2.0"}', encoding="utf-8")
     with pytest.raises(ValueError):
         validate_release_versions("1.1.0", tmp_path)
 

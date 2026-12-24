@@ -73,6 +73,7 @@ class IntervalBody(BaseModel):
 class CaptureBand(BaseModel):
     channel: int = 1
     bandwidth: str = "HT20"
+    follow_radio: bool = False
 
 
 class CaptureStartBody(BaseModel):

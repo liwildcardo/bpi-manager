@@ -277,6 +277,23 @@ export const translations: Translations = {
   cap_5g: { en: '5G (phy1)', zh: '5G (phy1)' },
   cap_channel: { en: 'Channel', zh: '信道' },
   cap_bandwidth: { en: 'Bandwidth', zh: '带宽' },
+  cap_follow_radio: { en: 'Follow each router’s active channel', zh: '跟随各路由器当前信道' },
+  cap_radio_shared: {
+    en: 'A connected virtual Wi-Fi client shares its radio’s channel with capture.',
+    zh: '虚拟无线客户端连上 Wi‑Fi 后，同一射频上的抓包只能使用该客户端关联的信道。',
+  },
+  cap_radio_follow_hint: {
+    en: 'Each selected band uses its current channel and bandwidth on each router. If a radio has no active channel, switch to manual settings.',
+    zh: '每台路由器的所选频段各自使用当前信道和带宽。如果某个射频没有工作信道，请切换到手动设置。',
+  },
+  cap_radio_manual_hint: {
+    en: 'When a client or access point is using the radio, match its current channel and bandwidth or turn follow mode back on. To capture another channel without interrupting the connection, use another radio or router.',
+    zh: '如果该射频有客户端或无线热点在工作，请选择当前信道和带宽，或重新开启跟随模式。想保持连接并抓其他信道，请使用另一块射频或另一台路由器。',
+  },
+  cap_radio_capacity_hint: {
+    en: 'At the Wi-Fi client limit, you can still try capturing on the current channel.',
+    zh: '虚拟无线客户端数量达到上限时，仍可尝试在当前信道抓包。',
+  },
   cap_save_path: { en: 'Save Path', zh: '保存路径' },
   cap_browse: { en: 'Browse…', zh: '浏览…' },
   cap_start: { en: 'Start Capture', zh: '开始抓包' },
